@@ -119,8 +119,6 @@ export interface BridgeModelView {
   label: string
   effort?: string
   models: Array<{ id: string; label: string; efforts: string[]; defaultEffort?: string }>
-  /** True when the agent accepts optional `/compact` instructions (`options.compactInstructions`). */
-  compactInstructions?: boolean
 }
 
 export interface BridgeActivityView {
@@ -251,18 +249,19 @@ export function composeInboundText(texts: string[], media: InboundMediaSummary[]
 export const HELP_TEXT = [
   '微信连接器命令：',
   '/bot — 查看本机 Bot 列表',
-  '/bot <序号|名称> [首句] — 切换 Bot（不会新建 Bot 或会话）',
-  '/model — 查看当前 Home Chat 的模型列表（与 Orca 聊天界面一致）',
-  '/model <序号|id> [effort] — 切换当前 Home Chat 的模型（与 Orca 聊天界面一致）',
-  '/effort <级别> — 调整当前 Home Chat 的推理强度（与 Orca 聊天界面一致）',
-  '/status — 查看登录、连接、Bot 与活动状态',
-  '/clear — 清空与桌面共享的 Home Chat 上下文',
-  '/compact [说明] — 压缩与桌面共享的 Home Chat 上下文',
-  '/stop — 停止本轮微信任务（不影响桌面发起的轮次）并清空待发队列',
-  '/history [N] — 查看当前 Bot 主聊天最近 N 条文字对话（默认 10，范围 1–30；别名 /hist）',
-  '/sync [on|off] — 查看或开关「主聊天 → 微信」镜像同步（默认开启）',
+  '/bot <序号|名称> [首句] — 切换绑定到该 Bot（消息进它的 Home Chat，可带首句立即发送）',
+  '/model — 查看可用模型列表',
+  '/model <序号|id> [effort] — 切换当前模型（可同时调整推理强度）',
+  '/effort <low|medium|high|xhigh|max> — 调整当前模型的推理强度（可用级别以 /model 显示为准）',
+  '/status — 查看连接、当前 Bot、模型和运行状态',
+  '/stop — 停止当前这轮回复并清空待发队列（只停微信发起的任务，不影响桌面发起的任务）',
+  '/compact [说明] — 压缩当前主聊天的上下文（可选保留重点）',
+  '/clear — 清空当前主聊天的上下文（与桌面共享，请谨慎）',
+  '/history [N] — 查看主聊天最近 N 条文字对话（默认 10，最多 30）',
+  '/sync — 查看桌面聊天同步到微信的开关状态',
+  '/sync on|off — 打开或关闭桌面聊天同步到微信',
   '/help — 显示本帮助',
-  '说明：微信消息进入所选 Bot 的 Home Chat，与桌面共享上下文。'
+  '/new、/reset — 已取消（每个 Bot 只有一个 Home Chat，换话题请用 /clear 或 /bot）'
 ].join('\n')
 
 export const NEW_SESSION_TEXT =
@@ -1138,8 +1137,7 @@ export class BridgeCoordinator {
         label: model.label,
         efforts: model.efforts.map((effort) => effort.value),
         ...(model.defaultEffort ? { defaultEffort: model.defaultEffort } : {})
-      })),
-      ...(options.compactInstructions ? { compactInstructions: true } : {})
+      }))
     }
     const changed = JSON.stringify(next) !== JSON.stringify(this.modelView)
     this.modelView = next

@@ -66,7 +66,6 @@ function loggedInSnapshot(overrides: Partial<BridgeSnapshotV2> = {}): BridgeSnap
       id: 'claude-sonnet',
       label: 'Claude Sonnet',
       effort: 'high',
-      compactInstructions: true,
       models: [{ id: 'claude-sonnet', label: 'Claude Sonnet', efforts: ['low', 'high'] }]
     },
     activity: { working: false, queued: 0, awaitingUser: false },
@@ -92,16 +91,6 @@ function actionV2(
   return { ok: true, kind, message: String(kind), snapshot, ...overrides }
 }
 
-function deferred<T>() {
-  let resolve!: (value: T) => void
-  let reject!: (error: unknown) => void
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res
-    reject = rej
-  })
-  return { promise, resolve, reject }
-}
-
 interface FakeBridgeOptions {
   initial: BridgeSnapshotV2
   startImpl?: () => Promise<void>
@@ -110,8 +99,6 @@ interface FakeBridgeOptions {
   logoutImpl?: () => Promise<void>
   selectBot?: (botId: string) => Promise<BridgeActionResult>
   setMirror?: (enabled: boolean) => Promise<BridgeActionResult>
-  compactContext?: (instructions?: string) => Promise<BridgeActionResult>
-  clearContext?: () => Promise<BridgeActionResult>
   importLegacy?: () => Promise<BridgeActionResult>
 }
 
@@ -184,14 +171,6 @@ function createFakeBridge(options: FakeBridgeOptions): FakeBridgeHarness {
     async setMirror(enabled: boolean) {
       calls.push({ method: 'setMirror', args: [enabled] })
       return options.setMirror ? options.setMirror(enabled) : bridgeResult('mirror-ok')
-    },
-    async compactContext(instructions?: string) {
-      calls.push({ method: 'compactContext', args: [instructions] })
-      return options.compactContext ? options.compactContext(instructions) : bridgeResult('compact-ok')
-    },
-    async clearContext() {
-      calls.push({ method: 'clearContext', args: [] })
-      return options.clearContext ? options.clearContext() : bridgeResult('clear-ok')
     },
     async importLegacy() {
       calls.push({ method: 'importLegacy', args: [] })
@@ -316,12 +295,17 @@ test('all panel requests are forwarded and return JSON-safe snapshots / action r
   assert.equal(hasUndefined(selected), false)
   assert.deepEqual(fake.calls.find((call) => call.method === 'selectBot')?.args, ['bot-2'])
 
-  // Panel model switching and direct WeChat send entries are removed.
+  // Panel model switching, direct WeChat send and context-action entries are removed.
   await assert.rejects(
     () => worker.request('wechat.setModel', { model: 'claude-opus', effort: 'max' }),
     /no panel handler named wechat\.setModel/
   )
   await assert.rejects(() => worker.request('wechat.send', { text: 'hi' }), /no panel handler named wechat\.send/)
+  await assert.rejects(
+    () => worker.request('wechat.compact', { instructions: 'keep notes' }),
+    /no panel handler named wechat\.compact/
+  )
+  await assert.rejects(() => worker.request('wechat.clear'), /no panel handler named wechat\.clear/)
 
   const mirrored = await worker.request('wechat.setMirror', { enabled: false })
   assert.equal(mirrored.ok, true)
@@ -329,15 +313,6 @@ test('all panel requests are forwarded and return JSON-safe snapshots / action r
   assert.match(mirrored.message, /Desktop chat mirroring to WeChat/)
   assert.equal(hasUndefined(mirrored), false)
   assert.deepEqual(fake.calls.find((call) => call.method === 'setMirror')?.args, [false])
-
-  const compacted = await worker.request('wechat.compact', { instructions: '  keep notes  ' })
-  assert.equal(compacted.ok, true)
-  assert.equal(compacted.kind, 'compact-ok')
-  assert.deepEqual(fake.calls.find((call) => call.method === 'compactContext')?.args, ['keep notes'])
-
-  const cleared = await worker.request('wechat.clear')
-  assert.equal(cleared.ok, true)
-  assert.equal(cleared.kind, 'clear-ok')
 
   const loggedOut = await worker.request('wechat.logout')
   assert.equal(loggedOut.snapshot.login.state, 'logged_out')
@@ -405,11 +380,10 @@ test('importLegacy failures become readable results and exceptions never reject'
 })
 
 test('coordinator failures become readable ActionResultV2 values and never reject', async () => {
-  const busyMessage = '当前还有微信消息在处理或排队，请等结束后再发送 /clear。'
+  const busyMessage = '当前还有微信消息在处理或排队，请等结束后再发送。'
   const fake = createFakeBridge({
     initial: loggedInSnapshot(),
-    selectBot: async () => ({ ok: false, kind: 'busy', message: busyMessage }),
-    clearContext: async () => ({ ok: false, kind: 'unsupported', message: '当前 Agent 不支持 /clear。' })
+    selectBot: async () => ({ ok: false, kind: 'busy', message: busyMessage })
   })
   const host = mockHost({ settings: { language: 'zh-CN', dataDir: DATA_DIR } })
   const worker = await mountInstance(
@@ -427,68 +401,7 @@ test('coordinator failures become readable ActionResultV2 values and never rejec
   const expectedBusy = actionResultText('en', selected)
   assert.equal(selected.message, expectedBusy)
 
-  const cleared = await worker.request('wechat.clear')
-  assert.equal(cleared.ok, false)
-  assert.equal(cleared.kind, 'unsupported')
-  assert.equal(cleared.error, '当前 Agent 不支持 /clear。')
-  assert.match(cleared.message, /does not support this action/)
-
   assert.deepEqual(worker.refusals, [])
-  await worker.deactivate()
-})
-
-test('compact and clear keep running in the background and push their final result', async () => {
-  const compactDeferred = deferred<BridgeActionResult>()
-  const clearDeferred = deferred<BridgeActionResult>()
-  const fake = createFakeBridge({
-    initial: loggedInSnapshot({ busyAction: 'compact' }),
-    compactContext: () => compactDeferred.promise,
-    clearContext: () => clearDeferred.promise
-  })
-  const host = mockHost({ settings: { language: 'zh-CN', dataDir: DATA_DIR } })
-  const worker = await mountInstance(
-    createWorker({ createBridge: fake.factory, postThrottleMs: 0, contextWaitMs: 25 }),
-    host
-  )
-
-  const started = Date.now()
-  const compacted = await worker.request('wechat.compact', { instructions: 'focus' })
-  assert.ok(Date.now() - started < 1000)
-  assert.equal(compacted.ok, false)
-  assert.equal(compacted.kind, 'compact-running')
-  assert.match(compacted.message, /continues in the background/)
-  assert.equal(hasUndefined(compacted), false)
-
-  // The handler returned while the operation is still pending; its final result arrives via push.
-  compactDeferred.resolve(bridgeResult('compact-ok', { ok: true, message: '已压缩与桌面共享的 Home Chat 上下文。' }))
-  const pushed = await waitFor(
-    () =>
-      worker.posts.find(
-        (post) =>
-          post.event === 'wechat.state' &&
-          (post.payload as { snapshot?: BridgeSnapshot } | undefined)?.snapshot?.lastResult?.kind ===
-            'compact-ok'
-      ),
-    { label: 'background compact result push', timeoutMs: 3000 }
-  )
-  const pushedSnapshot = (pushed.payload as { snapshot: BridgeSnapshot }).snapshot
-  assert.equal(pushedSnapshot.lastResult?.ok, true)
-  assert.match(pushedSnapshot.lastResult?.message ?? '', /Compacted the Home Chat context/)
-
-  const clearResult = await worker.request('wechat.clear')
-  assert.equal(clearResult.kind, 'clear-running')
-  clearDeferred.resolve(bridgeResult('clear-ok', { ok: true, message: '已清空与桌面共享的 Home Chat 上下文。' }))
-  await waitFor(
-    () =>
-      worker.posts.find(
-        (post) =>
-          post.event === 'wechat.state' &&
-          (post.payload as { snapshot?: BridgeSnapshot } | undefined)?.snapshot?.lastResult?.kind ===
-            'clear-ok'
-      ),
-    { label: 'background clear result push', timeoutMs: 3000 }
-  )
-
   await worker.deactivate()
 })
 

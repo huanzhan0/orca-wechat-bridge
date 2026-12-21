@@ -18,13 +18,11 @@ import type {
   ActionResultV2,
   BridgeSnapshot,
   LanguageSetting,
-  SnapshotNotice,
   UiLanguage
 } from './protocol'
 import { encodeQrPng } from './qr-png'
 
 const STATUS_BAR_ID = 'wechat-status'
-const DEFAULT_CONTEXT_WAIT_MS = 110_000
 const DEFAULT_POST_THROTTLE_MS = 2_000
 const STOP_WAIT_MS = 1_500
 
@@ -42,8 +40,6 @@ export interface WorkerBridge {
   refresh(): Promise<BridgeSnapshotV2>
   selectBot(botId: string): Promise<BridgeActionResult>
   setMirror(enabled: boolean): Promise<BridgeActionResult>
-  compactContext(instructions?: string): Promise<BridgeActionResult>
-  clearContext(): Promise<BridgeActionResult>
   importLegacy(): Promise<BridgeActionResult>
 }
 
@@ -60,8 +56,6 @@ export type QrViewer = (pngPath: string) => Promise<void>
 export interface WorkerDependencies {
   createBridge?: WorkerBridgeFactory
   openQrViewer?: QrViewer
-  /** How long `wechat.compact` / `wechat.clear` wait before answering `*-running`. */
-  contextWaitMs?: number
   /** Minimum spacing between snapshot pushes when state changes rapidly. */
   postThrottleMs?: number
   /** Override the default data directory (mainly for tests). */
@@ -146,13 +140,6 @@ const KNOWN_ACTION_KINDS: ReadonlySet<ActionResultKind> = new Set<ActionResultKi
   'select-bot-ok',
   'set-model-ok',
   'mirror-ok',
-  'clear-ok',
-  'compact-ok',
-  'compact-skipped',
-  'compact-failed',
-  'running',
-  'compact-running',
-  'clear-running',
   'open-qr-ok',
   'open-qr-failed',
   'open-qr-no-qr',
@@ -211,7 +198,6 @@ interface WorkerRuntimeState {
   orca: OrcaWorkerApi
   createBridge: WorkerBridgeFactory
   openQrViewer: QrViewer
-  contextWaitMs: number
   postThrottleMs: number
   defaultDataDirOverride?: string
   disposed: boolean
@@ -222,7 +208,6 @@ interface WorkerRuntimeState {
   ready: Promise<void>
   language: LanguageSetting
   uiLang?: UiLanguage
-  lastResult?: SnapshotNotice
   lastQrPresent: boolean
   lastPostedComparable: string
   lastPostedAt: number
@@ -231,8 +216,6 @@ interface WorkerRuntimeState {
   lastBarKey: string
   settingsSub?: { dispose(): void }
   settingsChain: Promise<void>
-  timers: Set<ReturnType<typeof setTimeout>>
-  cancelWaits: Set<() => void>
 }
 
 function effectiveUiLanguage(state: WorkerRuntimeState): UiLanguage {
@@ -266,10 +249,6 @@ function logLine(state: WorkerRuntimeState, message: string): void {
   }
 }
 
-function mergeSnapshot(state: WorkerRuntimeState, raw: BridgeSnapshotV2): BridgeSnapshot {
-  return { ...raw, ...(state.lastResult ? { lastResult: state.lastResult } : {}) }
-}
-
 function currentRawSnapshot(state: WorkerRuntimeState): BridgeSnapshotV2 {
   if (state.rawSnapshot) return state.rawSnapshot
   if (state.bridge) {
@@ -283,7 +262,7 @@ function currentRawSnapshot(state: WorkerRuntimeState): BridgeSnapshotV2 {
 }
 
 function currentSnapshot(state: WorkerRuntimeState): BridgeSnapshot {
-  return mergeSnapshot(state, currentRawSnapshot(state))
+  return currentRawSnapshot(state)
 }
 
 async function removeQrFile(dataDir: string): Promise<void> {
@@ -401,82 +380,6 @@ function failureAction(state: WorkerRuntimeState, error: unknown): ActionResultV
   return buildAction(state, { ok: false, kind: 'failed', error: errorText(error) })
 }
 
-function publishBackgroundNotice(state: WorkerRuntimeState, action: ActionResultV2): void {
-  if (state.disposed) return
-  const notice: SnapshotNotice = {
-    at: Date.now(),
-    ok: action.ok,
-    kind: action.kind,
-    message: action.message,
-    ...(action.error ? { error: action.error } : {}),
-    ...(action.detail ? { detail: action.detail } : {})
-  }
-  state.lastResult = notice
-  updateStatusBarNow(state)
-  schedulePush(state)
-}
-
-async function runContextAction(
-  state: WorkerRuntimeState,
-  kind: 'compact' | 'clear',
-  operation: () => Promise<BridgeActionResult>
-): Promise<ActionResultV2> {
-  let timedOut = false
-  let promise: Promise<BridgeActionResult>
-  try {
-    promise = operation()
-  } catch (error) {
-    return failureAction(state, error)
-  }
-  const settled = promise.then(
-    (result) => result,
-    (error: unknown): BridgeActionResult => ({ ok: false, kind: 'failed', message: errorText(error) })
-  )
-  // The operation always keeps running in the background; only the foreground wait is capped.
-  void settled.then((result) => {
-    if (!timedOut || state.disposed) return
-    publishBackgroundNotice(state, fromCoordinator(state, result))
-  })
-
-  const TIMEOUT = Symbol('timeout')
-  const CANCELLED = Symbol('cancelled')
-  let timer: ReturnType<typeof setTimeout> | undefined
-  let cancelWait: (() => void) | undefined
-  const wait = new Promise<typeof TIMEOUT | typeof CANCELLED>((resolve) => {
-    cancelWait = () => {
-      if (timer) clearTimeout(timer)
-      state.timers.delete(timer as ReturnType<typeof setTimeout>)
-      state.cancelWaits.delete(cancelWait as () => void)
-      resolve(CANCELLED)
-    }
-    state.cancelWaits.add(cancelWait)
-    timer = setTimeout(() => {
-      state.timers.delete(timer as ReturnType<typeof setTimeout>)
-      state.cancelWaits.delete(cancelWait as () => void)
-      resolve(TIMEOUT)
-    }, state.contextWaitMs)
-    unrefTimer(timer)
-    state.timers.add(timer)
-  })
-  const outcome = await Promise.race([settled, wait])
-  if (timer) {
-    clearTimeout(timer)
-    state.timers.delete(timer)
-  }
-  if (cancelWait) state.cancelWaits.delete(cancelWait)
-  if (outcome === TIMEOUT) {
-    timedOut = true
-    const runningKind: ActionResultKind = kind === 'compact' ? 'compact-running' : 'clear-running'
-    return buildAction(state, { ok: false, kind: runningKind })
-  }
-  if (outcome === CANCELLED) {
-    timedOut = true
-    const runningKind: ActionResultKind = kind === 'compact' ? 'compact-running' : 'clear-running'
-    return buildAction(state, { ok: false, kind: runningKind })
-  }
-  return fromCoordinator(state, outcome)
-}
-
 // ---------------------------------------------------------------------------
 // Lifecycle
 // ---------------------------------------------------------------------------
@@ -549,7 +452,6 @@ async function applyDataDirChange(state: WorkerRuntimeState): Promise<void> {
   if (state.disposed) return
   state.dataDir = nextDir
   state.rawSnapshot = undefined
-  state.lastResult = undefined
   state.lastQrPresent = false
   state.lastPostedComparable = ''
   state.lastBarKey = ''
@@ -578,16 +480,6 @@ async function shutdownState(state: WorkerRuntimeState): Promise<void> {
     clearTimeout(state.postTimer)
     state.postTimer = undefined
   }
-  for (const timer of state.timers) clearTimeout(timer)
-  state.timers.clear()
-  for (const cancel of [...state.cancelWaits]) {
-    try {
-      cancel()
-    } catch {
-      // ignore
-    }
-  }
-  state.cancelWaits.clear()
   try {
     state.settingsSub?.dispose()
   } catch {
@@ -733,21 +625,6 @@ function registerHandlers(state: WorkerRuntimeState, orca: OrcaWorkerApi): void 
       return failureAction(state, error)
     }
   })
-
-  orca.panels.handle('wechat.compact', async (input) => {
-    await state.ready
-    const bridge = state.bridge
-    if (!bridge) return failureAction(state, state.initError ?? 'Bridge is not ready')
-    const instructions = input && typeof input.instructions === 'string' ? input.instructions.trim() : ''
-    return runContextAction(state, 'compact', () => bridge.compactContext(instructions || undefined))
-  })
-
-  orca.panels.handle('wechat.clear', async () => {
-    await state.ready
-    const bridge = state.bridge
-    if (!bridge) return failureAction(state, state.initError ?? 'Bridge is not ready')
-    return runContextAction(state, 'clear', () => bridge.clearContext())
-  })
 }
 
 function activateInstance(orca: OrcaWorkerApi, deps: WorkerDependencies): WorkerRuntimeState {
@@ -755,7 +632,6 @@ function activateInstance(orca: OrcaWorkerApi, deps: WorkerDependencies): Worker
     orca,
     createBridge: deps.createBridge ?? createDefaultBridge,
     openQrViewer: deps.openQrViewer ?? openWithSystemViewer,
-    contextWaitMs: deps.contextWaitMs ?? DEFAULT_CONTEXT_WAIT_MS,
     postThrottleMs: deps.postThrottleMs ?? DEFAULT_POST_THROTTLE_MS,
     defaultDataDirOverride: deps.defaultDataDir,
     disposed: false,
@@ -767,9 +643,7 @@ function activateInstance(orca: OrcaWorkerApi, deps: WorkerDependencies): Worker
     lastPostedAt: 0,
     pendingPost: false,
     lastBarKey: '',
-    settingsChain: Promise.resolve(),
-    timers: new Set(),
-    cancelWaits: new Set()
+    settingsChain: Promise.resolve()
   }
   registerHandlers(state, orca)
   try {

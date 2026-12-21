@@ -9,7 +9,6 @@ import type {
   BridgeSnapshotV2,
   LanguageSetting,
   NoticeTone,
-  SnapshotNotice,
   UiLanguage
 } from './protocol'
 
@@ -117,13 +116,6 @@ export interface UiStrings {
   mirrorHint: string
 
   moreActionsTitle: string
-  compactLabel: string
-  compactPlaceholder: string
-  compactButton: string
-  compactUnsupportedHint: string
-  clearButton: string
-  clearConfirmButton: string
-  clearWarning: string
 
   statusOnline: string
   statusLoggedOut: string
@@ -222,13 +214,6 @@ const ZH: UiStrings = {
   mirrorHint: '只镜像之后的新消息（最终文本）；不回放旧历史，旧内容可发送 /history 查看。',
 
   moreActionsTitle: '更多操作',
-  compactLabel: '压缩说明（可选）',
-  compactPlaceholder: '例如：保留部署约定和待办事项',
-  compactButton: '压缩上下文（/compact）',
-  compactUnsupportedHint: '当前 Agent 不支持附带压缩说明，将直接执行 /compact。',
-  clearButton: '清空上下文（/clear）',
-  clearConfirmButton: '确认清空',
-  clearWarning: '会清空与桌面共享的 Home Chat 上下文。',
 
   statusOnline: '微信在线',
   statusLoggedOut: '微信未登录',
@@ -327,13 +312,6 @@ const EN: UiStrings = {
   mirrorHint: 'Only new messages after enabling are mirrored (final text); old history is not replayed — use /history for that.',
 
   moreActionsTitle: 'More actions',
-  compactLabel: 'Compaction instructions (optional)',
-  compactPlaceholder: 'For example: keep deployment conventions and TODOs',
-  compactButton: 'Compact context (/compact)',
-  compactUnsupportedHint: 'The current agent does not accept compaction instructions; /compact runs without them.',
-  clearButton: 'Clear context (/clear)',
-  clearConfirmButton: 'Confirm clear',
-  clearWarning: 'This clears the Home Chat context shared with the desktop.',
 
   statusOnline: 'WeChat online',
   statusLoggedOut: 'WeChat not signed in',
@@ -401,11 +379,9 @@ export function botOptionLabel(lang: UiLanguage, bot: Pick<BridgeBotView, 'name'
 
 // --- Action results ----------------------------------------------------------
 
-const RUNNING_KINDS: ReadonlySet<ActionResultKind> = new Set(['compact-running', 'clear-running', 'running'])
-
 export function actionResultTone(result: Pick<ActionResultV2, 'ok' | 'kind'>): NoticeTone {
   if (result.ok) return 'success'
-  if (RUNNING_KINDS.has(result.kind) || result.kind === 'busy' || result.kind === 'unsupported') {
+  if (result.kind === 'busy' || result.kind === 'unsupported') {
     return 'warning'
   }
   return 'danger'
@@ -417,10 +393,10 @@ function errorTail(zh: boolean, error: string | undefined): string {
   return `${zh ? '：' : ': '}${text}`
 }
 
-/** The notice text for an action result (or a background result pushed in a snapshot). */
+/** The notice text for an action result. */
 export function actionResultText(
   lang: UiLanguage,
-  result: Pick<ActionResultV2, 'ok' | 'kind' | 'error' | 'detail' | 'snapshot'> & Partial<Pick<SnapshotNotice, 'at' | 'message'>>
+  result: Pick<ActionResultV2, 'ok' | 'kind' | 'error' | 'detail' | 'snapshot'>
 ): string {
   const zh = lang === 'zh-CN'
   const snapshot = result.snapshot
@@ -454,30 +430,6 @@ export function actionResultText(
           ? '已关闭同步桌面聊天到微信。'
           : 'Desktop chat mirroring to WeChat is off.'
     }
-    case 'clear-ok':
-      return zh ? '已清空与桌面共享的 Home Chat 上下文。' : 'Cleared the Home Chat context shared with the desktop.'
-    case 'clear-running':
-      return zh
-        ? '清空已在后台继续执行，完成后会提示。'
-        : 'Clearing continues in the background; you will be notified when it finishes.'
-    case 'compact-ok':
-      return zh
-        ? '已压缩与桌面共享的 Home Chat 上下文。'
-        : 'Compacted the Home Chat context shared with the desktop.'
-    case 'compact-skipped':
-      return zh
-        ? 'Orca 跳过了压缩：当前会话无需压缩。'
-        : 'Orca skipped compaction: this chat does not need it.'
-    case 'compact-failed':
-      return `${zh ? '压缩上下文失败' : 'Compaction failed'}${errorTail(zh, error)}`
-    case 'compact-running':
-      return zh
-        ? '压缩已在后台继续执行，完成后会提示。'
-        : 'Compaction continues in the background; you will be notified when it finishes.'
-    case 'running':
-      return zh
-        ? '压缩已提交，但未在等待时间内确认完成，请在 Orca 查看结果。'
-        : 'Compaction was submitted but did not finish within the wait; check the result in Orca.'
     case 'open-qr-ok':
       return zh ? '已在系统查看器中打开二维码。' : 'Opened the QR code in the system viewer.'
     case 'open-qr-failed':

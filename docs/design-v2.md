@@ -1,6 +1,6 @@
 # orca-wechat-bridge v2 设计文档：Orca 原生微信连接器
 
-> 状态：已实现（插件 1.3.0，Implemented in 1.0.0；v1–v4 实施备注及 v1.0.1 / v1.1.0 / v1.2.0 / v1.3.0 备注见 §9；最初为设计 + 可行性调研）
+> 状态：已实现（插件 1.3.1，Implemented in 1.0.0；v1–v4 实施备注及 v1.0.1 / v1.1.0 / v1.2.0 / v1.3.0 / v1.3.1 备注见 §9；最初为设计 + 可行性调研）
 > 日期：2026-12-21
 > 分支：`zrishen/wechat-bridge-v2`（基于 v0.4.0 `992256c`；`main` 上已有 v0.5.0 `9b35504`（移除日志区），实施前先合并 / rebase `main`）
 > 目标版本：插件 v1.0.0（文档中按里程碑 v1 / v2 / v3 / v4 拆分）
@@ -859,6 +859,8 @@ Home Chat 与桌面共享，v1 那种大段「投递规则」头部会污染桌�
 > - 顶栏 Badge 按连接状态显示：已登录且在线 `已连接`；已登录但连接中断/退避 `连接中断`；未登录 / 扫码登录中沿用 `未登录`；过期 `登录过期`（英文 `Connected` / `Reconnecting` / `Not signed in` / `Sign-in expired`）。Badge 颜色保留 success / warning / danger。
 > - 已登录首屏只有：顶栏（标题 + Badge + 中文/EN + 刷新）→ 绑定 Bot 卡片（仅 Bot 下拉，选项 `名称 · agent`；不显示说明/标题/短 id/状态/模型/活动，仅在 Bot 缺失、无 Home Chat、Home Chat 缺失或关闭时显示简短异常提示）→ 默认折叠的「更多操作」（同步桌面聊天到微信 Switch + `/compact` 可选说明/按钮 + `/clear` 二次确认）→ 低调的「退出登录」（保留两步确认）。账号/主人/登录时间、模型/推理强度/应用、活动状态、共享说明、给微信发消息文本框全部移除。
 > - 移除面板请求 `wechat.setModel` 与 `wechat.send`；底层 iLink 发送能力保留在回复路径、镜像同步与 `[WX_FILE:]` 附件中。快照中的 `model` 仅继续供状态栏 tooltip 使用；`/model` `/effort` 仍可在微信里使用。未登录 / 过期 / 扫码流程保持原有登录引导与旧版导入 UI。
+>
+> **v1.3.1 面板现状**：已登录首屏结构不变（顶栏 + 绑定 Bot 卡片 + 默认折叠的「更多操作」+ 低调两步确认「退出登录」）；「更多操作」折叠里删除「压缩说明（可选）」输入框、`压缩上下文（/compact）` 按钮、`清空上下文（/clear）` 按钮及二次确认，只剩「同步桌面聊天到微信」Switch 与提示，标题仍为「更多操作 / More actions」。面板不再请求 `wechat.compact` / `wechat.clear`；微信命令侧 `/compact`、`/clear`、`/model`、`/effort` 等全部保留。微信 `/help` 改为逐条说明每条命令做什么。
 
 ### 8.2 面板 ↔ worker 协议（`src/protocol.ts` v2 草案）
 
@@ -908,6 +910,8 @@ export interface BridgeSnapshotV2 {
 | `wechat.clear` | — | `ActionResultV2` | 同上（共享 Home Chat 警告） |
 
 `ActionResultKind` 扩展：`login-*`, `logout-ok`, `select-bot-ok / no-home / busy / missing`, `set-model-ok / unsupported / busy / refused`, `send-ok / chunk-failed`, `compact-ok / skipped / unsupported / busy / failed / running`, `clear-ok / busy / failed / running`，错误详情原样带回。
+
+> v1.3.1 清理：`wechat.compact`、`wechat.clear` 已从 `PluginRequests` 与 worker 删除（上下文操作只在微信里用 `/compact` / `/clear` 命令）；`ActionResultKind` 不再包含仅面板后台上下文操作用的 `clear-*` / `compact-*` / `running`；`SnapshotNotice` / `BridgeSnapshot.lastResult` 后台结果推送与 `BridgeModelView.compactInstructions` 快照字段一并移除（`/compact` 的指令能力仍由 coordinator 读取 `agentSession.options.compactInstructions` 判断）。
 
 **i18n**：`src/i18n.ts` 增加上述所有 kind / 状态 / 提示的中英文；沿用「稳定 kind/code + 面板渲染」模式，worker 仍附英文 `message` 供日志与测试。语言解析、状态栏视图沿用现有实现。
 
@@ -1040,6 +1044,12 @@ export interface BridgeSnapshotV2 {
 > - 跨 Agent / 模型对齐：每次微信轮次发送、镜像读取与命令读取前仍通过 `agent.show` 重新解析 nativeSid（不信任缓存 `homeChat.nativeSid`）；`agentSession.*` 返回 session-not-found / invalid / closed 等错误时重新 `agent.show` 并重试一次（轮次 preflight/send/wait/replies、`/history`、`/model`、`/effort`、`/clear`、`/compact`、`/status`、`/stop`、镜像读取均覆盖），新 nativeSid 同步写回状态与当前 turn/pendingTurn。镜像 scope 记录 `nativeSid`：检测到 Home Chat 移到新 native 会话（如换 Agent）时在新会话上重新取基线，旧游标既不阻塞也不回放。选项读取容忍缺失字段、空模型列表、0 个 effort；`/model` 空列表、`/effort` 无法确定当前模型、`/clear` `/compact` 不支持均回可读提示（`当前 Agent 不支持 …`）；`optionRejected` 等拒绝原因原样可读保留。
 > - 多 Agent 兼容：只读探测 antigravity Home Chat（脱敏结论见 §5.12），解析代码兼容 `tool-call` / `diff` / `status`、reasoning 作为 message role、`image-ref` 文本外块、0 effort 模型、`compactInstructions: false` 与缺失 `acceptsImages`/`steering`；对缺失 `submissions` 用发送文本 + 基线后 turn.userItemId 兜底关联，对缺失 `turnScope` 的 assistant 用 sequence 区间兜底提取。测试新增脱敏 antigravity fixture（轮次关联、助手提取、镜像、`/history`）、换 agent 后 nativeSid 重解析、session-not-found 重试、选项边界用例；原测试 fixture 中的 Bot 名统一脱敏为「语言助手」。
 > - 文档 / 检查 / 截图：README 中英更新面板说明、多 Agent 兼容说明与版本；`panel.check` 场景更新为 `logged-out`、`logged-out-legacy`、`qr-wait`、`online-idle`、`mirror-off`、`home-chat-closed`、`expired`、`runtime-unreachable`；`docs/screenshot.png` 以中文 demo 数据（`已连接` + `管家 · claude`）重拍，不含账号/主人/登录时间/Home/短 id/模型/活动/发送框。版本升至 `1.3.0`，测试 190 项。
+>
+> **v1.3.1 备注**
+> - 面板去掉上下文操作控件：删除「更多操作」内的「压缩说明（可选）」输入框、`压缩上下文（/compact）` 按钮、`清空上下文（/clear）` 按钮及二次确认；折叠保留且标题仍为「更多操作 / More actions」，里面只剩「同步桌面聊天到微信」Switch 与提示。面板内相关 atom / 状态与 `Textarea` 引入同步删除。
+> - 协议 / worker / i18n / 测试同步清理：删除 `PluginRequests` 的 `wechat.compact` / `wechat.clear` 及 worker handlers、`WorkerBridge.compactContext/clearContext`、`WorkerDependencies.contextWaitMs` 与后台等待/推送实现（`runContextAction`、`publishBackgroundNotice`、`timers` / `cancelWaits`、`SnapshotNotice`、`BridgeSnapshot.lastResult`）；`ActionResultKind`、`KNOWN_ACTION_KINDS`、`actionResultText` 删除 `clear-ok/running`、`compact-ok/skipped/failed/running`、`running`；删除仅面板上下文控件使用的 i18n 文案键；`BridgeModelView.compactInstructions` 从快照视图/协议移除（`/compact` 是否支持说明仍由 coordinator 读取 `agentSession.options.compactInstructions` 判断）。coordinator 的 `clearContext()` / `compactContext()` 与微信侧全部命令（`/compact`、`/clear`、`/model`、`/effort`、`/stop`、`/history`、`/sync`、`/status`、`/bot`、`/help`）保持原有行为不变。
+> - 微信 `/help` 重写为逐条中文说明：每条命令一行，写清 `/bot`（列表 + 切换绑定）、`/model` / `/effort`（模型列表、切换、推理强度级别）、`/status`、`/stop`（仅停止微信发起的任务）、`/compact [说明]`、`/clear`（与桌面共享请谨慎）、`/history [N]`、`/sync` 与 `/sync on|off`、`/help`、`/new` `/reset`（已取消）。`coordinator.test.ts` 更新为断言回复等于 `HELP_TEXT` 且包含每条命令与关键字；`README.md` / `docs/README.zh-CN.md` 微信命令表同步重写为清晰的「命令 → 作用」。
+> - 检查 / 截图 / 版本：`panel.check` 仍为 8 个场景（fixture 移除 `compactInstructions`）；`panel.test.tsx` 更新为断言折叠内只有镜像 Switch 且面板不会请求 `wechat.setModel` / `wechat.send` / `wechat.compact` / `wechat.clear`；`worker.test.ts` 断言 `wechat.compact` / `wechat.clear` 无处理器并移除后台推送测试；`docs/screenshot.png` 默认折叠首屏未变（画面：微信连接器 · 已连接 / 绑定的 Bot 管家 · claude / 更多操作 / 退出登录），无需重拍。版本升至 `1.3.1`，测试 188 项。
 
 ### 测试策略
 

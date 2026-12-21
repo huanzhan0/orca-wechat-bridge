@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import {
   BridgeCoordinator,
+  HELP_TEXT,
   HISTORY_DEFAULT_COUNT,
   HISTORY_EMPTY_TEXT,
   HISTORY_MAX_COUNT,
@@ -1448,7 +1449,43 @@ test('/new explains shared Home Chat, /help lists commands and /status is masked
     await h.waitForReply('不再新建会话', 1)
     h.pushInbound('/help')
     const help = await h.waitForReply('微信连接器命令')
-    for (const word of ['/bot', '/model', '/effort', '/status', '/clear', '/compact', '/stop', '/history', '/sync']) {
+    assert.equal(help, HELP_TEXT)
+    for (const word of [
+      '/bot',
+      '查看本机 Bot 列表',
+      '切换绑定到该 Bot',
+      'Home Chat',
+      '/model',
+      '查看可用模型列表',
+      '切换当前模型',
+      '/effort',
+      'low|medium|high|xhigh|max',
+      '推理强度',
+      '/status',
+      '连接、当前 Bot、模型和运行状态',
+      '/stop',
+      '只停微信发起的任务',
+      '不影响桌面发起的任务',
+      '/compact',
+      '压缩当前主聊天的上下文',
+      '保留重点',
+      '/clear',
+      '清空当前主聊天的上下文',
+      '与桌面共享，请谨慎',
+      '/history',
+      '默认 10，最多 30',
+      '/sync',
+      '开关状态',
+      '/sync on|off',
+      '打开或关闭',
+      '/help',
+      '显示本帮助',
+      '/new',
+      '/reset',
+      '已取消',
+      '每个 Bot 只有一个 Home Chat',
+      '/clear 或 /bot'
+    ]) {
       assert.ok(help.includes(word), `help should mention ${word}`)
     }
     h.pushInbound('/status')

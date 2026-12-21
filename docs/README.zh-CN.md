@@ -15,13 +15,13 @@
 - **首次使用引导** — 未登录时登录卡片分三行说明：点「登录微信」用手机微信扫码并在手机上确认 → 在下方选择一个已有的 Orca Bot → 之后发给这个微信的消息会进入该 Bot 的 Home Chat。
 - **扫码登录** — 面板内展示微信登录二维码，支持自动刷新计数、在系统查看器中打开二维码（把标准 `login-qr.png` 写到数据目录后调系统查看器）、登录链接（标注「请勿转发」）、取消与重新生成。二维码内容只在登录期间存在于内存与登录快照中，绝不会写入 `state.json`。
 - **可选的旧版登录态导入** — 在未登录或登录过期、且检测到可读的旧版 `orca-im-bridge` 登录态时，登录卡片会多出一个按钮 **「从旧版 orca-im-bridge 导入登录态（免扫码）」**。它只读地把旧登录复制到新数据目录（见[从 orca-im-bridge 迁移](#从-orca-im-bridge-迁移)），旧数据保持原样不动。
-- **精简面板（v1.3.0）** — 已登录首屏只保留：连接状态 Badge（`已连接` / `连接中断`，英文 `Connected` / `Reconnecting`）、**绑定的 Bot** 卡片（仅本机 Bot 下拉 `名称 · agent`；不新建 Bot 或会话）、默认折叠的 **「更多操作」**，以及低调的 **「退出登录」**（两步确认）。不再显示账号 / 主人 / 登录时间、Home Chat 标题/短 id/状态、模型/推理强度/应用、活动状态；仅在 Bot 缺失、没有 Home Chat、Home Chat 缺失或已关闭时显示简短异常提示。
-- **更多操作** — 默认折叠在「更多操作」里：**「同步桌面聊天到微信」**开关（默认开启）、`/compact`（当前 Agent 支持时可填可选压缩说明）与 `/clear`（带警告与两步确认）。长操作立即返回，最终结果通过快照推送回面板。
-- **无直接发消息框** — 面板不再提供「给微信发消息」文本框；Home Chat 的回复、桌面镜像与 `[WX_FILE:]` 附件会自动发回微信。模型 / 推理强度仍可在微信里用 `/model` / `/effort` 调整，或直接在 Orca 聊天界面改。
+- **精简面板（v1.3.1）** — 已登录首屏只保留：连接状态 Badge（`已连接` / `连接中断`，英文 `Connected` / `Reconnecting`）、**绑定的 Bot** 卡片（仅本机 Bot 下拉 `名称 · agent`；不新建 Bot 或会话）、默认折叠的 **「更多操作」**，以及低调的 **「退出登录」**（两步确认）。不再显示账号 / 主人 / 登录时间、Home Chat 标题/短 id/状态、模型/推理强度/应用、活动状态；仅在 Bot 缺失、没有 Home Chat、Home Chat 缺失或已关闭时显示简短异常提示。
+- **更多操作** — 默认折叠的「更多操作」里只剩 **「同步桌面聊天到微信」**开关（默认开启）。上下文操作改在微信里用命令完成：发送 `/compact [说明]` 或 `/clear`（见[微信命令表](#微信命令表)）；面板不提供压缩说明输入框、`/compact` 或 `/clear` 按钮。
+- **无直接发消息框** — 面板不再提供「给微信发消息」文本框；Home Chat 的回复、桌面镜像与 `[WX_FILE:]` 附件会自动发回微信。模型 / 推理强度与上下文操作（`/compact`、`/clear`）可在微信里用 `/model` / `/effort` / `/compact` / `/clear` 调整，或直接在 Orca 聊天界面改。
 - **断线与异常提示** — 连接中断时 Badge 变为 `连接中断`，并显示失败次数、下次重试时间与原始错误；登录过期提供重新登录入口；Orca 不可达显示「无法连接 Orca（请确认 Orca 正在运行）」；Bot 被删或 Home Chat 缺失/已关闭给出明确指引。
 - **中英双语** — 默认跟随 Orca 界面语言（`language = auto`），也可在设置或面板右上角 `中文` / `EN` 切换里固定为 `zh-CN` / `en`。来自宿主、Orca 或 iLink 的原始错误原样展示；面板自身文案全部有中英两套。
 - **状态栏项** — `wechat-status` 显示 `微信在线` / `微信未登录` / `微信登录中` / `微信登录过期` / `微信重连中`（英文界面为 `WeChat online` / `WeChat not signed in` / `WeChat signing in` / `WeChat sign-in expired` / `WeChat reconnecting`），所有状态都使用宿主的默认中性色；tooltip（`微信 · 在线` / `WeChat · Online` 加上 Bot 与模型详情）不含令牌、完整主人或账号 id。
-- **微信命令** — 在微信里可直接使用 `/bot`、`/model`、`/effort`、`/status`、`/stop`、`/compact`、`/clear`、`/history`、`/sync`、`/help`（见[微信命令表](#微信命令表)）。
+- **微信命令** — 在微信里可直接使用 `/bot`、`/model`、`/effort`、`/status`、`/stop`、`/compact`、`/clear`、`/history`、`/sync`、`/help`；在微信发送 `/help` 可查看逐条说明（另见[微信命令表](#微信命令表)）。
 - **文件与媒体** — 回复里可用 `[WX_FILE:<绝对路径>]` 附带本地文件或图片；微信发来的图片、文件、视频、语音会下载解密到数据目录，并把本地路径附在 Home Chat 消息末尾（见[文件、媒体与附件](#文件媒体与附件)）。
 - **默认保护隐私** — 凭据只保存在私有数据目录；快照、状态栏 tooltip、日志与面板只看到脱敏 id（`demo…@im.bot`、`…1234@im.wechat`）。
 
@@ -57,7 +57,7 @@ orca plugin open local.wechat-panel --panel wechat-panel
    - 如果是从 `orca-im-bridge` 迁移，请先停掉旧版计划任务，再用 **「从旧版 orca-im-bridge 导入登录态（免扫码）」** 代替扫码（见[从 orca-im-bridge 迁移](#从-orca-im-bridge-迁移)）。
 3. 登录后在 **「绑定的 Bot」** 卡片选择一个**已有的** Orca Bot。卡片会解析该 Bot 的 Home Chat（`Home`）；它不会新建 Bot 或会话。若该 Bot 还没有 Home Chat，请先在 Orca 里打开它的 Home Chat。
 4. 用你的微信给刚绑定的微信账号发一条消息。连接器会以 `[微信·主人]` 前缀把它送进所选 Bot 的 Home Chat，并把助手回复发回微信；桌面与微信看到的是同一个 Home Chat。
-5. 随时可在 Orca 聊天界面 / Bot 设置里切换模型或 Agent——微信无需重启即可跟随（每轮发送 / 命令 / 镜像读取前重新 `agent.show` 解析 nativeSid；旧会话失效时重新解析并重试一次）。微信里仍可用 `/model` / `/effort`；面板折叠的 **「更多操作」** 里可执行 `/compact` / `/clear`。
+5. 随时可在 Orca 聊天界面 / Bot 设置里切换模型或 Agent——微信无需重启即可跟随（每轮发送 / 命令 / 镜像读取前重新 `agent.show` 解析 nativeSid；旧会话失效时重新解析并重试一次）。微信里仍可用 `/model` / `/effort`；上下文操作用微信里的 `/compact [说明]` / `/clear`。面板折叠的 **「更多操作」** 里只有桌面聊天同步开关。
 
 面板打开时不会自动请求二维码；只要本地存有有效登录态，worker 激活后就会自动开始轮询。
 
@@ -78,19 +78,20 @@ orca plugin open local.wechat-panel --panel wechat-panel
 
 | 命令 | 作用 |
 | --- | --- |
-| `/help`（或 `/start`） | 显示命令列表，并提醒微信与桌面共享 Home Chat。 |
-| `/bot`（或 `/b`） | 列出本机已有 Orca Bot（序号、名称、agent、是否暂停）。 |
-| `/bot <序号\|名称> [首句]` | 切换微信使用的 Bot（原地切换，不新建 Bot 或会话）；微信任务运行中会被拒绝。 |
-| `/model`（或 `/models`、`/m`） | 列出当前 Home Chat 可用的模型（与 Orca 聊天界面一致）。 |
-| `/model <序号\|id> [effort]` | 通过 `agentSession.setOption` 原地切换 Home Chat 的模型（及可选推理强度），桌面同步生效；缺失字段 / 空 effort 列表会给出可读提示。 |
-| `/effort <级别>` | 调整当前 Home Chat 模型的推理强度（与 Orca 聊天界面一致）。 |
-| `/status` | 回复脱敏后的登录、连接、Bot、Home Chat、模型与活动状态（不含秘密）。 |
-| `/compact [说明]` | 压缩与桌面共享的 Home Chat 上下文；只有当前 Agent 支持时才传递说明。桥侧最长约 195 s，面板请求会提前返回并通过快照推送结果。 |
-| `/clear` | 清空与桌面共享的 Home Chat 上下文（对桌面同样生效）；Home Chat 忙碌时拒绝。 |
-| `/stop` | 停止当前由微信发起的轮次并清空待发的微信队列；不会取消桌面发起的轮次或桌面排队消息。 |
+| `/help`（或 `/start`） | 显示命令列表，每条命令一行说明它做什么。 |
+| `/bot`（或 `/b`） | 查看本机已有 Orca Bot 列表（序号、名称、agent、是否暂停）。 |
+| `/bot <序号\|名称> [首句]` | 切换绑定到该 Bot（微信消息进它的 Home Chat；原地切换，不新建 Bot 或会话）；可带首句立即发送。微信任务运行中会被拒绝。 |
+| `/model`（或 `/models`、`/m`） | 查看当前 Home Chat 可用模型列表（与 Orca 聊天界面一致）。 |
+| `/model <序号\|id> [effort]` | 通过 `agentSession.setOption` 原地切换当前模型（可同时调整推理强度），桌面同步生效；缺失字段 / 空 effort 列表会给出可读提示。 |
+| `/effort <low\|medium\|high\|xhigh\|max>` | 调整当前模型的推理强度；当前模型实际支持哪些级别以 `/model` 显示为准。 |
+| `/status` | 查看连接、当前 Bot、模型和运行状态（登录与 Home Chat 信息脱敏显示，不含秘密）。 |
+| `/compact [说明]` | 压缩当前主聊天的上下文（可选说明要保留的重点）；只有当前 Agent 支持时才传递说明，桥侧最长约 195 s 等待结果。 |
+| `/clear` | 清空当前主聊天的上下文（与桌面共享，请谨慎）；Home Chat 忙碌时拒绝。 |
+| `/stop` | 停止当前这轮回复并清空待发队列；只停微信发起的任务，不会取消桌面发起的轮次或桌面排队消息。 |
 | `/history [N]`（或 `/hist`） | 查看当前 Bot 主聊天最近 `N` 条文字对话（默认 `10`，范围 `1`–`30`；超出范围会收到用法提示）。只读，Home Chat 处于 `working` 时仍可读取已完成的消息。只显示 user / assistant 文本消息（跳过思考、工具调用/结果和 turn 标记）；去掉 `[微信·主人]` 前缀与桥附加的说明行，你发的显示为 `【你】`，Bot 回复显示为 `【<Bot>】`；单条超过 800 字会截断并标记 `…（已截断）`。按时间顺序合并后沿用现有的 2000 字分片发送。 |
-| `/sync [on\|off]` | 查看或开关**桌面 → 微信镜像同步**（默认开启）。重新开启时会把当前最新位置设为基线，关闭期间的消息不会补发。 |
-| `/new` / `/reset` | **不再新建会话。** 只回复「已与桌面共享 Home Chat，不再新建会话」并提示用 `/clear` 清空上下文或用 `/bot` 切换 Bot。 |
+| `/sync` | 查看桌面聊天同步到微信的开关状态。 |
+| `/sync on` / `/sync off` | 打开或关闭**桌面 → 微信镜像同步**（默认开启）。重新开启时会把当前最新位置设为基线，关闭期间的消息不会补发。 |
+| `/new` / `/reset` | **已取消。** 每个 Bot 只有一个 Home Chat；换话题请用 `/clear`，切换 Bot 用 `/bot`。 |
 
 其它文本会以 `[微信·主人] <文本>` 形式送进所选 Bot 的 Home Chat，并附一行提示：Bot 可在回复里写 `[WX_FILE:<绝对路径>]` 来发送本地附件。只接受已绑定主人的私聊；群聊和其它发送者会被忽略。
 
@@ -121,7 +122,7 @@ orca plugin open local.wechat-panel --panel wechat-panel
 
 ## 权限与隐私
 
-`orca plugin inspect . --json`（版本 1.3.0）：
+`orca plugin inspect . --json`（版本 1.3.1）：
 
 - **执行级别**：`trusted-worker` — 在 Orca 宿主机上的独立 Node.js 进程中运行插件自己的代码，拥有当前用户账户在这台机器上的访问权限。
 - **能力（capabilities）**：`settings:own` — 读取并修改插件自己的设置。
@@ -159,7 +160,7 @@ login-qr.png                       仅在点「在系统查看器中打开二维
 
 ### 割接步骤（旧桥 → 新桥）
 
-1. **准备** — 安装/升级插件（1.3.0），记下如何恢复旧任务。观察期结束前保留旧数据目录与旧计划任务，先不要删除任何东西。
+1. **准备** — 安装/升级插件（1.3.1），记下如何恢复旧任务。观察期结束前保留旧数据目录与旧计划任务，先不要删除任何东西。
 2. **停止旧桥任务**（先不要删除）：
    ```powershell
    schtasks /End /TN "com.orca.bot.im-bridge.weixin"
@@ -211,7 +212,7 @@ login-qr.png                       仅在点「在系统查看器中打开二维
 无构建步骤：Orca 直接加载 `.ts` / `.tsx`；`.orca/` 下的类型由 `orca plugin types .`（或 `dev watch`）生成，不入库。
 
 ```sh
-orca plugin validate .          # 校验 orca-plugin.json（版本 1.3.0，engines.orca >= 1.4.316）
+orca plugin validate .          # 校验 orca-plugin.json（版本 1.3.1，engines.orca >= 1.4.316）
 orca plugin test .              # 在 Node 里跑 src/**/*.test.ts(x)；所有外部服务均为假实现
 orca plugin check .             # 渲染 src/panel.check.ts 的全部场景；应为 0 issue / 0 warning
 orca plugin inspect . --json    # 查看贡献与权限清单
@@ -221,7 +222,7 @@ npm install && npx tsc -p .     # 可选类型检查（需要 node_modules 里�
 
 - **测试绝不访问真实微信 / iLink、真实 Orca runtime 或真实旧桥数据目录。** `src/bridge/test-utils.ts` 的本地回环假 HTTP 服务冒充 iLink，内存假 RPC 冒充 Orca；旧版导入测试在系统临时目录里构造演示假数据的临时目录。worker 的真实 coordinator 冒烟测试传入一个不存在的 `legacyDir`，连本机旧桥目录都不会探测。
 - `src/panel.check.ts` 渲染 8 个场景：`logged-out`、`logged-out-legacy`（旧版导入入口）、`qr-wait`、`online-idle`、`mirror-off`、`home-chat-closed`、`expired`（英文）、`runtime-unreachable`。
-- 1.3.0 测试规模：**12 个测试文件、190 个测试**（`orca plugin test .`），覆盖桥模块、媒体/附件、QR 编码器与 PNG 写入器、旧版导入器、`/history`、桌面 → 微信镜像同步、跨 Agent / nativeSid 重解析与脱敏 Antigravity 形态 fixture、worker 生命周期/推送/状态栏、精简面板与 i18n。
+- 1.3.1 测试规模：**12 个测试文件、188 个测试**（`orca plugin test .`），覆盖桥模块、媒体/附件、QR 编码器与 PNG 写入器、旧版导入器、`/history`、桌面 → 微信镜像同步、跨 Agent / nativeSid 重解析与脱敏 Antigravity 形态 fixture、worker 生命周期/推送/状态栏、精简面板与 i18n。
 
 ### 源码目录
 
@@ -258,6 +259,7 @@ docs/
 - **旧版导入的 token 过期**：离线无法验证 token；过期时第一次轮询就会变为「登录已过期」，重新扫码即可。导入器对旧数据只读，但要求旧数据符合上述字段结构（`config.json`、账号凭据、同步游标、上下文令牌）。
 - **面板内二维码可扫性**：Orca 代码块自带少量行距与字距，直接截屏面板里的半块二维码未必能被所有扫码器稳定识别；请优先用「在系统查看器中打开二维码」（标准 PNG）或复制登录链接作为可靠兜底。编码器本身已与参考实现比对，生成的 PNG 在测试中可正常解码。
 - **`/new` 已移除**：`/new`、`/reset` 只会解释共享 Home Chat；需要清空上下文用 `/clear`，切换 Bot 用 `/bot`。连接器绝不新建 Bot 或会话。
+- **上下文操作在微信里（v1.3.1）**：面板不再提供 `/compact` 或 `/clear` 控件；请在微信发送 `/compact [说明]` 或 `/clear`（面板「更多操作」折叠里只剩桌面聊天同步开关）。
 - **模型 / Agent 切换**：面板不再提供模型或推理强度控件；请直接在 Orca 聊天界面 / Bot 设置里切换（微信会自动跟随），或在微信里用 `/model` / `/effort`（通过 `agentSession.setOption` 作用于当前 Home Chat）。面板不提供「设为 Bot 默认」（`bots.update setupEdit`）。
 - **主要在 Windows + Orca 1.4.316 上验证**；macOS/Linux 的数据路径与系统查看器命令已实现但未实测。
 - **没有日志界面**：面板保持紧凑、对小白友好；worker 的简短日志（含脱敏 id）走 `orca.log`。

@@ -9,7 +9,6 @@ const DATA_DIR_LABEL = '%LOCALAPPDATA%\\orca-wechat-bridge'
 const DEMO_QR = 'https://example.com/wechat-login?token=demo-qr-not-a-real-credential'
 const MORE_TITLE_ZH = '更多操作'
 const MORE_TITLE_EN = 'More actions'
-const COMPACT_LABEL_ZH = '压缩说明（可选）'
 
 function baseSnapshot(overrides: Partial<BridgeSnapshotV2> = {}): BridgeSnapshot {
   return {
@@ -44,7 +43,6 @@ function loggedInSnapshot(overrides: Partial<BridgeSnapshot> = {}): BridgeSnapsh
       id: 'claude-sonnet',
       label: 'Claude Sonnet',
       effort: 'high',
-      compactInstructions: true,
       models: [
         { id: 'claude-sonnet', label: 'Claude Sonnet', efforts: ['low', 'high'], defaultEffort: 'high' },
         { id: 'claude-opus', label: 'Claude Opus', efforts: ['low', 'high', 'max'], defaultEffort: 'high' }
@@ -430,7 +428,7 @@ test('logged in: only connection status, bound Bot, More actions and low-key log
   assert.equal(view.find({ type: 'Button', text: '退出登录' })?.disabled, false)
   assert.equal(view.find({ text: /退出会停止接收微信消息/ }), null)
 
-  // More actions is folded by default; mirror and context actions live inside.
+  // More actions is folded by default and contains only the mirror switch.
   const more = view.find({ type: 'Collapsible', label: MORE_TITLE_ZH })
   assert.ok(more)
   assert.equal(view.find({ type: 'Switch', label: '同步桌面聊天到微信' }), null)
@@ -438,9 +436,13 @@ test('logged in: only connection status, bound Bot, More actions and low-key log
   assert.equal(view.find({ type: 'Button', text: '清空上下文（/clear）' }), null)
   await view.toggle(more)
   assert.ok(view.find({ type: 'Switch', label: '同步桌面聊天到微信' }))
-  assert.ok(view.find({ type: 'Button', text: '压缩上下文（/compact）' }))
-  assert.ok(view.find({ type: 'Button', text: '清空上下文（/clear）' }))
-  assert.ok(view.find({ text: '会清空与桌面共享的 Home Chat 上下文。' }))
+  assert.ok(view.find({ text: '只镜像之后的新消息（最终文本）；不回放旧历史，旧内容可发送 /history 查看。' }))
+  assert.equal(view.find({ type: 'Button', text: '压缩上下文（/compact）' }), null)
+  assert.equal(view.find({ type: 'Button', text: '清空上下文（/clear）' }), null)
+  assert.equal(view.find({ text: '压缩说明（可选）' }), null)
+  assert.equal(view.find({ text: '确认清空' }), null)
+  assert.equal(view.find({ text: '会清空与桌面共享的 Home Chat 上下文。' }), null)
+  assert.equal(view.find({ type: 'Textarea' }), null)
 
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])
@@ -547,12 +549,22 @@ test('desktop mirror toggle lives in More actions and sends wechat.setMirror', a
   await view.unmount()
 })
 
-test('send-to-WeChat box is removed from the panel', async () => {
+test('send-to-WeChat and context-action controls are removed from the panel', async () => {
   const snapshot = loggedInSnapshot()
+  const requested: string[] = []
   const host = hostFor(snapshot, {
     extras: {
       'wechat.send': () => {
+        requested.push('wechat.send')
         throw new Error('wechat.send must not be requested by the panel')
+      },
+      'wechat.compact': () => {
+        requested.push('wechat.compact')
+        throw new Error('wechat.compact must not be requested by the panel')
+      },
+      'wechat.clear': () => {
+        requested.push('wechat.clear')
+        throw new Error('wechat.clear must not be requested by the panel')
       }
     }
   })
@@ -561,10 +573,19 @@ test('send-to-WeChat box is removed from the panel', async () => {
   assert.equal(view.find({ type: 'Textarea' }), null)
   assert.equal(view.find({ label: '消息内容' }), null)
   assert.equal(view.find({ type: 'Button', text: '发送' }), null)
-  await view.toggle(view.find({ type: 'Collapsible', label: MORE_TITLE_ZH })!)
+  const more = view.find({ type: 'Collapsible', label: MORE_TITLE_ZH })
+  assert.ok(more)
+  await view.toggle(more)
   assert.equal(view.find({ label: '消息内容' }), null)
   assert.equal(view.find({ type: 'Button', text: '发送' }), null)
-  assert.ok(view.find({ label: COMPACT_LABEL_ZH }))
+  assert.equal(view.find({ type: 'Textarea' }), null)
+  assert.equal(view.find({ label: '压缩说明（可选）' }), null)
+  assert.equal(view.find({ type: 'Button', text: '压缩上下文（/compact）' }), null)
+  assert.equal(view.find({ type: 'Button', text: '清空上下文（/clear）' }), null)
+  assert.equal(view.find({ type: 'Button', text: '确认清空' }), null)
+  assert.equal(view.find({ text: '会清空与桌面共享的 Home Chat 上下文。' }), null)
+  assert.ok(view.find({ type: 'Switch', label: '同步桌面聊天到微信' }))
+  assert.deepEqual(requested, [])
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])
   await view.unmount()
@@ -577,7 +598,7 @@ test('timeouts and thrown request errors surface as readable notices', async () 
       'wechat.selectBot': () => {
         throw hostError('timeout', 'request timed out')
       },
-      'wechat.clear': () => {
+      'wechat.setMirror': () => {
         throw hostError('internal', 'boom')
       }
     }
@@ -587,8 +608,7 @@ test('timeouts and thrown request errors surface as readable notices', async () 
   assert.ok(view.find({ text: '操作超时，请稍后重试。' }))
 
   await view.toggle(view.find({ type: 'Collapsible', label: MORE_TITLE_ZH })!)
-  await view.press({ type: 'Button', text: '清空上下文（/clear）' })
-  await view.press({ type: 'Button', text: '确认清空' })
+  await view.toggle({ label: '同步桌面聊天到微信' })
   assert.ok(view.find({ text: '操作失败：boom' }))
 
   assert.deepEqual(view.errors, [])
@@ -596,7 +616,7 @@ test('timeouts and thrown request errors surface as readable notices', async () 
   await view.unmount()
 })
 
-test('two-step confirmations guard logout and clear', async () => {
+test('two-step confirmation guards logout', async () => {
   const snapshot = loggedInSnapshot()
   const seen: string[] = []
   const host = hostFor(snapshot, {
@@ -608,10 +628,6 @@ test('two-step confirmations guard logout and clear', async () => {
           snapshot: loggedOut,
           result: action(loggedOut, { kind: 'logout-ok' })
         }
-      },
-      'wechat.clear': () => {
-        seen.push('clear')
-        return action(snapshot, { kind: 'clear-ok' })
       }
     }
   })
@@ -631,75 +647,9 @@ test('two-step confirmations guard logout and clear', async () => {
   assert.ok(view.find({ text: '已退出登录。' }))
   assert.ok(view.find({ type: 'Button', text: '登录微信' }))
 
-  // Re-login for the clear two-step flow.
-  await view.post('wechat.state', { snapshot })
-  await view.toggle(view.find({ type: 'Collapsible', label: MORE_TITLE_ZH })!)
-  await view.press({ type: 'Button', text: '清空上下文（/clear）' })
-  assert.deepEqual(seen, ['logout'])
-  assert.ok(view.find({ type: 'Button', text: '确认清空' }))
-  await view.press({ type: 'Button', text: '取消' })
-  assert.deepEqual(seen, ['logout'])
-  await view.press({ type: 'Button', text: '清空上下文（/clear）' })
-  await view.press({ type: 'Button', text: '确认清空' })
-  assert.deepEqual(seen, ['logout', 'clear'])
-  assert.ok(view.find({ text: '已清空与桌面共享的 Home Chat 上下文。' }))
-
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])
   await view.unmount()
-})
-
-test('compact: optional instructions respect compactInstructions and running results arrive via push', async () => {
-  const snapshot = loggedInSnapshot()
-  const runningSnapshot = loggedInSnapshot({ busyAction: 'compact' })
-  const doneSnapshot = loggedInSnapshot({
-    busyAction: null,
-    lastResult: { at: 123, ok: true, kind: 'compact-ok', message: 'Compacted.' }
-  })
-  const seen: unknown[] = []
-  const host = hostFor(snapshot, {
-    extras: {
-      'wechat.compact': (input: Record<string, unknown> | undefined) => {
-        seen.push(input ?? {})
-        return action(runningSnapshot, {
-          ok: false,
-          kind: 'compact-running',
-          message: 'Compaction continues in the background.'
-        })
-      }
-    }
-  })
-  const view = await mount(panel, { host })
-  await view.toggle(view.find({ type: 'Collapsible', label: MORE_TITLE_ZH })!)
-  await view.type({ label: COMPACT_LABEL_ZH }, 'keep the deployment notes')
-  await view.press({ type: 'Button', text: '压缩上下文（/compact）' })
-  assert.equal(JSON.stringify(seen), JSON.stringify([{ instructions: 'keep the deployment notes' }]))
-  assert.ok(view.find({ text: '压缩已在后台继续执行，完成后会提示。' }))
-
-  await view.post('wechat.state', { snapshot: doneSnapshot })
-  assert.ok(view.find({ text: '已压缩与桌面共享的 Home Chat 上下文。' }))
-  await view.unmount()
-
-  // When the agent does not accept compaction instructions, the field is disabled with a hint.
-  const noInstructions = loggedInSnapshot({
-    model: { id: 'model-z', label: 'Model Z', models: [] }
-  })
-  const plainHost = hostFor(noInstructions, {
-    extras: {
-      'wechat.compact': (input: Record<string, unknown> | undefined) => {
-        seen.push(input ?? {})
-        return action(noInstructions, { kind: 'compact-ok' })
-      }
-    }
-  })
-  const plain = await mount(panel, { host: plainHost })
-  await plain.toggle(plain.find({ type: 'Collapsible', label: MORE_TITLE_ZH })!)
-  assert.equal(plain.find({ label: COMPACT_LABEL_ZH })?.disabled, true)
-  assert.ok(plain.find({ text: '当前 Agent 不支持附带压缩说明，将直接执行 /compact。' }))
-  await plain.press({ type: 'Button', text: '压缩上下文（/compact）' })
-  assert.deepEqual(seen[seen.length - 1], {})
-  assert.deepEqual(plain.errors, [])
-  await plain.unmount()
 })
 
 test('push updates: connection badge, runtime unreachable and Bot/Home Chat anomalies', async () => {

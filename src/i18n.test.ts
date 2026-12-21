@@ -43,7 +43,6 @@ const loggedIn = (overrides: Partial<BridgeSnapshotV2> = {}): BridgeSnapshot =>
       id: 'model-a',
       label: 'Model A',
       effort: 'high',
-      compactInstructions: true,
       models: [{ id: 'model-a', label: 'Model A', efforts: ['low', 'high'] }]
     },
     ...overrides
@@ -228,9 +227,6 @@ test('action results localize every kind and keep raw errors as-is', () => {
     actionResultText('en', result({ kind: 'mirror-ok', snapshot: loggedIn({ mirror: { enabled: false } }) })),
     'Desktop chat mirroring to WeChat is off.'
   )
-  assert.equal(actionResultText('zh-CN', result({ kind: 'clear-ok' })), '已清空与桌面共享的 Home Chat 上下文。')
-  assert.equal(actionResultText('en', result({ kind: 'compact-ok' })), 'Compacted the Home Chat context shared with the desktop.')
-  assert.match(actionResultText('en', result({ ok: false, kind: 'compact-skipped', snapshot: loggedIn() })), /skipped/i)
 
   // Raw host errors stay verbatim and are not translated.
   // Legacy import: success carries the single-poller reminder; failures are localized and keep raw text.
@@ -277,10 +273,6 @@ test('action results localize every kind and keep raw errors as-is', () => {
     'home_chat',
     'runtime_unavailable',
     'fence',
-    'compact-failed',
-    'running',
-    'compact-running',
-    'clear-running',
     'open-qr-ok',
     'open-qr-failed',
     'open-qr-no-qr',
@@ -299,7 +291,7 @@ test('action results localize every kind and keep raw errors as-is', () => {
   assert.equal(actionResultTone({ ok: true, kind: 'select-bot-ok' }), 'success')
   assert.equal(actionResultTone({ ok: true, kind: 'legacy-import-ok' }), 'success')
   assert.equal(actionResultTone({ ok: false, kind: 'legacy-import-invalid' }), 'danger')
-  assert.equal(actionResultTone({ ok: false, kind: 'compact-running' }), 'warning')
+  assert.equal(actionResultTone({ ok: false, kind: 'busy' }), 'warning')
   assert.equal(actionResultTone({ ok: false, kind: 'failed' }), 'danger')
   assert.equal(noticeTitle('zh-CN', 'success'), '操作完成')
   assert.equal(noticeTitle('en', 'danger'), 'Action failed')

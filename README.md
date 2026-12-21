@@ -15,13 +15,13 @@ The connector is organised around **Orca Bots**: messages from your personal WeC
 - **First-use guidance** — while signed out the login card explains the three steps: sign in with WeChat (scan the QR code and confirm on your phone), pick an existing Orca Bot below, then messages sent to that WeChat go to the Bot's Home Chat.
 - **QR sign-in** — a WeChat login QR code rendered in the panel, automatic QR refresh (counted), "Open QR code in system viewer" (writes a standard `login-qr.png` to the data directory and opens it with the system viewer), the login link (marked "do not share"), and cancel / regenerate. The QR content lives in memory and in the login snapshot only while signing in; it is never written to `state.json`.
 - **Optional legacy sign-in import** — when signed out or expired and a readable legacy `orca-im-bridge` login is found, a button **"Import sign-in from legacy orca-im-bridge (no scan)"** appears. It copies the old login read-only into the new data directory (see [Migrating from orca-im-bridge](#migrating-from-orca-im-bridge)). The old data is never modified.
-- **Minimal panel (v1.3.0)** — the signed-in first screen shows only the connection status badge (`已连接` / `连接中断`, or `Connected` / `Reconnecting`), a **Bound Bot** card with the local Bot selector (`Name · agent`; no Bot or chat is ever created), a collapsed **More actions** section, and a low-key **Sign out** button (two-step confirmation). Account / owner / sign-in time, Home Chat details, model / effort controls and activity labels are no longer shown; brief hints appear only for anomalies (missing Bot, no/missing/closed Home Chat).
-- **More actions** — inside the default-collapsed fold: **Sync desktop chat to WeChat** (on by default), `/compact` (optional instructions only when the current agent supports them) and `/clear` (warning + two-step confirmation). Long context operations return immediately; the final result is pushed to the open panel.
-- **No direct-send box** — the panel no longer sends ad-hoc messages to WeChat; replies from the Home Chat, desktop mirroring and `[WX_FILE:]` attachments are delivered automatically. Model/effort switching is still available from WeChat with `/model` / `/effort` or directly in Orca's chat UI.
+- **Minimal panel (v1.3.1)** — the signed-in first screen shows only the connection status badge (`已连接` / `连接中断`, or `Connected` / `Reconnecting`), a **Bound Bot** card with the local Bot selector (`Name · agent`; no Bot or chat is ever created), a collapsed **More actions** section, and a low-key **Sign out** button (two-step confirmation). Account / owner / sign-in time, Home Chat details, model / effort controls and activity labels are no longer shown; brief hints appear only for anomalies (missing Bot, no/missing/closed Home Chat).
+- **More actions** — inside the default-collapsed fold there is only **Sync desktop chat to WeChat** (on by default). Context operations live in WeChat as commands: send `/compact [instructions]` or `/clear` there (see the [command table](#wechat-commands)). The panel has no context-action inputs or buttons.
+- **No direct-send box** — the panel no longer sends ad-hoc messages to WeChat; replies from the Home Chat, desktop mirroring and `[WX_FILE:]` attachments are delivered automatically. Model/effort switching and context actions (`/compact`, `/clear`) are available from WeChat with `/model` / `/effort` / `/compact` / `/clear`, or directly in Orca's chat UI.
 - **Connection and error guidance** — connection badge turns to `连接中断` with failure count, next retry time and raw error; expired sign-in with a re-login entry; "Cannot reach Orca (make sure Orca is running)"; missing/deleted Bot and missing/closed Home Chat guidance.
 - **Bilingual UI (简体中文 / English)** — follows Orca's UI language by default (`language = auto`) or can be pinned to `zh-CN` / `en` in Settings or with the `中文` / `EN` switch in the panel header. Raw errors from the host, Orca or iLink are shown verbatim; every panel string is translated.
 - **Status bar item** — `wechat-status` shows `微信在线` / `微信未登录` / `微信登录中` / `微信登录过期` / `微信重连中` (or `WeChat online` / `WeChat not signed in` / `WeChat signing in` / `WeChat sign-in expired` / `WeChat reconnecting`) and always uses the host's neutral default color. Its tooltip (`微信 · 在线` / `WeChat · Online`, plus Bot and model details) never carries tokens, full owner or account ids.
-- **WeChat commands** — `/bot`, `/model`, `/effort`, `/status`, `/stop`, `/compact`, `/clear`, `/history`, `/sync` and `/help` work directly from WeChat (see the [command table](#wechat-commands)).
+- **WeChat commands** — `/bot`, `/model`, `/effort`, `/status`, `/stop`, `/compact`, `/clear`, `/history`, `/sync` and `/help` work directly from WeChat; send `/help` there for the one-line-per-command list (also see the [command table](#wechat-commands)).
 - **Files and media** — replies can attach local files or images with `[WX_FILE:<absolute path>]`; inbound WeChat images, files, video and voice are downloaded and decrypted into the data directory, and their local paths are added to the Home Chat message (see [Files, media and attachments](#files-media-and-attachments)).
 - **Privacy by default** — credentials stay in the private data directory; snapshots, status-bar tooltips, logs and the panel only see masked ids (`demo…@im.bot`, `…1234@im.wechat`).
 
@@ -57,7 +57,7 @@ The plugin is a `trusted-worker` plugin, so the first install or enable asks for
    - If you are migrating from `orca-im-bridge`, stop the old scheduled task first and use **Import sign-in from legacy orca-im-bridge (no scan)** instead of scanning (see [Migrating from orca-im-bridge](#migrating-from-orca-im-bridge)).
 3. After signing in, open the **Bound Bot** card and choose an **existing** Orca Bot. The card resolves that Bot's Home Chat (`Home`); it never creates a Bot or a chat. If the Bot has no Home Chat, open the Home Chat in Orca first.
 4. Send a message from your own WeChat to the WeChat account you linked. The connector delivers it to the selected Bot's Home Chat with a `[微信·主人]` prefix and replies with the assistant's answer. The desktop and WeChat share the same Home Chat.
-5. Change the model or agent in Orca's chat UI / Bot settings whenever you like — WeChat keeps working with no restart (it re-resolves the current native session before each turn / command / mirror read and retries once if the old session is gone). From WeChat you can still use `/model` / `/effort`; use `/compact` / `/clear` in the folded **More actions** section of the panel.
+5. Change the model or agent in Orca's chat UI / Bot settings whenever you like — WeChat keeps working with no restart (it re-resolves the current native session before each turn / command / mirror read and retries once if the old session is gone). From WeChat you can still use `/model` / `/effort`; send `/compact [instructions]` or `/clear` from WeChat for context actions. The panel's folded **More actions** section contains only the desktop-to-WeChat mirror switch.
 
 The panel does not request a QR code automatically when opened; the worker starts polling automatically on activation whenever a stored valid login exists.
 
@@ -78,19 +78,20 @@ Send these commands from WeChat as a direct message from the bound owner:
 
 | Command | What it does |
 | --- | --- |
-| `/help` (or `/start`) | Show the command list and a reminder that WeChat and the desktop share the Home Chat. |
+| `/help` (or `/start`) | Show the command list, one line per command explaining what it does. |
 | `/bot` (or `/b`) | List the existing local Orca Bots (index, name, agent, paused marker). |
-| `/bot <index\|name> [first message]` | Switch the Bot used for WeChat messages (switches in place; no Bot or chat is created). Refused while a WeChat turn is running. |
+| `/bot <index\|name> [first message]` | Switch the Bot bound to WeChat (messages go to that Bot's Home Chat; switches in place, no Bot or chat is created). An optional first message is sent right away. Refused while a WeChat turn is running. |
 | `/model` (or `/models`, `/m`) | List the models available to the current Home Chat (same options as Orca's chat UI). |
-| `/model <index\|id> [effort]` | Switch the Home Chat model (and optional effort) in place via `agentSession.setOption`; the desktop sees the same change. Missing model fields / empty effort lists are handled gracefully with a readable reply. |
-| `/effort <level>` | Change the reasoning effort of the current Home Chat model (same options as Orca's chat UI). |
-| `/status` | Reply with masked login, connection, Bot, Home Chat, model and activity information (no secrets). |
-| `/compact [instructions]` | Compact the shared Home Chat context. Instructions are passed only if the agent supports them. Takes up to ~195 s on the bridge side; the panel request returns early and receives the result via a snapshot push. |
-| `/clear` | Clear the shared Home Chat context (with the same effect on the desktop). Refused while the Home Chat is busy. |
-| `/stop` | Stop the current WeChat-originated turn and clear the pending WeChat queue; desktop-initiated turns and queued desktop messages are never cancelled. |
+| `/model <index\|id> [effort]` | Switch the current model (and optionally its effort) in place via `agentSession.setOption`; the desktop sees the same change. Missing model fields / empty effort lists are handled gracefully with a readable reply. |
+| `/effort <low\|medium\|high\|xhigh\|max>` | Change the reasoning effort of the current model; the levels a model actually supports are shown by `/model`. |
+| `/status` | Show connection, current Bot, model and running state (with masked login/Home Chat details, no secrets). |
+| `/compact [instructions]` | Compact the current main chat's context (optional focus/instructions to keep). Instructions are passed only if the agent supports them; the bridge waits up to ~195 s for the result. |
+| `/clear` | Clear the current main chat's context. Shared with the desktop, so use with care; refused while the Home Chat is busy. |
+| `/stop` | Stop the current reply and clear the pending WeChat queue. Only affects WeChat-originated turns; desktop-initiated turns and queued desktop messages are never cancelled. |
 | `/history [N]` (or `/hist`) | Show the latest `N` text messages from the selected Bot's Home Chat (default `10`, range `1`–`30`; out-of-range input gets a usage hint). Read-only, also works while the Home Chat is `working`. Only user/assistant text messages are shown (reasoning, tool calls/results and turn markers are skipped); the `[微信·主人]` prefix and bridge hint line are stripped, user lines are marked `【你】`, assistant lines `【<Bot>】`, and any single message over 800 characters is truncated with `…（已截断）`. Delivered in order through the normal 2000-character chunking. |
-| `/sync [on\|off]` | Show or toggle **desktop → WeChat mirroring** (`on` by default). Turning it back on starts a fresh baseline, so messages from while it was off are not replayed. |
-| `/new` / `/reset` | **No longer creates a new chat.** Replies that WeChat and the desktop share the Home Chat; use `/clear` to clear context or `/bot` to switch Bots. |
+| `/sync` | Show the desktop-to-WeChat mirror switch state. |
+| `/sync on` / `/sync off` | Turn **desktop → WeChat mirroring** on or off (`on` by default). Turning it back on starts a fresh baseline, so messages from while it was off are not replayed. |
+| `/new` / `/reset` | **Retired.** Each Bot has only one Home Chat; to change topic use `/clear`, or `/bot` to switch Bots. |
 
 Other messages go to the selected Bot's Home Chat as `[微信·主人] <text>` plus a short hint that the Bot can reply with `[WX_FILE:<absolute path>]` for local attachments. Only direct messages from the bound owner are accepted; group messages and other senders are ignored.
 
@@ -121,7 +122,7 @@ The bridge targets the shared Orca `agentSession.*` contract and was verified ag
 
 ## Permissions and privacy
 
-`orca-plugin inspect . --json` (version 1.3.0):
+`orca-plugin inspect . --json` (version 1.3.1):
 
 - **Execution profile**: `trusted-worker` — runs its own code in a separate Node.js process on the Orca host with your user account's access to that machine.
 - **Capabilities**: `settings:own` — read and change the plugin's own settings.
@@ -159,7 +160,7 @@ login-qr.png                       only written when you click "Open QR code in 
 
 ### Cutover steps (old bridge → new bridge)
 
-1. **Prepare** — install/update the plugin (version 1.3.0) and note how to restore the old task. Keep the old data directory and scheduled task until the observation period ends; do not delete anything yet.
+1. **Prepare** — install/update the plugin (version 1.3.1) and note how to restore the old task. Keep the old data directory and scheduled task until the observation period ends; do not delete anything yet.
 2. **Stop the old bridge task** (do not delete it):
    ```powershell
    schtasks /End /TN "com.orca.bot.im-bridge.weixin"
@@ -211,7 +212,7 @@ If the new bridge has a blocking problem during the observation period:
 No build step: Orca loads `.ts` / `.tsx` directly; typings under `.orca/` are generated by `orca plugin types .` (or `dev watch`) and are not committed.
 
 ```sh
-orca plugin validate .          # validate orca-plugin.json (version 1.3.0, engines.orca >= 1.4.316)
+orca plugin validate .          # validate orca-plugin.json (version 1.3.1, engines.orca >= 1.4.316)
 orca plugin test .              # run src/**/*.test.ts(x) in Node; all external services are faked
 orca plugin check .             # render every scenario in src/panel.check.ts; expect 0 issues / 0 warnings
 orca plugin inspect . --json    # contributions and access list
@@ -221,7 +222,7 @@ npm install && npx tsc -p .     # optional type check (needs @types/node and typ
 
 - **Tests never touch real WeChat / iLink, the real Orca runtime, or the real legacy data directory.** Fake loopback HTTP servers (`src/bridge/test-utils.ts`) stand in for iLink, an in-memory RPC fake stands in for Orca, and legacy-import tests build throwaway directories under the system temp directory with demo values. The real-coordinator worker smoke tests pass a non-existent `legacyDir` so the machine's old bridge directory is not even probed.
 - `src/panel.check.ts` renders eight scenarios: `logged-out`, `logged-out-legacy` (import entry), `qr-wait`, `online-idle`, `mirror-off`, `home-chat-closed`, `expired` (English) and `runtime-unreachable`.
-- Test suite at 1.3.0: **12 test files, 190 tests** (`orca plugin test .`), covering the bridge modules, media/attachments, the QR encoder and PNG writer, the legacy importer, `/history`, desktop → WeChat mirroring, cross-agent/session re-resolution and sanitized Antigravity-shaped fixtures, worker lifecycle/pushes/status bar, the slim panel and i18n.
+- Test suite at 1.3.1: **12 test files, 188 tests** (`orca plugin test .`), covering the bridge modules, media/attachments, the QR encoder and PNG writer, the legacy importer, `/history`, desktop → WeChat mirroring, cross-agent/session re-resolution and sanitized Antigravity-shaped fixtures, worker lifecycle/pushes/status bar, the slim panel and i18n.
 
 ### Source layout
 
@@ -258,6 +259,7 @@ docs/
 - **Legacy import token expiry**: the token cannot be validated offline; an expired legacy token is reported as "Sign-in expired" on the first poll so you can scan a new QR code. The importer is read-only on the old data but expects the documented field shapes (`config.json`, account, sync cursor, context tokens).
 - **Panel QR scannability**: Orca's code block adds small line and letter gaps, so a screenshot of the in-panel half-block QR may not be decoded reliably by some scanners. Use **Open QR code in system viewer** (standard PNG) or copy the login link — both are reliable fallbacks. The encoder itself was verified against a reference implementation and the generated PNGs were decoded successfully in testing.
 - **`/new` is removed**: `/new` and `/reset` only explain the shared Home Chat; use `/clear` (clears shared context) or `/bot` (switches Bot). No Bot or chat is ever created by the connector.
+- **Context actions live in WeChat (v1.3.1)**: the panel has no `/compact` or `/clear` controls; send `/compact [instructions]` or `/clear` in WeChat instead (the panel's **More actions** fold contains only the desktop-to-WeChat mirror switch).
 - **Model / agent switching** — the panel no longer has model or effort controls; change them in Orca's chat UI / Bot settings (WeChat follows automatically) or use `/model` / `/effort` from WeChat (`agentSession.setOption` on the current Home Chat). The panel does not offer "set as Bot default" (`bots.update setupEdit`).
 - **Primary verification is on Windows with Orca 1.4.316.** macOS/Linux data paths and system-viewer commands are implemented but untested.
 - **No logging UI**: the panel is intentionally compact and beginner-friendly; detailed worker logs go through `orca.log` (short lines with masked ids).

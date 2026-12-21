@@ -43,7 +43,6 @@ const loggedInBase: Partial<BridgeSnapshotV2> = {
     id: 'claude-sonnet',
     label: 'Claude Sonnet',
     effort: 'high',
-    compactInstructions: true,
     models: [
       { id: 'claude-sonnet', label: 'Claude Sonnet', efforts: ['low', 'high'], defaultEffort: 'high' },
       { id: 'claude-opus', label: 'Claude Opus', efforts: ['low', 'high', 'max'], defaultEffort: 'high' }

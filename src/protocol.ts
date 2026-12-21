@@ -80,8 +80,6 @@ export interface BridgeModelView {
   label: string
   effort?: string
   models: BridgeModelOption[]
-  /** True when the agent accepts optional `/compact` instructions. */
-  compactInstructions?: boolean
 }
 
 export interface BridgeActivityView {
@@ -127,13 +125,6 @@ export type ActionResultKind =
   | 'select-bot-ok'
   | 'set-model-ok'
   | 'mirror-ok'
-  | 'clear-ok'
-  | 'compact-ok'
-  | 'compact-skipped'
-  | 'compact-failed'
-  | 'running'
-  | 'compact-running'
-  | 'clear-running'
   | 'open-qr-ok'
   | 'open-qr-failed'
   | 'open-qr-no-qr'
@@ -156,20 +147,8 @@ export interface ActionResultV2 {
   snapshot: BridgeSnapshot
 }
 
-/** A background action result carried to the panel through snapshot pushes. */
-export interface SnapshotNotice {
-  at: number
-  ok: boolean
-  kind: ActionResultKind
-  message: string
-  error?: string
-  detail?: string
-}
-
-/** Snapshot as posted by the worker; extends the coordinator snapshot with the last notice. */
-export interface BridgeSnapshot extends BridgeSnapshotV2 {
-  lastResult?: SnapshotNotice
-}
+/** Snapshot as posted by the worker (coordinator snapshot view). */
+export type BridgeSnapshot = BridgeSnapshotV2
 
 declare module 'orca' {
   interface PluginRequests {
@@ -197,10 +176,6 @@ declare module 'orca' {
     'wechat.selectBot': { input: { botId: string }; output: ActionResultV2 }
     /** Enables or disables mirroring desktop Home Chat turns to WeChat (re-enabling starts a fresh baseline). */
     'wechat.setMirror': { input: { enabled: boolean }; output: ActionResultV2 }
-    /** Runs `/compact` in the background; returns `compact-running` when it outlives the wait. */
-    'wechat.compact': { input: { instructions?: string } | undefined; output: ActionResultV2 }
-    /** Runs `/clear` on the shared Home Chat in the background. */
-    'wechat.clear': { output: ActionResultV2 }
   }
   interface PluginPanelEvents {
     /** Posted by the worker (throttled, on change) whenever the snapshot changes. */

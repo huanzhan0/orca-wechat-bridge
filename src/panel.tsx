@@ -24,7 +24,6 @@ import {
   Stack,
   Switch,
   Text,
-  Textarea,
   type PanelContext
 } from 'orca'
 import {
@@ -56,14 +55,9 @@ const busyAtom = atom<string | null>(null)
 /** The persisted `language` setting: auto / zh-CN / en. */
 const languageAtom = atom<LanguageSetting>('auto')
 const noticeAtom = atom<Notice | null>(null)
-/** Draft inputs are kept in memory only, never persisted to storage. */
-const compactAtom = atom('')
 const logoutConfirmAtom = atom(false)
-const clearConfirmAtom = atom(false)
 /** The UI language the worker was last told about; avoids redundant refreshes. */
 const lastReportedLangAtom = atom<UiLanguage | null>(null)
-/** `at` of the last background result already folded into the notice area. */
-const lastSeenResultAtAtom = atom<number | null>(null)
 
 type NoticeKey = 'refresh-failed' | 'action-failed' | 'timeout' | 'language-failed'
 
@@ -106,7 +100,7 @@ function errorDetail(err: unknown): string {
   return String(err)
 }
 
-function noticeText(lang: UiLanguage, notice: Notice, snapshot: BridgeSnapshot | null): string {
+function noticeText(lang: UiLanguage, notice: Notice): string {
   const t = uiStrings(lang)
   if (notice.type === 'result') return actionResultText(lang, notice.result)
   const detail = notice.detail || t.unknownError
@@ -131,31 +125,10 @@ function setNoticeError(err: unknown): void {
   )
 }
 
-/** Folds a snapshot into the panel state and surfaces new background results. */
-function acceptSnapshot(snap: BridgeSnapshot, showBackgroundResult: boolean): void {
-  const previous = read(snapshotAtom)
+/** Folds a snapshot into the panel state. */
+function acceptSnapshot(snap: BridgeSnapshot): void {
   set(snapshotAtom, snap)
-  const last = snap.lastResult
-  const seen = read(lastSeenResultAtAtom)
-  if (seen === null) {
-    set(lastSeenResultAtAtom, last ? last.at : 0)
-  } else if (last && last.at !== seen) {
-    set(lastSeenResultAtAtom, last.at)
-    if (showBackgroundResult) {
-      set(noticeAtom, {
-        tone: actionResultTone({ ok: last.ok, kind: last.kind }),
-        type: 'result',
-        result: { ...last, snapshot: snap }
-      })
-    }
-  }
-  if (previous && previous.selectedBot?.id !== snap.selectedBot?.id) {
-    set(clearConfirmAtom, false)
-  }
-  if (snap.login.state !== 'logged_in') {
-    set(logoutConfirmAtom, false)
-    set(clearConfirmAtom, false)
-  }
+  if (snap.login.state !== 'logged_in') set(logoutConfirmAtom, false)
 }
 
 async function loadLanguage(): Promise<void> {
@@ -176,7 +149,7 @@ async function refreshAll(initial = false): Promise<void> {
       const uiLang = currentUiLang()
       const answer = await plugin.request('wechat.refresh', { uiLang }, { timeoutMs: 60_000 })
       set(lastReportedLangAtom, uiLang)
-      acceptSnapshot(answer.snapshot, true)
+      acceptSnapshot(answer.snapshot)
       if (currentUiLang() === uiLang) break
     }
     void initial
@@ -216,19 +189,14 @@ async function chooseLanguage(next: UiLanguage): Promise<void> {
   }
 }
 
-async function runActionResult(
-  action: string,
-  call: () => Promise<ActionResultV2>,
-  after?: (result: ActionResultV2) => void
-): Promise<void> {
+async function runActionResult(action: string, call: () => Promise<ActionResultV2>): Promise<void> {
   if (read(busyAtom)) return
   set(busyAtom, action)
   set(noticeAtom, null)
   try {
     const result = await call()
-    acceptSnapshot(result.snapshot, false)
+    acceptSnapshot(result.snapshot)
     set(noticeAtom, { tone: actionResultTone(result), type: 'result', result })
-    if (result.ok) after?.(result)
   } catch (err) {
     setNoticeError(err)
   } finally {
@@ -239,13 +207,12 @@ async function runActionResult(
 function loginStart(): void {
   if (read(busyAtom)) return
   set(logoutConfirmAtom, false)
-  set(clearConfirmAtom, false)
   set(busyAtom, 'login-start')
   set(noticeAtom, null)
   void (async () => {
     try {
       const answer = await plugin.request('wechat.login.start', undefined, { timeoutMs: 60_000 })
-      acceptSnapshot(answer.snapshot, false)
+      acceptSnapshot(answer.snapshot)
     } catch (err) {
       setNoticeError(err)
     } finally {
@@ -261,7 +228,7 @@ function loginCancel(): void {
   void (async () => {
     try {
       const answer = await plugin.request('wechat.login.cancel', undefined, { timeoutMs: 60_000 })
-      acceptSnapshot(answer.snapshot, false)
+      acceptSnapshot(answer.snapshot)
     } catch (err) {
       setNoticeError(err)
     } finally {
@@ -283,7 +250,6 @@ function openQr(): void {
 function logoutClick(): void {
   if (!read(logoutConfirmAtom)) {
     set(logoutConfirmAtom, true)
-    set(clearConfirmAtom, false)
     return
   }
   if (read(busyAtom)) return
@@ -293,7 +259,7 @@ function logoutClick(): void {
   void (async () => {
     try {
       const answer = await plugin.request('wechat.logout', undefined, { timeoutMs: 60_000 })
-      acceptSnapshot(answer.snapshot, false)
+      acceptSnapshot(answer.snapshot)
       if (answer.result) {
         set(noticeAtom, {
           tone: actionResultTone(answer.result),
@@ -312,8 +278,6 @@ function logoutClick(): void {
           }
         })
       }
-      set(compactAtom, '')
-      set(clearConfirmAtom, false)
     } catch (err) {
       setNoticeError(err)
     } finally {
@@ -324,12 +288,8 @@ function logoutClick(): void {
 
 function selectBot(botId: string): void {
   if (!botId) return
-  void runActionResult(
-    'select-bot',
-    () => plugin.request('wechat.selectBot', { botId }, { timeoutMs: 60_000 }),
-    (result) => {
-      if (result.ok) set(clearConfirmAtom, false)
-    }
+  void runActionResult('select-bot', () =>
+    plugin.request('wechat.selectBot', { botId }, { timeoutMs: 60_000 })
   )
 }
 
@@ -339,34 +299,11 @@ function setMirror(enabled: boolean): void {
   )
 }
 
-function compactContext(): void {
-  const instructions = read(compactAtom).trim()
-  void runActionResult(
-    'compact',
-    () =>
-      plugin.request(
-        'wechat.compact',
-        instructions ? { instructions } : {},
-        { timeoutMs: 120_000 }
-      ),
-    (result) => {
-      if (result.ok) set(compactAtom, '')
-    }
-  )
-}
-
-function clearContext(): void {
-  set(clearConfirmAtom, false)
-  void runActionResult('clear', () =>
-    plugin.request('wechat.clear', undefined, { timeoutMs: 120_000 })
-  )
-}
-
 /** Runs once before the first render; what it pushes to `subscriptions` ends with the panel. */
 export function setup(ctx: PanelContext): void {
   ctx.subscriptions.push(
     plugin.on('wechat.state', ({ snapshot }) => {
-      acceptSnapshot(snapshot, true)
+      acceptSnapshot(snapshot)
     })
   )
   ctx.subscriptions.push(
@@ -756,77 +693,18 @@ function LogoutCard({ t, busy }: { t: UiStrings; busy: string | null }) {
 }
 
 function MoreActionsCard({ snap, t, busy }: { snap: BridgeSnapshot; t: UiStrings; busy: string | null }) {
-  const compact = read(compactAtom)
-  const locked = busy !== null
-  const confirmClear = read(clearConfirmAtom)
-  const instructionsSupported = snap.model?.compactInstructions === true
   return (
     <Collapsible title={t.moreActionsTitle} defaultOpen={false}>
-      <Stack gap="sm">
-        <Stack gap="xs">
-          <Switch
-            label={t.mirrorLabel}
-            checked={snap.mirror?.enabled !== false}
-            disabled={locked}
-            onChange={(checked) => setMirror(checked)}
-          />
-          <Text size="xs" muted>
-            {t.mirrorHint}
-          </Text>
-        </Stack>
-        <Stack gap="xs">
-          <Textarea
-            label={t.compactLabel}
-            value={compact}
-            placeholder={t.compactPlaceholder}
-            rows={2}
-            disabled={locked || !instructionsSupported}
-            onChange={(value) => set(compactAtom, value)}
-          />
-          {!instructionsSupported && (
-            <Text size="xs" muted>
-              {t.compactUnsupportedHint}
-            </Text>
-          )}
-          <Row>
-            <Button variant="outline" disabled={locked} onPress={() => compactContext()}>
-              {t.compactButton}
-            </Button>
-          </Row>
-        </Stack>
-        <Stack gap="xs">
-          <Text size="xs" tone="warning">
-            {t.clearWarning}
-          </Text>
-          <Row gap="xs" wrap>
-            {confirmClear ? (
-              <>
-                <Button tone="danger" variant="solid" disabled={locked} onPress={() => clearContext()}>
-                  {t.clearConfirmButton}
-                </Button>
-                <Button
-                  variant="ghost"
-                  disabled={locked}
-                  onPress={() => set(clearConfirmAtom, false)}
-                >
-                  {t.cancelButton}
-                </Button>
-              </>
-            ) : (
-              <Button
-                tone="danger"
-                variant="outline"
-                disabled={locked}
-                onPress={() => {
-                  set(clearConfirmAtom, true)
-                  set(logoutConfirmAtom, false)
-                }}
-              >
-                {t.clearButton}
-              </Button>
-            )}
-          </Row>
-        </Stack>
+      <Stack gap="xs">
+        <Switch
+          label={t.mirrorLabel}
+          checked={snap.mirror?.enabled !== false}
+          disabled={busy !== null}
+          onChange={(checked) => setMirror(checked)}
+        />
+        <Text size="xs" muted>
+          {t.mirrorHint}
+        </Text>
       </Stack>
     </Collapsible>
   )
@@ -842,7 +720,7 @@ export default function Panel() {
 
   const noticeArea = notice ? (
     <Callout tone={notice.tone} title={noticeTitle(lang, notice.tone)}>
-      <Text size="sm">{noticeText(lang, notice, snap)}</Text>
+      <Text size="sm">{noticeText(lang, notice)}</Text>
     </Callout>
   ) : null
 
