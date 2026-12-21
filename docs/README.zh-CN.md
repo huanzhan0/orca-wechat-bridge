@@ -15,14 +15,14 @@
 - **首次使用引导** — 未登录时登录卡片分三行说明：点「登录微信」用手机微信扫码并在手机上确认 → 在下方选择一个已有的 Orca Bot → 之后发给这个微信的消息会进入该 Bot 的 Home Chat。
 - **扫码登录** — 面板内展示微信登录二维码，支持自动刷新计数、在系统查看器中打开二维码（把标准 `login-qr.png` 写到数据目录后调系统查看器）、登录链接（标注「请勿转发」）、取消与重新生成。二维码内容只在登录期间存在于内存与登录快照中，绝不会写入 `state.json`。
 - **可选的旧版登录态导入** — 在未登录或登录过期、且检测到可读的旧版 `orca-im-bridge` 登录态时，登录卡片会多出一个按钮 **「从旧版 orca-im-bridge 导入登录态（免扫码）」**。它只读地把旧登录复制到新数据目录（见[从 orca-im-bridge 迁移](#从-orca-im-bridge-迁移)），旧数据保持原样不动。
-- **Bot 与 Home Chat 卡片** — 选择本机已有 Bot（已暂停的会标注；不新建 Bot 或会话），查看该 Bot 的 Home Chat 标题、短 id 与打开/关闭状态，并原地切换 Home Chat 的模型与推理强度（点「应用」生效）。
+- **Bot 与 Home Chat 卡片** — 选择本机已有 Bot（已暂停的会标注；不新建 Bot 或会话），查看该 Bot 的 Home Chat 标题、短 id 与打开/关闭状态，原地切换 Home Chat 的模型与推理强度（点「应用」生效），并可开关 **「同步桌面聊天到微信」**（默认开启）。
 - **活动状态与共享上下文** — 显示 Home Chat 是空闲、执行中、排队中，还是「等待你在电脑上确认」；并提醒微信与桌面共享这个 Home Chat。
 - **给微信发消息** — 在面板输入文本发送到自己的微信（Markdown 会按 iLink 分片规则切分）。空内容在本地拦截；失败时保留草稿并原样显示错误。
 - **折叠的上下文操作** — `/compact`（当前 Agent 支持时可填可选压缩说明）与 `/clear`（带警告与两步确认）在后台执行；长操作立即返回，最终结果通过快照推送回面板。
 - **断线与异常提示** — 重连中显示失败次数、下次重试时间与原始错误；登录过期提供重新登录入口；Orca 不可达显示「无法连接 Orca（请确认 Orca 正在运行）」；Bot 被删或 Home Chat 缺失/已关闭给出明确指引。
 - **中英双语** — 默认跟随 Orca 界面语言（`language = auto`），也可在设置或面板右上角 `中文` / `EN` 切换里固定为 `zh-CN` / `en`。来自宿主、Orca 或 iLink 的原始错误原样展示；面板自身文案全部有中英两套。
 - **状态栏项** — `wechat-status` 显示 `微信在线` / `微信未登录` / `微信登录中` / `微信登录过期` / `微信重连中`（英文界面为 `WeChat online` / `WeChat not signed in` / `WeChat signing in` / `WeChat sign-in expired` / `WeChat reconnecting`），所有状态都使用宿主的默认中性色；tooltip（`微信 · 在线` / `WeChat · Online` 加上 Bot 与模型详情）不含令牌、完整主人或账号 id。
-- **微信命令** — 在微信里可直接使用 `/bot`、`/model`、`/effort`、`/status`、`/stop`、`/compact`、`/clear`、`/history`、`/help`（见[微信命令表](#微信命令表)）。
+- **微信命令** — 在微信里可直接使用 `/bot`、`/model`、`/effort`、`/status`、`/stop`、`/compact`、`/clear`、`/history`、`/sync`、`/help`（见[微信命令表](#微信命令表)）。
 - **文件与媒体** — 回复里可用 `[WX_FILE:<绝对路径>]` 附带本地文件或图片；微信发来的图片、文件、视频、语音会下载解密到数据目录，并把本地路径附在 Home Chat 消息末尾（见[文件、媒体与附件](#文件媒体与附件)）。
 - **默认保护隐私** — 凭据只保存在私有数据目录；快照、状态栏 tooltip、日志与面板只看到脱敏 id（`demo…@im.bot`、`…1234@im.wechat`）。
 
@@ -90,6 +90,7 @@ orca plugin open local.wechat-panel --panel wechat-panel
 | `/clear` | 清空与桌面共享的 Home Chat 上下文（对桌面同样生效）；Home Chat 忙碌时拒绝。 |
 | `/stop` | 停止当前由微信发起的轮次并清空待发的微信队列；不会取消桌面发起的轮次或桌面排队消息。 |
 | `/history [N]`（或 `/hist`） | 查看当前 Bot 主聊天最近 `N` 条文字对话（默认 `10`，范围 `1`–`30`；超出范围会收到用法提示）。只读，Home Chat 处于 `working` 时仍可读取已完成的消息。只显示 user / assistant 文本消息（跳过思考、工具调用/结果和 turn 标记）；去掉 `[微信·主人]` 前缀与桥附加的说明行，你发的显示为 `【你】`，Bot 回复显示为 `【<Bot>】`；单条超过 800 字会截断并标记 `…（已截断）`。按时间顺序合并后沿用现有的 2000 字分片发送。 |
+| `/sync [on\|off]` | 查看或开关**桌面 → 微信镜像同步**（默认开启）。重新开启时会把当前最新位置设为基线，关闭期间的消息不会补发。 |
 | `/new` / `/reset` | **不再新建会话。** 只回复「已与桌面共享 Home Chat，不再新建会话」并提示用 `/clear` 清空上下文或用 `/bot` 切换 Bot。 |
 
 其它文本会以 `[微信·主人] <文本>` 形式送进所选 Bot 的 Home Chat，并附一行提示：Bot 可在回复里写 `[WX_FILE:<绝对路径>]` 来发送本地附件。只接受已绑定主人的私聊；群聊和其它发送者会被忽略。
@@ -100,9 +101,20 @@ orca plugin open local.wechat-panel --panel wechat-panel
 - **入站媒体**：主人发来的图片、文件、视频、语音会下载（加密内容做 AES-128-ECB 解密），保存到 `cache/<YYYY-MM-DD>/<uuid>-<清洗文件名>`，并把绝对路径按 `- 图片 (image/jpeg): \`<路径>\`` 形式追加在 Home Chat 消息末尾的「【随消息发来的微信媒体】」列表里。语音仍读取 `voice_item.text`（`[微信语音转文字]: ...`）。入站安全上限：每批最多 10 个媒体、单文件 101 MiB、总大小 200 MiB；超限或失败会回一条简短提示，其余文本照常投递。引用消息（`ref_msg`）以内联上下文转发，带「[微信引用，仅作上下文]」头部。
 - 连接器**绝不复制**旧桥的 `poll.lock`、日志或二维码图片；附件路径若解析到本桥数据目录、默认数据目录或旧桥目录会被拒绝。
 
+## 桌面 → 微信镜像同步
+
+镜像同步**默认开启**：已登录、已选 Bot 且开启同步时，后台 watcher 会轮询 Home Chat 日志（空闲约 2.5 秒一次，桌面 `working` 时约 1 秒一次；每次本机 Orca RPC 仅几毫秒），把桌面/其它来源**新完成**的轮次转发到微信。
+
+- **发送内容：** 只镜像最终文本。桌面用户输入非空时发一条 `【你】<文本>`；助手文本按正文发送（沿用现有回复管道：`NO_REPLY` 不发，`[WX_FILE:<绝对路径>]` 附件先发再发文字，长回复按 2000 字分片）。思考、工具调用/结果、turn 标记与报错提示都不会镜像；失败/取消的轮次跳过。
+- **顺序与等待：** 按顺序逐轮串行发送，与现有微信回复共用发送锁，避免交错。Home Chat 处于 `working` 时先不动作，等该轮完成后再发。
+- **不重复微信轮次：** 由微信消息发起的轮次会记录到 `wechatTurnItemIds` 并被镜像跳过，仍只由现有回复路径发送。
+- **不回放旧历史：** 每次插件启动/重启、首次开启、切换 Bot（`/bot` 或面板）、`/clear` 以及重新 `/sync on` 都会把当前最新位置记为基线；更早的轮次不会回放，旧内容请用 `/history` 查看。
+- **失败处理与持久化：** 每个已镜像轮次 id 会记录（上限 200），只有发送成功后才推进游标并写入 `state.json`；发送失败不推进游标，watcher 退避后重试，既不漏发也不静默丢失。
+- **关闭：** `/sync off` 或面板开关会暂停 watcher；`/sync` 查看当前状态；重新开启时以当前最新位置为基线（不回放）。
+
 ## 权限与隐私
 
-`orca plugin inspect . --json`（版本 1.1.0）：
+`orca plugin inspect . --json`（版本 1.2.0）：
 
 - **执行级别**：`trusted-worker` — 在 Orca 宿主机上的独立 Node.js 进程中运行插件自己的代码，拥有当前用户账户在这台机器上的访问权限。
 - **能力（capabilities）**：`settings:own` — 读取并修改插件自己的设置。
@@ -140,7 +152,7 @@ login-qr.png                       仅在点「在系统查看器中打开二维
 
 ### 割接步骤（旧桥 → 新桥）
 
-1. **准备** — 安装/升级插件（1.1.0），记下如何恢复旧任务。观察期结束前保留旧数据目录与旧计划任务，先不要删除任何东西。
+1. **准备** — 安装/升级插件（1.2.0），记下如何恢复旧任务。观察期结束前保留旧数据目录与旧计划任务，先不要删除任何东西。
 2. **停止旧桥任务**（先不要删除）：
    ```powershell
    schtasks /End /TN "com.orca.bot.im-bridge.weixin"
@@ -192,7 +204,7 @@ login-qr.png                       仅在点「在系统查看器中打开二维
 无构建步骤：Orca 直接加载 `.ts` / `.tsx`；`.orca/` 下的类型由 `orca plugin types .`（或 `dev watch`）生成，不入库。
 
 ```sh
-orca plugin validate .          # 校验 orca-plugin.json（版本 1.1.0，engines.orca >= 1.4.316）
+orca plugin validate .          # 校验 orca-plugin.json（版本 1.2.0，engines.orca >= 1.4.316）
 orca plugin test .              # 在 Node 里跑 src/**/*.test.ts(x)；所有外部服务均为假实现
 orca plugin check .             # 渲染 src/panel.check.ts 的全部场景；应为 0 issue / 0 warning
 orca plugin inspect . --json    # 查看贡献与权限清单
@@ -202,7 +214,7 @@ npm install && npx tsc -p .     # 可选类型检查（需要 node_modules 里�
 
 - **测试绝不访问真实微信 / iLink、真实 Orca runtime 或真实旧桥数据目录。** `src/bridge/test-utils.ts` 的本地回环假 HTTP 服务冒充 iLink，内存假 RPC 冒充 Orca；旧版导入测试在系统临时目录里构造演示假数据的临时目录。worker 的真实 coordinator 冒烟测试传入一个不存在的 `legacyDir`，连本机旧桥目录都不会探测。
 - `src/panel.check.ts` 渲染 7 个场景：`logged-out`、`logged-out-legacy`（旧版导入入口）、`qr-wait`、`online-idle`、`desktop-busy`、`expired`（英文）、`runtime-unreachable`。
-- 1.1.0 测试规模：**12 个测试文件、174 个测试**（`orca plugin test .`），覆盖桥模块、媒体/附件、QR 编码器与 PNG 写入器、旧版导入器、`/history`、worker 生命周期/推送/状态栏、面板与 i18n。
+- 1.2.0 测试规模：**12 个测试文件、184 个测试**（`orca plugin test .`），覆盖桥模块、媒体/附件、QR 编码器与 PNG 写入器、旧版导入器、`/history`、桌面 → 微信镜像同步、worker 生命周期/推送/状态栏、面板与 i18n。
 
 ### 源码目录
 

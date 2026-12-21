@@ -24,6 +24,7 @@ import {
   settings,
   Spinner,
   Stack,
+  Switch,
   Text,
   Textarea,
   type PanelContext
@@ -366,6 +367,12 @@ function applyModel(modelId: string, effort: string): void {
         set(effortDraftAtom, null)
       }
     }
+  )
+}
+
+function setMirror(enabled: boolean): void {
+  void runActionResult('set-mirror', () =>
+    plugin.request('wechat.setMirror', { enabled }, { timeoutMs: 60_000 })
   )
 }
 
@@ -931,6 +938,17 @@ function BotCard({
           </Text>
           <Badge tone={act.tone}>{act.text}</Badge>
         </Row>
+        <Stack gap="xs">
+          <Switch
+            label={t.mirrorLabel}
+            checked={snap.mirror?.enabled !== false}
+            disabled={locked}
+            onChange={(checked) => setMirror(checked)}
+          />
+          <Text size="xs" muted>
+            {t.mirrorHint}
+          </Text>
+        </Stack>
         <Text size="xs" muted>
           {t.sharedHomeChatNote}
         </Text>

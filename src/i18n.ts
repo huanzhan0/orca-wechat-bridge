@@ -131,6 +131,8 @@ export interface UiStrings {
   homeChatStateUnknown: string
   botNameLabel: string
   sharedHomeChatNote: string
+  mirrorLabel: string
+  mirrorHint: string
   modelLabel: string
   modelPlaceholder: string
   effortLabel: string
@@ -272,6 +274,8 @@ const ZH: UiStrings = {
   homeChatStateUnknown: '未知',
   botNameLabel: 'Bot',
   sharedHomeChatNote: '微信与桌面共享这个 Home Chat。',
+  mirrorLabel: '同步桌面聊天到微信',
+  mirrorHint: '只镜像之后的新消息（最终文本）；不回放旧历史，旧内容可发送 /history 查看。',
   modelLabel: '模型',
   modelPlaceholder: '选择模型',
   effortLabel: '推理强度',
@@ -413,6 +417,8 @@ const EN: UiStrings = {
   homeChatStateUnknown: 'Unknown',
   botNameLabel: 'Bot',
   sharedHomeChatNote: 'WeChat and the desktop share this Home Chat.',
+  mirrorLabel: 'Sync desktop chat to WeChat',
+  mirrorHint: 'Only new messages after enabling are mirrored (final text); old history is not replayed — use /history for that.',
   modelLabel: 'Model',
   modelPlaceholder: 'Choose a model',
   effortLabel: 'Effort',
@@ -597,6 +603,16 @@ export function actionResultText(
       if (!model) return zh ? '已应用模型设置。' : 'Applied model settings.'
       const effort = model.effort ? ` · effort ${model.effort}` : ''
       return zh ? `已切换模型为 ${model.label}${effort}。` : `Switched model to ${model.label}${effort}.`
+    }
+    case 'mirror-ok': {
+      const enabled = snapshot.mirror?.enabled !== false
+      return enabled
+        ? zh
+          ? '已开启同步桌面聊天到微信。'
+          : 'Desktop chat mirroring to WeChat is on.'
+        : zh
+          ? '已关闭同步桌面聊天到微信。'
+          : 'Desktop chat mirroring to WeChat is off.'
     }
     case 'clear-ok':
       return zh ? '已清空与桌面共享的 Home Chat 上下文。' : 'Cleared the Home Chat context shared with the desktop.'

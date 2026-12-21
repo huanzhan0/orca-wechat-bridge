@@ -92,6 +92,10 @@ export interface BridgeActivityView {
 
 export type BridgeBusyAction = 'login' | 'send' | 'setModel' | 'compact' | 'clear' | null
 
+export interface BridgeMirrorView {
+  enabled: boolean
+}
+
 export interface BridgeSnapshotV2 {
   fetchedAt: number
   login: BridgeLoginSnapshot
@@ -102,6 +106,7 @@ export interface BridgeSnapshotV2 {
   homeChat?: BridgeHomeChatView
   model?: BridgeModelView
   activity?: BridgeActivityView
+  mirror: BridgeMirrorView
   busyAction: BridgeBusyAction
   dataDirLabel?: string
 }
@@ -125,6 +130,7 @@ export type ActionResultKind =
   | 'send-failed'
   | 'select-bot-ok'
   | 'set-model-ok'
+  | 'mirror-ok'
   | 'clear-ok'
   | 'compact-ok'
   | 'compact-skipped'
@@ -195,6 +201,8 @@ declare module 'orca' {
     'wechat.selectBot': { input: { botId: string }; output: ActionResultV2 }
     /** Switches the Home Chat model (and optional effort) via `agentSession.setOption`. */
     'wechat.setModel': { input: { model: string; effort?: string }; output: ActionResultV2 }
+    /** Enables or disables mirroring desktop Home Chat turns to WeChat (re-enabling starts a fresh baseline). */
+    'wechat.setMirror': { input: { enabled: boolean }; output: ActionResultV2 }
     /** Sends a plain text message to the bound owner's WeChat (does not wait for a Bot reply). */
     'wechat.send': { input: { text: string }; output: ActionResultV2 }
     /** Runs `/compact` in the background; returns `compact-running` when it outlives the wait. */

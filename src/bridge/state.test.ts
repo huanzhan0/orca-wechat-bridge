@@ -79,6 +79,7 @@ test('store persists state, account, sync and context-token files atomically', a
     assert.equal(fresh.version, 1)
     assert.equal(fresh.loginState, 'logged_out')
     assert.equal(fresh.baseUrl, 'https://ilinkai.weixin.qq.com')
+    assert.deepEqual(fresh.mirror, { enabled: true })
 
     const state: BridgeStateFile = {
       version: 1,
@@ -98,7 +99,14 @@ test('store persists state, account, sync and context-token files atomically', a
         queuedAt: 1,
         submittedAt: 2
       },
-      deliveredItemIds: ['item-1', 'item-2']
+      deliveredItemIds: ['item-1', 'item-2'],
+      mirror: {
+        enabled: true,
+        cursor: { turnItemId: 'turn-1', sequence: 4 },
+        mirroredTurnIds: ['turn-0'],
+        scope: { botId: 'bot-1', chatId: 'chat-1234567890' }
+      },
+      wechatTurnItemIds: ['turn-wechat-1']
     }
     await store.saveState(state)
     assert.deepEqual(await store.loadState(), {

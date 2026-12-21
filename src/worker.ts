@@ -43,6 +43,7 @@ export interface WorkerBridge {
   sendToOwner(text: string): Promise<BridgeActionResult>
   selectBot(botId: string): Promise<BridgeActionResult>
   setModel(modelId: string, effort?: string): Promise<BridgeActionResult>
+  setMirror(enabled: boolean): Promise<BridgeActionResult>
   compactContext(instructions?: string): Promise<BridgeActionResult>
   clearContext(): Promise<BridgeActionResult>
   importLegacy(): Promise<BridgeActionResult>
@@ -150,6 +151,7 @@ const KNOWN_ACTION_KINDS: ReadonlySet<ActionResultKind> = new Set<ActionResultKi
   'send-failed',
   'select-bot-ok',
   'set-model-ok',
+  'mirror-ok',
   'clear-ok',
   'compact-ok',
   'compact-skipped',
@@ -201,6 +203,7 @@ function fallbackSnapshot(label: string | undefined, error?: string): BridgeSnap
     connection: { state: 'offline', failures: 0 },
     runtime: error ? { ok: false, error } : { ok: true },
     bots: [],
+    mirror: { enabled: true },
     busyAction: null,
     ...(label ? { dataDirLabel: label } : {})
   }
@@ -732,6 +735,17 @@ function registerHandlers(state: WorkerRuntimeState, orca: OrcaWorkerApi): void 
     if (!bridge) return failureAction(state, state.initError ?? 'Bridge is not ready')
     try {
       return fromCoordinator(state, await bridge.setModel(input?.model ?? '', input?.effort))
+    } catch (error) {
+      return failureAction(state, error)
+    }
+  })
+
+  orca.panels.handle('wechat.setMirror', async (input) => {
+    await state.ready
+    const bridge = state.bridge
+    if (!bridge) return failureAction(state, state.initError ?? 'Bridge is not ready')
+    try {
+      return fromCoordinator(state, await bridge.setMirror(input?.enabled === true))
     } catch (error) {
       return failureAction(state, error)
     }

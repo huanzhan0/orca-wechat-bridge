@@ -225,6 +225,10 @@ export class FakeOrcaRpc {
   }
 
   buildPage(state: FakeHistory): HistoryPage {
+    const newestSeq = state.items.reduce(
+      (max, item) => (typeof item.sequence === 'number' && item.sequence > max ? item.sequence : max),
+      0
+    )
     return {
       ok: true,
       page: {
@@ -243,7 +247,7 @@ export class FakeOrcaRpc {
         submissions: state.submissions,
         window: {
           oldest: { epoch: 'epoch-1', sequence: 1 },
-          newest: { epoch: 'epoch-1', sequence: 100 },
+          newest: { epoch: 'epoch-1', sequence: newestSeq },
           nextCursor: { epoch: 'epoch-1', sequence: 1 }
         },
         working: state.working

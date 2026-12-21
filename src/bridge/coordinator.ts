@@ -58,7 +58,7 @@ import {
   maskOwnerId,
   shortId
 } from './state'
-import type { BridgeStateFile, PendingTurnRecord } from './state'
+import type { BridgeStateFile, MirrorCursorState, MirrorState, PendingTurnRecord } from './state'
 
 // ---------------------------------------------------------------------------
 // Public types (BridgeSnapshotV2 subset, §8.2)
@@ -141,6 +141,7 @@ export interface BridgeSnapshotV2 {
   homeChat?: BridgeHomeChatView
   model?: BridgeModelView
   activity?: BridgeActivityView
+  mirror: { enabled: boolean }
   busyAction: BridgeBusyAction
   dataDirLabel?: string
 }
@@ -188,7 +189,8 @@ export const NATIVE_COMMANDS: ReadonlySet<string> = new Set([
   'clear',
   'compact',
   'history',
-  'hist'
+  'hist',
+  'sync'
 ])
 
 export interface ParsedCommand {
@@ -258,6 +260,7 @@ export const HELP_TEXT = [
   '/compact [说明] — 压缩与桌面共享的 Home Chat 上下文',
   '/stop — 停止本轮微信任务（不影响桌面发起的轮次）并清空待发队列',
   '/history [N] — 查看当前 Bot 主聊天最近 N 条文字对话（默认 10，范围 1–30；别名 /hist）',
+  '/sync [on|off] — 查看或开关「主聊天 → 微信」镜像同步（默认开启）',
   '/help — 显示本帮助',
   '说明：微信消息进入所选 Bot 的 Home Chat，与桌面共享上下文。'
 ].join('\n')
@@ -270,6 +273,9 @@ export const HISTORY_MAX_COUNT = 30
 export const HISTORY_MESSAGE_MAX_CHARS = 800
 export const HISTORY_USAGE_TEXT = `用法：/history [N]，N 为 1–${HISTORY_MAX_COUNT} 的整数（默认 ${HISTORY_DEFAULT_COUNT}）。`
 export const HISTORY_EMPTY_TEXT = '还没有可显示的文字聊天记录。'
+export const SYNC_USAGE_TEXT = '用法：/sync [on|off]；不带参数查看当前主聊天同步开关状态。'
+export const MIRROR_TURN_LIMIT = 200
+export const MIRROR_TAIL_LIMIT = 50
 
 const WECHAT_USER_PREFIX = '[微信·主人]'
 const WECHAT_MEDIA_HEADER = '【随消息发来的微信媒体】'
@@ -450,6 +456,13 @@ export interface BridgeCoordinatorOptions {
   mediaMaxFileBytes?: number
   mediaMaxTotalBytes?: number
   attachmentMaxBytes?: number
+  /** Mirror watcher: idle poll interval, working poll interval and failure backoff. */
+  mirrorIdleIntervalMs?: number
+  mirrorWorkingIntervalMs?: number
+  mirrorBaseBackoffMs?: number
+  mirrorMaxBackoffMs?: number
+  /** Sleep used by the mirror watcher (kept separate from the turn poll fast sleep in tests). */
+  mirrorSleep?: (ms: number, signal?: AbortSignal) => Promise<void>
   poll?: Partial<Omit<PollLoopOptions, 'signal'>>
   logLimit?: number
   /** Legacy orca-im-bridge data directory (defaults to ORCA_IM_BRIDGE_LEGACY_DIR or the platform default). */
@@ -573,6 +586,11 @@ export class BridgeCoordinator {
   private readonly mediaMaxFileBytes: number
   private readonly mediaMaxTotalBytes: number
   private readonly attachmentMaxBytes: number
+  private readonly mirrorIdleIntervalMs: number
+  private readonly mirrorWorkingIntervalMs: number
+  private readonly mirrorBaseBackoffMs: number
+  private readonly mirrorMaxBackoffMs: number
+  private readonly mirrorSleepImpl: (ms: number, signal?: AbortSignal) => Promise<void>
   private readonly pollOptions: Partial<Omit<PollLoopOptions, 'signal'>>
   private readonly logLimit: number
   private readonly legacyDirOption?: string
@@ -609,6 +627,13 @@ export class BridgeCoordinator {
 
   private pendingTurn: PendingTurnRecord | null = null
   private activeTurn?: ActiveTurn
+  private mirrorAbort?: AbortController
+  private mirrorWakeAbort?: AbortController
+  private mirrorPromise?: Promise<void>
+  private mirrorBaselinePending = true
+  private mirrorReadFailures = 0
+  private mirrorSendFailures = 0
+  private deliveryChain: Promise<void> = Promise.resolve()
   private dedup: InboundDeduplicator
   private queue: Batch[] = []
   private pumpRunning = false
@@ -646,6 +671,11 @@ export class BridgeCoordinator {
     this.mediaMaxFileBytes = options.mediaMaxFileBytes ?? MAX_DOWNLOAD_BYTES
     this.mediaMaxTotalBytes = options.mediaMaxTotalBytes ?? DEFAULT_MAX_INBOUND_MEDIA_TOTAL_BYTES
     this.attachmentMaxBytes = options.attachmentMaxBytes ?? MAX_UPLOAD_BYTES
+    this.mirrorIdleIntervalMs = options.mirrorIdleIntervalMs ?? 2_500
+    this.mirrorWorkingIntervalMs = options.mirrorWorkingIntervalMs ?? 1_000
+    this.mirrorBaseBackoffMs = options.mirrorBaseBackoffMs ?? 2_000
+    this.mirrorMaxBackoffMs = options.mirrorMaxBackoffMs ?? 30_000
+    this.mirrorSleepImpl = options.mirrorSleep ?? defaultSleep
     this.pollOptions = options.poll ?? {}
     this.logLimit = options.logLimit ?? 200
     this.legacyDirOption = options.legacyDir
@@ -734,12 +764,44 @@ export class BridgeCoordinator {
           }
         : {}),
       ...(this.activity ? { activity: { ...this.activity } } : {}),
+      mirror: { enabled: this.state.mirror?.enabled !== false },
       busyAction: this.busyAction,
       dataDirLabel: dataDirLabel(this.store.dataDir)
     }
   }
 
   // --- lifecycle -----------------------------------------------------------
+
+  private mirrorEnabled(): boolean {
+    return this.state.mirror?.enabled !== false
+  }
+
+  private ensureMirrorState(): MirrorState {
+    if (!this.state.mirror) this.state.mirror = { enabled: true }
+    return this.state.mirror
+  }
+
+  private resetMirrorBaseline(options: { clearDedupe?: boolean } = {}): void {
+    this.mirrorBaselinePending = true
+    this.mirrorReadFailures = 0
+    this.mirrorSendFailures = 0
+    const mirror = this.ensureMirrorState()
+    delete mirror.cursor
+    delete mirror.scope
+    if (options.clearDedupe) {
+      mirror.mirroredTurnIds = []
+    }
+    this.wakeMirrorWatcher()
+  }
+
+  private wakeMirrorWatcher(): void {
+    if (!this.mirrorWakeAbort) return
+    try {
+      this.mirrorWakeAbort.abort()
+    } catch {
+      // ignore
+    }
+  }
 
   async start(): Promise<void> {
     if (this.started) return
@@ -754,10 +816,13 @@ export class BridgeCoordinator {
       this.state = defaultState()
     }
     this.pendingTurn = this.state.pendingTurn ?? null
+    // Every plugin start/restart records the current newest position as the mirror baseline.
+    this.resetMirrorBaseline()
     await this.restoreCredentials()
     await this.refreshLegacyProbe()
     await this.refreshRuntimeInfo()
     this.emitSnapshot()
+    this.startMirrorWatcher()
     if (this.loginState === 'logged_in' && this.state.accountId) {
       this.startPolling()
       void this.recoverPendingTurnOnStart()
@@ -768,6 +833,15 @@ export class BridgeCoordinator {
     this.stopped = true
     this.cancelLogin()
     this.clearQueue()
+    if (this.mirrorAbort) {
+      try {
+        this.mirrorAbort.abort()
+      } catch {
+        // ignore
+      }
+    }
+    const mirror = this.mirrorPromise
+    if (mirror) await Promise.race([mirror.catch(() => undefined), this.sleepImpl(300)])
     const active = this.activeTurn
     if (active) {
       active.cancelRequested = true
@@ -1605,7 +1679,20 @@ export class BridgeCoordinator {
     return this.activeTurn !== undefined || this.queue.length > 0
   }
 
+  private withDeliveryLock<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.deliveryChain.then(fn, fn)
+    this.deliveryChain = run.then(
+      () => undefined,
+      () => undefined
+    )
+    return run
+  }
+
   private async sendReply(text: string, chatId?: string): Promise<boolean> {
+    return this.withDeliveryLock(() => this.sendReplyUnlocked(text, chatId))
+  }
+
+  private async sendReplyUnlocked(text: string, chatId?: string): Promise<boolean> {
     const to = chatId ?? this.state.ownerUserId ?? ''
     const body = (text ?? '').trim()
     if (!to || !body) return false
@@ -1640,6 +1727,7 @@ export class BridgeCoordinator {
       else if (name === 'compact') await this.handleCompactCommand(command.args)
       else if (name === 'stop') await this.sendReply('请单独发送 /stop（不带参数）。')
       else if (name === 'history' || name === 'hist') await this.handleHistoryCommand(command.args)
+      else if (name === 'sync') await this.handleSyncCommand(command.args)
     } catch (error) {
       if (error instanceof BridgeUserError) {
         await this.sendReply(error.message)
@@ -1728,6 +1816,8 @@ export class BridgeCoordinator {
     }
     this.homeChatView = resolved.view
     this.lastModelMenu = undefined
+    this.resetMirrorBaseline({ clearDedupe: previousId !== bot.id })
+    this.ensureMirrorState().scope = { botId: bot.id, chatId: resolved.chat.id }
     await this.saveStateSafe()
     await this.refreshModelInfo(resolved.nativeSid ?? resolved.chat.id)
     this.log('info', `selected bot ${bot.name} (home chat ${shortId(resolved.chat.id)})`)
@@ -2147,6 +2237,425 @@ export class BridgeCoordinator {
     await this.sendReply(formatHistoryDigest(ctx.title, ctx.bot.name, entries))
   }
 
+  async setMirror(enabled: boolean): Promise<BridgeActionResult> {
+    const next = enabled === true
+    const mirror = this.ensureMirrorState()
+    mirror.enabled = next
+    if (next) {
+      this.resetMirrorBaseline()
+    } else {
+      this.mirrorReadFailures = 0
+      this.mirrorSendFailures = 0
+      this.wakeMirrorWatcher()
+    }
+    await this.saveStateSafe()
+    this.emitSnapshot()
+    return {
+      ok: true,
+      kind: 'mirror-ok',
+      message: next ? '已开启主聊天同步到微信（只同步之后的新消息）。' : '已关闭主聊天同步到微信。'
+    }
+  }
+
+  private async handleSyncCommand(args: string): Promise<void> {
+    const raw = (args ?? '').trim().toLowerCase()
+    if (!raw) {
+      await this.sendReply(`主聊天同步到微信：${this.mirrorEnabled() ? '已开启' : '已关闭'}。`)
+      return
+    }
+    if (raw === 'on' || raw === 'off') {
+      const result = await this.setMirror(raw === 'on')
+      await this.sendReply(result.message)
+      return
+    }
+    await this.sendReply(SYNC_USAGE_TEXT)
+  }
+
+  // --- desktop -> WeChat mirror watcher ------------------------------------
+
+  private startMirrorWatcher(): void {
+    if (this.mirrorPromise || this.stopped) return
+    const abort = new AbortController()
+    this.mirrorAbort = abort
+    const run = this.runMirrorWatcher(abort.signal).finally(() => {
+      if (this.mirrorAbort === abort) {
+        this.mirrorAbort = undefined
+        this.mirrorPromise = undefined
+      }
+    })
+    this.mirrorPromise = run
+    void run.catch(() => undefined)
+  }
+
+  private mirrorBackoffDelay(streak: number): number {
+    const exponent = Math.max(0, Math.min(streak - 1, 10))
+    return Math.min(this.mirrorMaxBackoffMs, this.mirrorBaseBackoffMs * 2 ** exponent)
+  }
+
+  private async mirrorWait(ms: number, signal: AbortSignal): Promise<void> {
+    const wake = new AbortController()
+    this.mirrorWakeAbort = wake
+    const onAbort = (): void => {
+      try {
+        wake.abort()
+      } catch {
+        // ignore
+      }
+    }
+    if (signal.aborted) wake.abort()
+    else signal.addEventListener('abort', onAbort, { once: true })
+    try {
+      await this.mirrorSleepImpl(ms, wake.signal)
+    } finally {
+      signal.removeEventListener('abort', onAbort)
+      if (this.mirrorWakeAbort === wake) this.mirrorWakeAbort = undefined
+    }
+  }
+
+  private async runMirrorWatcher(signal: AbortSignal): Promise<void> {
+    while (!this.stopped && !signal.aborted) {
+      let waitMs = this.mirrorIdleIntervalMs
+      try {
+        const outcome = await this.mirrorTick(signal)
+        if (outcome === 'working') waitMs = this.mirrorWorkingIntervalMs
+        else if (outcome === 'read-backoff') waitMs = this.mirrorBackoffDelay(this.mirrorReadFailures)
+        else if (outcome === 'send-backoff') waitMs = this.mirrorBackoffDelay(this.mirrorSendFailures)
+      } catch (error) {
+        if (signal.aborted || this.stopped) break
+        this.noteMirrorReadFailure('watcher', error)
+        waitMs = this.mirrorBackoffDelay(Math.max(1, this.mirrorReadFailures))
+      }
+      if (this.stopped || signal.aborted) break
+      try {
+        await this.mirrorWait(waitMs, signal)
+      } catch {
+        if (signal.aborted || this.stopped) break
+        // Woken early by a baseline reset: run the next tick immediately.
+      }
+    }
+  }
+
+  private noteMirrorReadFailure(where: string, error: unknown): void {
+    this.mirrorReadFailures += 1
+    if (this.mirrorReadFailures === 1 || this.mirrorReadFailures % 5 === 0) {
+      this.log('warn', `mirror ${where} failed (${this.mirrorReadFailures}): ${formatBridgeError(error)}`)
+    }
+  }
+
+  private async resolveMirrorContext(bot: LocalBot): Promise<SessionContext> {
+    const resolved = await this.resolveHomeChat(bot, { reopen: false, persist: false })
+    if (resolved.view.state === 'closed') {
+      throw new BridgeUserError('home_closed', 'Home Chat 处于关闭状态')
+    }
+    let nativeSid = resolved.nativeSid
+    if (!nativeSid) {
+      try {
+        nativeSid = (await this.runtime.resolveNativeSessionId(resolved.chat.id)).nativeSid
+      } catch {
+        nativeSid = resolved.chat.id
+      }
+    }
+    return {
+      bot,
+      chat: resolved.chat,
+      nativeSid,
+      title: (resolved.chat.title ?? '').trim() || '主聊天',
+      chatIdShort: shortId(resolved.chat.id)
+    }
+  }
+
+  private applyMirrorBaseline(tailPage: HistoryPage, ctx: SessionContext): void {
+    const mirror = this.ensureMirrorState()
+    let newest = 0
+    let latestTurnId: string | undefined
+    let latestTurnSeq: number | undefined
+    for (const item of tailPage.items) {
+      const seq = typeof item.sequence === 'number' ? item.sequence : undefined
+      if (seq !== undefined && seq > newest) newest = seq
+      if (item.body?.kind !== 'turn') continue
+      if (latestTurnSeq === undefined || seq === undefined || seq >= latestTurnSeq) {
+        latestTurnId = item.itemId
+        if (seq !== undefined) latestTurnSeq = seq
+      }
+    }
+    const newestWindow = tailPage.window?.newest?.sequence
+    if (typeof newestWindow === 'number' && newestWindow > newest) newest = newestWindow
+    mirror.cursor = {
+      ...(latestTurnId ? { turnItemId: latestTurnId } : {}),
+      sequence: newest
+    }
+    mirror.scope = { botId: ctx.bot.id, chatId: ctx.chat.id }
+  }
+
+  private async collectMirrorPages(
+    sessionId: string,
+    tailPage: HistoryPage,
+    cursor: MirrorCursorState | undefined
+  ): Promise<HistoryPage[]> {
+    const pages = [tailPage]
+    if (!cursor) return pages
+    const cursorSeq = typeof cursor.sequence === 'number' ? cursor.sequence : undefined
+    const coversCursor = (page: HistoryPage): boolean => {
+      if (cursor.turnItemId && page.items.some((item) => item.itemId === cursor.turnItemId)) return true
+      if (cursorSeq !== undefined) {
+        const seqs = page.items
+          .map((item) => item.sequence)
+          .filter((value): value is number => typeof value === 'number')
+        if (seqs.length > 0 && Math.min(...seqs) <= cursorSeq) return true
+      }
+      return false
+    }
+    let page = tailPage
+    for (let index = 1; index < Math.max(1, this.maxHistoryPages) && page.hasOlder && !coversCursor(page); index += 1) {
+      const before = page.window?.oldest ?? page.window?.nextCursor
+      if (!before) break
+      try {
+        page = await this.runtime.getHistory(sessionId, {
+          direction: 'before',
+          cursor: before,
+          limit: MIRROR_TAIL_LIMIT
+        })
+      } catch (error) {
+        this.log('warn', `mirror older page fetch failed: ${formatRuntimeError(error)}`)
+        break
+      }
+      pages.push(page)
+    }
+    return pages
+  }
+
+  private isNewMirrorTurn(item: JournalItem, cursor: MirrorCursorState | undefined): boolean {
+    if (cursor?.turnItemId && item.itemId === cursor.turnItemId) return false
+    if (this.state.mirror?.mirroredTurnIds?.includes(item.itemId)) return false
+    if (this.state.wechatTurnItemIds?.includes(item.itemId)) return false
+    if (this.state.deliveredItemIds?.includes(item.itemId)) return false
+    if (cursor && typeof cursor.sequence === 'number') {
+      if (typeof item.sequence === 'number') return item.sequence > cursor.sequence
+    }
+    return true
+  }
+
+  private findMirrorUserItem(
+    turnItem: JournalItem,
+    turnBody: TurnBody,
+    allItems: Map<string, JournalItem>,
+    pages: HistoryPage[]
+  ): JournalItem | undefined {
+    const userId = typeof turnBody.userItemId === 'string' ? turnBody.userItemId : ''
+    if (userId) {
+      const direct = allItems.get(userId)
+      if (direct && direct.body?.kind === 'message' && direct.body.role === 'user') return direct
+    }
+    for (const page of pages) {
+      for (const item of page.items) {
+        if (item.turnScope?.turnItemId !== turnItem.itemId) continue
+        if (item.body?.kind === 'message' && item.body.role === 'user') return item
+      }
+    }
+    const turnSeq = typeof turnItem.sequence === 'number' ? turnItem.sequence : undefined
+    if (turnSeq !== undefined) {
+      let best: JournalItem | undefined
+      let bestSeq = -Infinity
+      for (const page of pages) {
+        for (const item of page.items) {
+          if (item.body?.kind !== 'message' || item.body.role !== 'user') continue
+          if (typeof item.sequence !== 'number' || item.sequence >= turnSeq) continue
+          if (item.sequence > bestSeq) {
+            best = item
+            bestSeq = item.sequence
+          }
+        }
+      }
+      if (best) return best
+    }
+    return undefined
+  }
+
+  private async mirrorItemText(sessionId: string, item: JournalItem): Promise<string> {
+    let body = item.body ?? {}
+    if (item.shortened) {
+      try {
+        const full = await this.runtime.getItem(sessionId, item.itemId)
+        if (full?.body) body = full.body
+      } catch (error) {
+        this.log('warn', `mirror shortened item fetch failed: ${formatRuntimeError(error)}`)
+      }
+    }
+    if (body.kind !== 'message') return ''
+    return extractMessageText(body)
+  }
+
+  private isMirrorTurnFromWechat(
+    turnItem: JournalItem,
+    turnBody: TurnBody,
+    userRawText: string,
+    pages: HistoryPage[]
+  ): boolean {
+    if (this.state.wechatTurnItemIds?.includes(turnItem.itemId)) return true
+    if (this.state.deliveredItemIds?.includes(turnItem.itemId)) return true
+    if (this.activeTurn?.turnItemId === turnItem.itemId) return true
+    if (this.activeTurn?.turnId && turnBody.turnId && this.activeTurn.turnId === turnBody.turnId) return true
+    const opId = this.pendingTurn?.operationId
+    if (opId) {
+      for (const page of pages) {
+        const row = page.submissions.find(
+          (submission) =>
+            submission.clientMessageId === opId ||
+            submission.clientOperationId === opId ||
+            submission.queuedMessageId === opId
+        )
+        if (row?.providerItemId && turnBody.userItemId && row.providerItemId === turnBody.userItemId) {
+          return true
+        }
+      }
+    }
+    if (userRawText.trim().startsWith('[微信·主人]')) return true
+    return false
+  }
+
+  private advanceMirrorCursor(mirror: MirrorState, item: JournalItem): void {
+    const prev = typeof mirror.cursor?.sequence === 'number' ? mirror.cursor.sequence : 0
+    const seq = typeof item.sequence === 'number' ? item.sequence : prev
+    mirror.cursor = { turnItemId: item.itemId, sequence: Math.max(prev, seq) }
+  }
+
+  private recordMirroredTurn(turnItemId: string): void {
+    const mirror = this.ensureMirrorState()
+    const existing = mirror.mirroredTurnIds ?? []
+    if (!existing.includes(turnItemId)) {
+      mirror.mirroredTurnIds = [...existing, turnItemId].slice(-MIRROR_TURN_LIMIT)
+    }
+  }
+
+  private async sendMirrorTurn(
+    userText: string,
+    replies: Array<{ itemId: string; text: string; fileTags: string[] }>,
+    signal: AbortSignal
+  ): Promise<boolean> {
+    const to = this.state.ownerUserId ?? ''
+    if (!to || !this.ilink.configuredToken) return false
+    return this.withDeliveryLock(async () => {
+      if (userText) {
+        const ok = await this.sendReplyUnlocked(`【你】${userText}`, to)
+        if (!ok) return false
+      }
+      const stop = (): boolean => this.stopped || signal.aborted
+      for (const reply of replies) {
+        if (stop()) return false
+        const result = await this.deliverOutboundReply(to, reply, stop, signal)
+        if (!result.ok) return false
+      }
+      return true
+    })
+  }
+
+  private async mirrorTick(signal: AbortSignal): Promise<'idle' | 'working' | 'read-backoff' | 'send-backoff'> {
+    if (this.stopped || signal.aborted) return 'idle'
+    if (this.loginState !== 'logged_in' || !this.ilink.configuredToken || !this.state.ownerUserId) return 'idle'
+    if (!this.mirrorEnabled()) return 'idle'
+    const selected = this.state.selectedBot
+    if (!selected) return 'idle'
+    let ctx: SessionContext
+    try {
+      const bots = await this.loadLocalBotsOrThrow()
+      const bot = bots.find((candidate) => candidate.id === selected.id)
+      if (!bot) return 'idle'
+      ctx = await this.resolveMirrorContext(bot)
+    } catch (error) {
+      if (error instanceof BridgeUserError) return 'idle'
+      this.noteMirrorReadFailure('resolve', error)
+      return 'read-backoff'
+    }
+    let tailPage: HistoryPage
+    try {
+      tailPage = await this.runtime.getHistory(ctx.nativeSid, {
+        direction: 'tail',
+        limit: MIRROR_TAIL_LIMIT
+      })
+    } catch (error) {
+      this.noteMirrorReadFailure('history', error)
+      return 'read-backoff'
+    }
+    this.mirrorReadFailures = 0
+    this.updateActivity(tailPage)
+    if (this.mirrorBaselinePending) {
+      this.applyMirrorBaseline(tailPage, ctx)
+      this.mirrorBaselinePending = false
+      await this.saveStateSafe()
+      return tailPage.working ? 'working' : 'idle'
+    }
+    if (tailPage.working) return 'working'
+    if (this.stopped || signal.aborted) return 'idle'
+
+    const cursor = this.state.mirror?.cursor
+    const pages = await this.collectMirrorPages(ctx.nativeSid, tailPage, cursor)
+    if (this.stopped || signal.aborted) return 'idle'
+    const allItems = new Map<string, JournalItem>()
+    const turns: Array<{ item: JournalItem; body: TurnBody; pageIndex: number; indexInPage: number }> = []
+    pages.forEach((page, pageIndex) => {
+      page.items.forEach((item, indexInPage) => {
+        allItems.set(item.itemId, item)
+        const body = item.body ?? {}
+        if (body.kind === 'turn') {
+          turns.push({ item, body: body as TurnBody, pageIndex, indexInPage })
+        }
+      })
+    })
+    const candidates = turns.filter((turn) => this.isNewMirrorTurn(turn.item, cursor))
+    candidates.sort((a, b) => {
+      const sa = typeof a.item.sequence === 'number' ? a.item.sequence : undefined
+      const sb = typeof b.item.sequence === 'number' ? b.item.sequence : undefined
+      if (sa !== undefined && sb !== undefined) return sa - sb
+      return b.pageIndex - a.pageIndex || a.indexInPage - b.indexInPage
+    })
+
+    for (const candidate of candidates) {
+      if (this.stopped || signal.aborted) return 'idle'
+      if (this.loginState !== 'logged_in' || !this.ilink.configuredToken) return 'idle'
+      if (!this.mirrorEnabled()) return 'idle'
+      if (candidate.body.state === 'running') return 'working'
+      const mirror = this.ensureMirrorState()
+      const userItem = this.findMirrorUserItem(candidate.item, candidate.body, allItems, pages)
+      const userRawText = userItem ? await this.mirrorItemText(ctx.nativeSid, userItem) : ''
+      if (this.isMirrorTurnFromWechat(candidate.item, candidate.body, userRawText, pages)) {
+        this.recordWechatTurn(candidate.item.itemId)
+        this.advanceMirrorCursor(mirror, candidate.item)
+        await this.saveStateSafe()
+        continue
+      }
+      const success =
+        candidate.body.state === 'completed' &&
+        (candidate.body.outcome === undefined || candidate.body.outcome === 'success')
+      if (!success) {
+        // Failed or cancelled desktop turns are not mirrored; never send an error notice.
+        this.advanceMirrorCursor(mirror, candidate.item)
+        await this.saveStateSafe()
+        continue
+      }
+      const replies = await this.collectAssistantReplies(ctx.nativeSid, candidate.item.itemId, tailPage)
+      const userText = userRawText.trim()
+      if (!userText && replies.length === 0) {
+        this.advanceMirrorCursor(mirror, candidate.item)
+        await this.saveStateSafe()
+        continue
+      }
+      if (signal.aborted || this.stopped) return 'idle'
+      const sent = await this.sendMirrorTurn(userText, replies, signal)
+      if (!sent) {
+        this.mirrorSendFailures += 1
+        if (this.mirrorSendFailures === 1 || this.mirrorSendFailures % 5 === 0) {
+          this.log('warn', `mirror send failed (${this.mirrorSendFailures}) for turn ${shortId(candidate.item.itemId)}`)
+        }
+        return 'send-backoff'
+      }
+      this.mirrorSendFailures = 0
+      this.recordMirroredTurn(candidate.item.itemId)
+      this.advanceMirrorCursor(mirror, candidate.item)
+      await this.saveStateSafe()
+    }
+    return 'idle'
+  }
+
   private async assertHomeIdle(sessionId: string, busyMessage: string): Promise<HistoryPage> {
     const page = await this.runtime.getHistory(sessionId, { direction: 'tail', limit: 1 })
     this.updateActivity(page)
@@ -2213,6 +2722,8 @@ export class BridgeCoordinator {
         return { ok: false, kind: 'failed', message: `已发送清空请求，但 Orca 未确认完成：${reason}` }
       }
       await this.refreshHomeSessionAfterCommand()
+      this.resetMirrorBaseline()
+      await this.saveStateSafe()
       this.log('info', 'cleared shared Home Chat context')
       return { ok: true, kind: 'clear-ok', message: '已清空与桌面共享的 Home Chat 上下文。' }
     } catch (error) {
@@ -2671,7 +3182,12 @@ export class BridgeCoordinator {
         }
       }
       if (match) {
-        turn.turnItemId = match.itemId
+        if (turn.turnItemId !== match.itemId) {
+          turn.turnItemId = match.itemId
+          this.recordWechatTurn(match.itemId)
+          // Do not await persistence here: the page/body can change while yielding.
+          void this.saveStateSafe()
+        }
         turn.turnId = match.turn.turnId
         const state = match.turn.state
         if (state && state !== 'running') {
@@ -2770,6 +3286,12 @@ export class BridgeCoordinator {
     this.state.deliveredItemIds = merged.slice(-200)
   }
 
+  private recordWechatTurn(turnItemId: string): void {
+    const existing = this.state.wechatTurnItemIds ?? []
+    if (existing.includes(turnItemId)) return
+    this.state.wechatTurnItemIds = [...existing, turnItemId].slice(-MIRROR_TURN_LIMIT)
+  }
+
   private attachmentSendFailureReason(error: unknown): string {
     if (error instanceof AttachmentError) return attachmentShortReason(error.kind)
     if (error instanceof ILinkError) {
@@ -2818,42 +3340,61 @@ export class BridgeCoordinator {
     }
   }
 
+  /** Sends one parsed reply (attachments first, then text) while the caller holds the delivery lock. */
+  private async deliverOutboundReply(
+    to: string,
+    reply: { text: string; fileTags: string[] },
+    stop: () => boolean,
+    signal?: AbortSignal
+  ): Promise<{ anyDelivered: boolean; ok: boolean }> {
+    let anyDelivered = false
+    let ok = true
+    const attachmentErrors: string[] = []
+    const sentPaths = new Set<string>()
+    for (const filePath of reply.fileTags) {
+      if (stop()) {
+        ok = false
+        break
+      }
+      if (sentPaths.has(filePath)) continue
+      sentPaths.add(filePath)
+      const result = await this.sendAttachment(to, filePath, signal)
+      if (result.ok) {
+        anyDelivered = true
+        continue
+      }
+      if (result.cancelled) {
+        ok = false
+        break
+      }
+      attachmentErrors.push(`⚠️ 附件发送失败：${result.name}${result.reason ? `（${result.reason}）` : ''}`)
+    }
+    if (stop()) ok = false
+    const textParts: string[] = []
+    if (reply.text) textParts.push(reply.text)
+    if (attachmentErrors.length > 0) textParts.push(attachmentErrors.join('\n'))
+    const text = textParts.join('\n\n').trim()
+    if (text && !stop()) {
+      const delivered = await this.sendReplyUnlocked(text, to || undefined)
+      if (delivered) anyDelivered = true
+      else ok = false
+    }
+    return { anyDelivered, ok }
+  }
+
   private async finishTurn(outcome: TurnOutcome, turn: ActiveTurn): Promise<void> {
     if (outcome.kind === 'done') {
       const deliveredIds: string[] = []
       const to = this.state.ownerUserId ?? ''
       const stopDelivery = (): boolean => this.stopped || turn.cancelRequested
-      for (const reply of outcome.replies) {
-        if (stopDelivery()) break
-        let anyDelivered = false
-        const attachmentErrors: string[] = []
-        const sentPaths = new Set<string>()
-        for (const filePath of reply.fileTags) {
+      await this.withDeliveryLock(async () => {
+        for (const reply of outcome.replies) {
           if (stopDelivery()) break
-          if (sentPaths.has(filePath)) continue
-          sentPaths.add(filePath)
-          const result = await this.sendAttachment(to, filePath, turn.abort.signal)
-          if (result.ok) {
-            anyDelivered = true
-            continue
-          }
-          if (result.cancelled) break
-          attachmentErrors.push(`⚠️ 附件发送失败：${result.name}${result.reason ? `（${result.reason}）` : ''}`)
-        }
-        if (stopDelivery()) {
+          const { anyDelivered } = await this.deliverOutboundReply(to, reply, stopDelivery, turn.abort.signal)
           if (anyDelivered) deliveredIds.push(reply.itemId)
-          break
+          if (stopDelivery()) break
         }
-        const textParts: string[] = []
-        if (reply.text) textParts.push(reply.text)
-        if (attachmentErrors.length > 0) textParts.push(attachmentErrors.join('\n'))
-        const text = textParts.join('\n\n').trim()
-        if (text) {
-          const delivered = await this.sendReply(text, to || undefined)
-          if (delivered) anyDelivered = true
-        }
-        if (anyDelivered) deliveredIds.push(reply.itemId)
-      }
+      })
       if (deliveredIds.length > 0) this.recordDelivered(deliveredIds)
       if (stopDelivery()) {
         this.pendingTurn = null

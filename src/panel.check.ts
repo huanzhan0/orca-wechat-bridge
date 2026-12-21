@@ -17,6 +17,7 @@ function snapshot(overrides: Partial<BridgeSnapshotV2>): BridgeSnapshot {
       connection: { state: 'offline', failures: 0 },
       runtime: { ok: true },
       bots: [],
+      mirror: { enabled: true },
       busyAction: null,
       dataDirLabel: DATA_DIR_LABEL,
       ...overrides
@@ -48,7 +49,8 @@ const loggedInBase: Partial<BridgeSnapshotV2> = {
       { id: 'claude-opus', label: 'Claude Opus', efforts: ['low', 'high', 'max'], defaultEffort: 'high' }
     ]
   },
-  activity: { working: false, queued: 0, awaitingUser: false }
+  activity: { working: false, queued: 0, awaitingUser: false },
+  mirror: { enabled: true }
 }
 
 const snapshots = {
@@ -65,6 +67,10 @@ const snapshots = {
     connection: { state: 'offline', failures: 0 }
   }),
   onlineIdle: snapshot({ ...loggedInBase }),
+  mirrorOff: snapshot({
+    ...loggedInBase,
+    mirror: { enabled: false }
+  }),
   desktopBusy: snapshot({
     ...loggedInBase,
     model: {
@@ -106,6 +112,7 @@ export default defineCheck({
   'logged-out-legacy': scenario(snapshots.loggedOutLegacy, 'zh-CN'),
   'qr-wait': scenario(snapshots.qrWait, 'zh-CN'),
   'online-idle': scenario(snapshots.onlineIdle, 'zh-CN'),
+  'mirror-off': scenario(snapshots.mirrorOff, 'zh-CN'),
   'desktop-busy': scenario(snapshots.desktopBusy, 'zh-CN'),
   expired: scenario(snapshots.expired, 'en'),
   'runtime-unreachable': scenario(snapshots.runtimeUnreachable, 'zh-CN')

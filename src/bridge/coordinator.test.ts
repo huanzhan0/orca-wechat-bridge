@@ -9,6 +9,7 @@ import {
   HISTORY_EMPTY_TEXT,
   HISTORY_MAX_COUNT,
   HISTORY_USAGE_TEXT,
+  SYNC_USAGE_TEXT,
   cleanUserHistoryText,
   composeInboundText,
   formatHistoryDigest,
@@ -559,6 +560,119 @@ function historyWirePage(
       working: opts.working === true
     }
   }
+}
+
+// ---------------------------------------------------------------------------
+// Mirror sync fixtures
+// ---------------------------------------------------------------------------
+
+function fastMirrorOptions(extra: Partial<BridgeCoordinatorOptions> = {}): Partial<BridgeCoordinatorOptions> {
+  return {
+    mirrorIdleIntervalMs: 10,
+    mirrorWorkingIntervalMs: 10,
+    mirrorBaseBackoffMs: 20,
+    mirrorMaxBackoffMs: 100,
+    mirrorSleep: fastSleep,
+    poll: {
+      retryDelayMs: 3,
+      backoffDelayMs: 6,
+      maxConsecutiveFailures: 3,
+      initialLongPollTimeoutMs: 100,
+      sleepImpl: fastSleep
+    },
+    ...extra
+  }
+}
+
+function desktopTurn(
+  n: number,
+  opts: {
+    userText?: string
+    assistant?: string
+    state?: string
+    outcome?: string
+    baseSeq?: number
+    shortened?: boolean
+  } = {}
+): Array<Record<string, unknown>> {
+  const base = opts.baseSeq ?? n * 10
+  const userId = `user-${n}`
+  const turnItemId = `turn-${n}`
+  const items: Array<Record<string, unknown>> = [
+    historyTextItem(userId, base, 'user', opts.userText ?? `桌面问题${n}`),
+    {
+      itemId: turnItemId,
+      sequence: base + 1,
+      body: {
+        kind: 'turn',
+        turnId: `turn-body-${n}`,
+        state: opts.state ?? 'completed',
+        outcome: opts.outcome ?? 'success',
+        userItemId: userId
+      }
+    }
+  ]
+  if (opts.assistant !== undefined) {
+    items.push(
+      historyMessageItem(
+        `assistant-${n}`,
+        base + 2,
+        'assistant',
+        [{ type: 'text', text: opts.shortened ? '截断…' : opts.assistant }],
+        {
+          turnScope: { kind: 'turn', turnItemId },
+          ...(opts.shortened ? { shortened: true } : {})
+        }
+      )
+    )
+  }
+  return items
+}
+
+async function createMirrorHarness(
+  initial: {
+    native?: Array<Record<string, unknown>>
+    other?: Array<Record<string, unknown>>
+    working?: boolean
+    statePatch?: Partial<BridgeStateFile>
+  } = {}
+) {
+  const h = await createHarness({
+    coordinatorOptions: fastMirrorOptions(),
+    ...(initial.statePatch ? { statePatch: initial.statePatch } : {})
+  })
+  const bySession = new Map<string, Array<Record<string, unknown>>>()
+  bySession.set(NATIVE_SID, initial.native ?? [])
+  bySession.set(OTHER_NATIVE_SID, initial.other ?? [])
+  let working = initial.working === true
+  h.fake.hooks.history = (sessionId, params) => {
+    if (params.limit !== 50) return undefined
+    const items = bySession.get(sessionId)
+    if (!items) return undefined
+    return historyWirePage(sessionId, items, { working })
+  }
+  await h.start()
+  return {
+    h,
+    bySession,
+    setWorking: (value: boolean) => {
+      working = value
+    }
+  }
+}
+
+async function waitMirrorCursor(
+  h: Harness,
+  predicate: (cursor: { turnItemId?: string; sequence?: number } | undefined) => boolean = (cursor) =>
+    cursor !== undefined
+): Promise<void> {
+  await waitFor(
+    async () => {
+      const state = await h.store.loadState()
+      return predicate(state.mirror?.cursor) ? state.mirror?.cursor : undefined
+    },
+    { label: 'mirror cursor', timeoutMs: 2000, intervalMs: 5 }
+  )
 }
 
 // ---------------------------------------------------------------------------
@@ -1244,7 +1358,7 @@ test('/new explains shared Home Chat, /help lists commands and /status is masked
     await h.waitForReply('不再新建会话', 1)
     h.pushInbound('/help')
     const help = await h.waitForReply('微信连接器命令')
-    for (const word of ['/bot', '/model', '/effort', '/status', '/clear', '/compact', '/stop', '/history']) {
+    for (const word of ['/bot', '/model', '/effort', '/status', '/clear', '/compact', '/stop', '/history', '/sync']) {
       assert.ok(help.includes(word), `help should mention ${word}`)
     }
     h.pushInbound('/status')
@@ -2533,7 +2647,7 @@ test('/history filters non-message items, concatenates text blocks, strips WeCha
       hookCalls.push(params)
       return historyWirePage(NATIVE_SID, items, { working: true })
     }
-    const stateBefore = JSON.stringify(await h.store.loadState())
+    const stateBefore = await h.store.loadState()
     h.pushInbound('/history')
     const reply = await h.waitForReply('— Home · 最近 4 条 —')
     assert.ok(reply.includes('【你】你好\n【管家】思考工具后\n正式回答'))
@@ -2548,7 +2662,12 @@ test('/history filters non-message items, concatenates text blocks, strips WeCha
     assert.deepEqual(hookCalls[0], { sessionId: NATIVE_SID, direction: 'tail', limit: 60 })
     assert.equal(sendCalls(h).length, 0, '/history must not send to Home Chat')
     assert.equal(callsOf(h, 'bots.chats.open').length, 0)
-    assert.equal(JSON.stringify(await h.store.loadState()), stateBefore)
+    const stateAfter = await h.store.loadState()
+    assert.deepEqual(stateAfter.selectedBot, stateBefore.selectedBot)
+    assert.deepEqual(stateAfter.homeChat, stateBefore.homeChat)
+    assert.equal(stateAfter.pendingTurn ?? null, stateBefore.pendingTurn ?? null)
+    assert.deepEqual(stateAfter.deliveredItemIds, stateBefore.deliveredItemIds)
+    assert.deepEqual(stateAfter.wechatTurnItemIds, stateBefore.wechatTurnItemIds)
     await h.coordinator.stop()
   })
 })
@@ -2700,4 +2819,336 @@ test('/history truncates long messages and delivers the digest in order across 2
     assert.equal(combined.split('…（已截断）').length - 1, 4, 'each long message is marked truncated')
     await h.coordinator.stop()
   })
+})
+
+// ---------------------------------------------------------------------------
+// Desktop -> WeChat mirror sync
+// ---------------------------------------------------------------------------
+
+test('mirror baselines current history, mirrors new completed desktop turns, waits while working and skips NO_REPLY', async () => {
+  const { h, bySession, setWorking } = await createMirrorHarness({
+    native: desktopTurn(1, { userText: '旧问题', assistant: '旧回答', baseSeq: 1 })
+  })
+  try {
+    await waitMirrorCursor(h)
+    await delay(30)
+    assert.deepEqual(h.sentTexts(), [], 'baseline must not replay old turns')
+    assert.equal((await h.store.loadState()).mirror?.cursor?.sequence, 3)
+
+    bySession.get(NATIVE_SID)!.push(...desktopTurn(2, { userText: '桌面提问', assistant: '桌面回答', baseSeq: 10 }))
+    await h.waitForReply('桌面回答')
+    assert.deepEqual(h.sentTexts(), ['【你】桌面提问', '桌面回答'])
+
+    // A working Home Chat is left alone until its turn completes.
+    setWorking(true)
+    const runningItems = desktopTurn(3, { userText: '运行中问题', state: 'running', baseSeq: 20 })
+    const turnIndex = bySession.get(NATIVE_SID)!.length + 1
+    bySession.get(NATIVE_SID)!.push(...runningItems)
+    await delay(40)
+    assert.equal(h.sentTexts().length, 2)
+    await waitFor(async () => (await h.store.loadState()).mirror?.cursor?.turnItemId === 'turn-2', {
+      label: 'cursor on previous turn'
+    })
+    const turn3 = bySession.get(NATIVE_SID)![turnIndex] as { body: Record<string, unknown> }
+    turn3.body.state = 'completed'
+    turn3.body.outcome = 'success'
+    bySession.get(NATIVE_SID)!.push(
+      historyMessageItem('assistant-3', 22, 'assistant', [{ type: 'text', text: '完成回答' }], {
+        turnScope: { kind: 'turn', turnItemId: 'turn-3' }
+      })
+    )
+    setWorking(false)
+    await h.waitForReply('完成回答')
+    assert.deepEqual(h.sentTexts(), ['【你】桌面提问', '桌面回答', '【你】运行中问题', '完成回答'])
+    assert.equal(h.sentMessages.length, 4)
+
+    // NO_REPLY with no user text is skipped, but its turn id advances the cursor.
+    bySession.get(NATIVE_SID)!.push(
+      historyTextItem('blank-user', 30, 'user', '   '),
+      {
+        itemId: 'turn-4',
+        sequence: 31,
+        body: { kind: 'turn', turnId: 'turn-body-4', state: 'completed', outcome: 'success', userItemId: 'blank-user' }
+      },
+      historyMessageItem('assistant-4', 32, 'assistant', [{ type: 'text', text: 'NO_REPLY' }], {
+        turnScope: { kind: 'turn', turnItemId: 'turn-4' }
+      })
+    )
+    await waitMirrorCursor(h, (cursor) => cursor?.turnItemId === 'turn-4')
+    await delay(20)
+    assert.equal(h.sentTexts().length, 4)
+    const state = await h.store.loadState()
+    assert.ok(state.mirror?.mirroredTurnIds?.includes('turn-2'))
+    assert.ok(!state.mirror?.mirroredTurnIds?.includes('turn-4'))
+  } finally {
+    await h.close()
+  }
+})
+
+test('mirror sends [WX_FILE:] attachments before text and splits long replies into 2000-char chunks', async () => {
+  const { h, bySession } = await createMirrorHarness()
+  try {
+    await waitMirrorCursor(h)
+    const pdfData = Buffer.from('%PDF-1.4 mirror demo')
+    const pdfPath = await h.writeAttachment('mirror-report.pdf', pdfData)
+    bySession.get(NATIVE_SID)!.push(
+      ...desktopTurn(1, { userText: '发我文件', assistant: `文件在这里\n[WX_FILE:${pdfPath}]`, baseSeq: 10 })
+    )
+    await h.waitForReply('文件在这里')
+    assert.deepEqual(
+      h.sentMessages.map((msg) => firstItem(msg).type),
+      [1, 4, 1]
+    )
+    assert.equal(
+      (firstItem(h.sentMessages[0]).text_item as Record<string, unknown>).text,
+      '【你】发我文件'
+    )
+    const fileItem = firstItem(h.sentMessages[1]).file_item as Record<string, unknown>
+    assert.equal(fileItem.file_name, 'mirror-report.pdf')
+    assert.equal(fileItem.len, String(pdfData.length))
+    assert.equal((firstItem(h.sentMessages[2]).text_item as Record<string, unknown>).text, '文件在这里')
+
+    const longReply = [
+      '第一段标记',
+      '甲'.repeat(900),
+      '',
+      '第二段标记',
+      '乙'.repeat(900),
+      '',
+      '第三段标记',
+      '丙'.repeat(900)
+    ].join('\n')
+    const before = h.sentMessages.length
+    bySession.get(NATIVE_SID)!.push(
+      ...desktopTurn(2, { userText: '来篇长文', assistant: longReply, baseSeq: 20 })
+    )
+    await h.waitForReply('第三段标记')
+    await waitFor(async () => (await h.store.loadState()).mirror?.cursor?.turnItemId === 'turn-2', {
+      label: 'long reply mirrored'
+    })
+    const added = h.sentMessages.slice(before)
+    assert.equal((firstItem(added[0]).text_item as Record<string, unknown>).text, '【你】来篇长文')
+    const textChunks = added
+      .slice(1)
+      .map((msg) => firstItem(msg))
+      .filter((item) => item.type === 1)
+      .map((item) => String((item.text_item as Record<string, unknown>).text ?? ''))
+    assert.ok(textChunks.length >= 2, `expected chunked reply, got ${textChunks.length}`)
+    for (const chunk of textChunks) {
+      assert.ok(chunk.length <= 2000, `chunk too long: ${chunk.length}`)
+    }
+    const combined = textChunks.join('\n')
+    assert.ok(combined.includes('第一段标记'))
+    assert.ok(combined.includes('第二段标记'))
+    assert.ok(combined.includes('第三段标记'))
+    assert.ok(combined.indexOf('第一段标记') < combined.indexOf('第二段标记'))
+    assert.ok(combined.indexOf('第二段标记') < combined.indexOf('第三段标记'))
+    assert.ok(!combined.includes('NO_REPLY'))
+    assert.ok(!combined.includes('[WX_FILE:'))
+  } finally {
+    await h.close()
+  }
+})
+
+test('mirror does not duplicate turns sent from WeChat and records their turn ids', async () => {
+  const h = await createHarness({ coordinatorOptions: fastMirrorOptions() })
+  try {
+    await h.start()
+    await waitMirrorCursor(h)
+    h.pushInbound('来自微信')
+    await waitFor(() => sendCalls(h)[0], { label: 'wechat send' })
+    completeLatestTurn(h, ['微信回复'])
+    await h.waitForReply('微信回复')
+    await waitPendingCleared(h)
+    await delay(50)
+    assert.deepEqual(h.sentTexts(), ['微信回复'])
+    assert.equal(h.sentMessages.length, 1)
+    const state = await h.store.loadState()
+    assert.equal(state.wechatTurnItemIds?.length, 1)
+    assert.ok(state.wechatTurnItemIds?.[0]?.includes('turn-lifecycle'))
+    assert.ok(!(state.mirror?.mirroredTurnIds ?? []).includes(String(state.wechatTurnItemIds?.[0])))
+  } finally {
+    await h.close()
+  }
+})
+
+test('mirror skips failed and cancelled desktop turns without sending error notices', async () => {
+  const { h, bySession } = await createMirrorHarness()
+  try {
+    await waitMirrorCursor(h)
+    bySession.get(NATIVE_SID)!.push(
+      ...desktopTurn(1, { userText: '失败问题', assistant: '部分回复', outcome: 'error', baseSeq: 10 }),
+      ...desktopTurn(2, {
+        userText: '取消问题',
+        assistant: '取消部分',
+        state: 'interrupted',
+        outcome: 'cancellation',
+        baseSeq: 20
+      })
+    )
+    await waitMirrorCursor(h, (cursor) => cursor?.turnItemId === 'turn-2')
+    await delay(25)
+    assert.deepEqual(h.sentTexts(), [])
+    bySession.get(NATIVE_SID)!.push(...desktopTurn(3, { userText: '成功问题', assistant: '成功回答', baseSeq: 30 }))
+    await h.waitForReply('成功回答')
+    assert.deepEqual(h.sentTexts(), ['【你】成功问题', '成功回答'])
+  } finally {
+    await h.close()
+  }
+})
+
+test('mirror persists its cursor across coordinator restarts without resending and keeps mirroring new turns', async () => {
+  const { h, bySession } = await createMirrorHarness()
+  try {
+    await waitMirrorCursor(h)
+    bySession.get(NATIVE_SID)!.push(...desktopTurn(1, { userText: '第一问', assistant: '第一答', baseSeq: 10 }))
+    await h.waitForReply('第一答')
+    await waitFor(async () => (await h.store.loadState()).mirror?.cursor?.turnItemId === 'turn-1', {
+      label: 'first mirror persisted'
+    })
+    const persisted = await h.store.loadState()
+    assert.equal(persisted.mirror?.cursor?.turnItemId, 'turn-1')
+    assert.ok(persisted.mirror?.mirroredTurnIds?.includes('turn-1'))
+    const sentBefore = h.sentTexts().length
+
+    await h.coordinator.stop()
+    await h.coordinator.start()
+    await delay(60)
+    await waitMirrorCursor(h)
+    assert.equal(h.sentTexts().length, sentBefore, 'restart must not resend mirrored turns')
+
+    bySession.get(NATIVE_SID)!.push(...desktopTurn(2, { userText: '第二问', assistant: '第二答', baseSeq: 20 }))
+    await h.waitForReply('第二答')
+    assert.equal(h.sentTexts().length, sentBefore + 2)
+    assert.equal(h.sentTexts()[sentBefore], '【你】第二问')
+    assert.equal(h.sentTexts()[sentBefore + 1], '第二答')
+  } finally {
+    await h.close()
+  }
+})
+
+test('switching Bot via /bot resets the mirror baseline and only mirrors new turns on the new Bot', async () => {
+  const { h, bySession } = await createMirrorHarness({
+    native: desktopTurn(1, { userText: '旧管家问题', assistant: '旧管家回答', baseSeq: 1 })
+  })
+  try {
+    await waitMirrorCursor(h)
+    bySession.set(OTHER_NATIVE_SID, desktopTurn(2, { userText: '旧英语问题', assistant: '旧英语回答', baseSeq: 10 }))
+    h.pushInbound('/bot 英语老师')
+    await h.waitForReply('已切换到')
+    await waitFor(async () => (await h.store.loadState()).mirror?.scope?.botId === OTHER_BOT_ID, {
+      label: 'mirror scope switched'
+    })
+    await delay(40)
+    assert.equal(h.sentTexts().length, 1, 'switching must not replay turns from the new Bot history')
+    assert.ok(h.sentTexts()[0]?.includes('已切换到'))
+
+    bySession.get(OTHER_NATIVE_SID)!.push(
+      ...desktopTurn(3, { userText: '新英语问题', assistant: '新英语回答', baseSeq: 20 })
+    )
+    await h.waitForReply('新英语回答')
+    assert.equal(h.sentTexts().length, 3)
+    assert.equal(h.sentTexts()[1], '【你】新英语问题')
+    assert.equal(h.sentTexts()[2], '新英语回答')
+  } finally {
+    await h.close()
+  }
+})
+
+test('/clear resets the mirror baseline so earlier history is not replayed', async () => {
+  const { h, bySession } = await createMirrorHarness()
+  try {
+    await waitMirrorCursor(h)
+    bySession.get(NATIVE_SID)!.push(...desktopTurn(1, { userText: '第一问', assistant: '第一答', baseSeq: 10 }))
+    await h.waitForReply('第一答')
+    await h.coordinator.setMirror(false)
+    bySession.get(NATIVE_SID)!.push(...desktopTurn(2, { userText: '清空前问题', assistant: '清空前回答', baseSeq: 20 }))
+    const cleared = await h.coordinator.clearContext()
+    assert.equal(cleared.ok, true)
+    await h.coordinator.setMirror(true)
+    await delay(50)
+    assert.deepEqual(h.sentTexts(), ['【你】第一问', '第一答'])
+    bySession.get(NATIVE_SID)!.push(...desktopTurn(3, { userText: '清空后问题', assistant: '清空后回答', baseSeq: 30 }))
+    await h.waitForReply('清空后回答')
+    assert.deepEqual(h.sentTexts(), ['【你】第一问', '第一答', '【你】清空后问题', '清空后回答'])
+  } finally {
+    await h.close()
+  }
+})
+
+test('/sync reports and toggles mirroring, resets the baseline on enable, and updates the snapshot', async () => {
+  const { h, bySession } = await createMirrorHarness()
+  try {
+    await waitMirrorCursor(h)
+    assert.equal(h.coordinator.getSnapshot().mirror.enabled, true)
+
+    let before = h.sentTexts().length
+    h.pushInbound('/sync')
+    await h.waitForReply('主聊天同步到微信：已开启', before)
+
+    before = h.sentTexts().length
+    h.pushInbound('/sync off')
+    await h.waitForReply('已关闭主聊天同步到微信', before)
+    assert.equal(h.coordinator.getSnapshot().mirror.enabled, false)
+    assert.equal((await h.store.loadState()).mirror?.enabled, false)
+    assert.ok(h.snapshots.some((snapshot) => snapshot.mirror.enabled === false))
+
+    bySession.get(NATIVE_SID)!.push(...desktopTurn(1, { userText: '关闭时问题', assistant: '关闭时回答', baseSeq: 10 }))
+    await delay(50)
+    assert.equal(h.sentTexts().length, 2, 'mirror watcher is paused while off')
+
+    before = h.sentTexts().length
+    h.pushInbound('/sync on')
+    await h.waitForReply('已开启主聊天同步到微信（只同步之后的新消息）', before)
+    assert.equal(h.coordinator.getSnapshot().mirror.enabled, true)
+    await delay(40)
+    assert.equal(h.sentTexts().length, 3, 're-enabling must not replay turns from while it was off')
+
+    bySession.get(NATIVE_SID)!.push(...desktopTurn(2, { userText: '开启后问题', assistant: '开启后回答', baseSeq: 20 }))
+    await h.waitForReply('开启后回答')
+    assert.equal(h.sentTexts().length, 5)
+    assert.equal(h.sentTexts()[3], '【你】开启后问题')
+    assert.equal(h.sentTexts()[4], '开启后回答')
+
+    const result = await h.coordinator.setMirror(false)
+    assert.equal(result.ok, true)
+    assert.equal(result.kind, 'mirror-ok')
+    assert.equal(h.coordinator.getSnapshot().mirror.enabled, false)
+
+    before = h.sentTexts().length
+    h.pushInbound('/sync maybe')
+    await h.waitForReply(SYNC_USAGE_TEXT, before)
+  } finally {
+    await h.close()
+  }
+})
+
+test('mirror keeps the cursor when sending fails, backs off and retries until delivery succeeds', async () => {
+  const { h, bySession } = await createMirrorHarness()
+  try {
+    await waitMirrorCursor(h)
+    let failSends = true
+    h.setSendBehavior(() => (failSends ? { body: { ret: -1, errcode: -1, errmsg: 'mirror fail' } } : undefined))
+    bySession.get(NATIVE_SID)!.push(...desktopTurn(1, { userText: '待重试问题', assistant: '待重试回答', baseSeq: 10 }))
+    await waitFor(() => h.logs.some((entry) => entry.message.includes('mirror send failed')), {
+      label: 'mirror send failure logged',
+      timeoutMs: 2000
+    })
+    const failedState = await h.store.loadState()
+    assert.notEqual(failedState.mirror?.cursor?.turnItemId, 'turn-1')
+    assert.ok(!(failedState.mirror?.mirroredTurnIds ?? []).includes('turn-1'))
+    assert.ok(!h.sentTexts().some((text) => text.includes('待重试回答')))
+
+    failSends = false
+    await h.waitForReply('待重试回答')
+    await waitFor(async () => (await h.store.loadState()).mirror?.cursor?.turnItemId === 'turn-1', {
+      label: 'cursor advanced after retry'
+    })
+    const finalTexts = h.sentTexts()
+    assert.equal(finalTexts.at(-2), '【你】待重试问题')
+    assert.equal(finalTexts.at(-1), '待重试回答')
+    assert.ok(h.logs.some((entry) => entry.message.includes('mirror send failed')))
+  } finally {
+    await h.close()
+  }
 })

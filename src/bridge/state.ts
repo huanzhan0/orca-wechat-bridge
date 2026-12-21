@@ -45,6 +45,23 @@ export interface PendingTurnRecord {
   submittedAt: number
 }
 
+export interface MirrorCursorState {
+  turnItemId?: string
+  sequence?: number
+}
+
+export interface MirrorScopeState {
+  botId?: string
+  chatId?: string
+}
+
+export interface MirrorState {
+  enabled: boolean
+  cursor?: MirrorCursorState
+  mirroredTurnIds?: string[]
+  scope?: MirrorScopeState
+}
+
 export interface BridgeStateFile {
   version: number
   ownerUserId?: string
@@ -57,6 +74,10 @@ export interface BridgeStateFile {
   homeChat?: HomeChatState
   pendingTurn?: PendingTurnRecord | null
   deliveredItemIds?: string[]
+  /** Desktop -> WeChat mirror state; enabled by default. */
+  mirror?: MirrorState
+  /** Turn item ids submitted by this bridge from WeChat (never mirrored again). */
+  wechatTurnItemIds?: string[]
   language?: string
 }
 
@@ -72,7 +93,8 @@ export function defaultState(): BridgeStateFile {
     version: STATE_VERSION,
     baseUrl: ILINK_BASE_URL,
     cdnBaseUrl: WEIXIN_CDN_BASE_URL,
-    loginState: 'logged_out'
+    loginState: 'logged_out',
+    mirror: { enabled: true }
   }
 }
 
@@ -346,6 +368,10 @@ export class BridgeStateStore {
       ...(Array.isArray(record.deliveredItemIds)
         ? { deliveredItemIds: record.deliveredItemIds.filter((id): id is string => typeof id === 'string') }
         : {}),
+      mirror: normalizeMirrorState(record.mirror),
+      ...(Array.isArray(record.wechatTurnItemIds)
+        ? { wechatTurnItemIds: record.wechatTurnItemIds.filter((id): id is string => typeof id === 'string') }
+        : {}),
       ...(typeof record.language === 'string' ? { language: record.language } : {}),
       version: STATE_VERSION
     }
@@ -475,6 +501,34 @@ function isHomeChatState(value: unknown): value is HomeChatState {
   if (record.nativeSid !== undefined && typeof record.nativeSid !== 'string') return false
   if (record.resolvedAt !== undefined && typeof record.resolvedAt !== 'number') return false
   return true
+}
+
+function normalizeMirrorState(value: unknown): MirrorState {
+  const record = value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {}
+  const rawCursor = record.cursor !== null && typeof record.cursor === 'object' && !Array.isArray(record.cursor)
+    ? (record.cursor as Record<string, unknown>)
+    : {}
+  const cursor: MirrorCursorState = {
+    ...(typeof rawCursor.turnItemId === 'string' && rawCursor.turnItemId ? { turnItemId: rawCursor.turnItemId } : {}),
+    ...(typeof rawCursor.sequence === 'number' && Number.isFinite(rawCursor.sequence) ? { sequence: rawCursor.sequence } : {})
+  }
+  const rawScope = record.scope !== null && typeof record.scope === 'object' && !Array.isArray(record.scope)
+    ? (record.scope as Record<string, unknown>)
+    : {}
+  const scope: MirrorScopeState = {
+    ...(typeof rawScope.botId === 'string' && rawScope.botId ? { botId: rawScope.botId } : {}),
+    ...(typeof rawScope.chatId === 'string' && rawScope.chatId ? { chatId: rawScope.chatId } : {})
+  }
+  return {
+    enabled: record.enabled !== false,
+    ...(Object.keys(cursor).length > 0 ? { cursor } : {}),
+    ...(Array.isArray(record.mirroredTurnIds)
+      ? { mirroredTurnIds: record.mirroredTurnIds.filter((id): id is string => typeof id === 'string') }
+      : {}),
+    ...(Object.keys(scope).length > 0 ? { scope } : {})
+  }
 }
 
 function isPendingTurn(value: unknown): value is PendingTurnRecord {

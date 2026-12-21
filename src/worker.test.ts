@@ -40,6 +40,7 @@ function baseSnapshot(overrides: Partial<BridgeSnapshotV2> = {}): BridgeSnapshot
     connection: { state: 'offline', failures: 0 },
     runtime: { ok: true },
     bots: [],
+    mirror: { enabled: true },
     busyAction: null,
     dataDirLabel: DATA_DIR_LABEL,
     ...overrides
@@ -110,6 +111,7 @@ interface FakeBridgeOptions {
   sendToOwner?: (text: string) => Promise<BridgeActionResult>
   selectBot?: (botId: string) => Promise<BridgeActionResult>
   setModel?: (modelId: string, effort?: string) => Promise<BridgeActionResult>
+  setMirror?: (enabled: boolean) => Promise<BridgeActionResult>
   compactContext?: (instructions?: string) => Promise<BridgeActionResult>
   clearContext?: () => Promise<BridgeActionResult>
   importLegacy?: () => Promise<BridgeActionResult>
@@ -188,6 +190,10 @@ function createFakeBridge(options: FakeBridgeOptions): FakeBridgeHarness {
     async setModel(modelId: string, effort?: string) {
       calls.push({ method: 'setModel', args: [modelId, effort] })
       return options.setModel ? options.setModel(modelId, effort) : bridgeResult('set-model-ok')
+    },
+    async setMirror(enabled: boolean) {
+      calls.push({ method: 'setMirror', args: [enabled] })
+      return options.setMirror ? options.setMirror(enabled) : bridgeResult('mirror-ok')
     },
     async compactContext(instructions?: string) {
       calls.push({ method: 'compactContext', args: [instructions] })
@@ -325,6 +331,13 @@ test('all panel requests are forwarded and return JSON-safe snapshots / action r
   assert.equal(modeled.kind, 'set-model-ok')
   assert.match(modeled.message, /Switched model to/)
   assert.deepEqual(fake.calls.find((call) => call.method === 'setModel')?.args, ['claude-opus', 'max'])
+
+  const mirrored = await worker.request('wechat.setMirror', { enabled: false })
+  assert.equal(mirrored.ok, true)
+  assert.equal(mirrored.kind, 'mirror-ok')
+  assert.match(mirrored.message, /Desktop chat mirroring to WeChat/)
+  assert.equal(hasUndefined(mirrored), false)
+  assert.deepEqual(fake.calls.find((call) => call.method === 'setMirror')?.args, [false])
 
   const sent = await worker.request('wechat.send', { text: '  hello, test  ' })
   assert.equal(sent.ok, true)

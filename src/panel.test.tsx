@@ -20,6 +20,7 @@ function baseSnapshot(overrides: Partial<BridgeSnapshotV2> = {}): BridgeSnapshot
     connection: { state: 'offline', failures: 0 },
     runtime: { ok: true },
     bots: [],
+    mirror: { enabled: true },
     busyAction: null,
     dataDirLabel: DATA_DIR_LABEL,
     ...overrides
@@ -554,6 +555,30 @@ test('Bot selection and model apply send requests and show localized results', a
   assert.equal(view.valueOf({ label: '模型' }), 'claude-opus')
   assert.equal(view.valueOf({ label: '推理强度' }), 'max')
 
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+  await view.unmount()
+})
+
+test('desktop mirror toggle sends wechat.setMirror and shows a localized result', async () => {
+  const initial = loggedInSnapshot({ mirror: { enabled: true } })
+  const offSnapshot = loggedInSnapshot({ mirror: { enabled: false } })
+  const seen: unknown[] = []
+  const host = hostFor(initial, {
+    extras: {
+      'wechat.setMirror': (input: { enabled: boolean }) => {
+        seen.push(input)
+        return action(offSnapshot, { kind: 'mirror-ok' })
+      }
+    }
+  })
+  const view = await mount(panel, { host })
+  assert.ok(view.find({ type: 'Switch', label: '同步桌面聊天到微信' }))
+  assert.ok(view.find({ text: '只镜像之后的新消息（最终文本）；不回放旧历史，旧内容可发送 /history 查看。' }))
+  await view.toggle({ label: '同步桌面聊天到微信' })
+  assert.deepEqual(seen, [{ enabled: false }])
+  assert.ok(view.find({ text: '已关闭同步桌面聊天到微信。' }))
+  assert.equal(view.valueOf({ label: '同步桌面聊天到微信' }), false)
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])
   await view.unmount()

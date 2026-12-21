@@ -15,14 +15,14 @@ The connector is organised around **Orca Bots**: messages from your personal WeC
 - **First-use guidance** — while signed out the login card explains the three steps: sign in with WeChat (scan the QR code and confirm on your phone), pick an existing Orca Bot below, then messages sent to that WeChat go to the Bot's Home Chat.
 - **QR sign-in** — a WeChat login QR code rendered in the panel, automatic QR refresh (counted), "Open QR code in system viewer" (writes a standard `login-qr.png` to the data directory and opens it with the system viewer), the login link (marked "do not share"), and cancel / regenerate. The QR content lives in memory and in the login snapshot only while signing in; it is never written to `state.json`.
 - **Optional legacy sign-in import** — when signed out or expired and a readable legacy `orca-im-bridge` login is found, a button **"Import sign-in from legacy orca-im-bridge (no scan)"** appears. It copies the old login read-only into the new data directory (see [Migrating from orca-im-bridge](#migrating-from-orca-im-bridge)). The old data is never modified.
-- **Bot & Home Chat card** — pick any existing local Bot (paused Bots are marked; no Bot or chat is ever created), see the Bot's Home Chat title, short id and open/closed state, and switch the Home Chat model and reasoning effort in place with **Apply**.
+- **Bot & Home Chat card** — pick any existing local Bot (paused Bots are marked; no Bot or chat is ever created), see the Bot's Home Chat title, short id and open/closed state, switch the Home Chat model and reasoning effort in place with **Apply**, and toggle **Sync desktop chat to WeChat** (on by default).
 - **Activity and shared context** — shows whether the Home Chat is idle, working, queued, or waiting for you to confirm something on the desktop; a note reminds you that WeChat and the desktop share this Home Chat.
 - **Send to WeChat** — type a message in the panel and send it to your own WeChat (Markdown is split into iLink chunks). Empty input is blocked locally; failures keep your draft and show the raw error.
 - **Folded context actions** — `/compact` (with optional instructions when the current agent supports them) and `/clear` (with a warning and a two-step confirmation) run in the background. Long operations return immediately; the final result is pushed to the open panel.
 - **Connection and error guidance** — reconnecting with failure count, next retry time and raw error; expired sign-in with a re-login entry; "Cannot reach Orca (make sure Orca is running)"; missing/deleted Bot and missing/closed Home Chat guidance.
 - **Bilingual UI (简体中文 / English)** — follows Orca's UI language by default (`language = auto`) or can be pinned to `zh-CN` / `en` in Settings or with the `中文` / `EN` switch in the panel header. Raw errors from the host, Orca or iLink are shown verbatim; every panel string is translated.
 - **Status bar item** — `wechat-status` shows `微信在线` / `微信未登录` / `微信登录中` / `微信登录过期` / `微信重连中` (or `WeChat online` / `WeChat not signed in` / `WeChat signing in` / `WeChat sign-in expired` / `WeChat reconnecting`) and always uses the host's neutral default color. Its tooltip (`微信 · 在线` / `WeChat · Online`, plus Bot and model details) never carries tokens, full owner or account ids.
-- **WeChat commands** — `/bot`, `/model`, `/effort`, `/status`, `/stop`, `/compact`, `/clear`, `/history` and `/help` work directly from WeChat (see the [command table](#wechat-commands)).
+- **WeChat commands** — `/bot`, `/model`, `/effort`, `/status`, `/stop`, `/compact`, `/clear`, `/history`, `/sync` and `/help` work directly from WeChat (see the [command table](#wechat-commands)).
 - **Files and media** — replies can attach local files or images with `[WX_FILE:<absolute path>]`; inbound WeChat images, files, video and voice are downloaded and decrypted into the data directory, and their local paths are added to the Home Chat message (see [Files, media and attachments](#files-media-and-attachments)).
 - **Privacy by default** — credentials stay in the private data directory; snapshots, status-bar tooltips, logs and the panel only see masked ids (`demo…@im.bot`, `…1234@im.wechat`).
 
@@ -90,6 +90,7 @@ Send these commands from WeChat as a direct message from the bound owner:
 | `/clear` | Clear the shared Home Chat context (with the same effect on the desktop). Refused while the Home Chat is busy. |
 | `/stop` | Stop the current WeChat-originated turn and clear the pending WeChat queue; desktop-initiated turns and queued desktop messages are never cancelled. |
 | `/history [N]` (or `/hist`) | Show the latest `N` text messages from the selected Bot's Home Chat (default `10`, range `1`–`30`; out-of-range input gets a usage hint). Read-only, also works while the Home Chat is `working`. Only user/assistant text messages are shown (reasoning, tool calls/results and turn markers are skipped); the `[微信·主人]` prefix and bridge hint line are stripped, user lines are marked `【你】`, assistant lines `【<Bot>】`, and any single message over 800 characters is truncated with `…（已截断）`. Delivered in order through the normal 2000-character chunking. |
+| `/sync [on\|off]` | Show or toggle **desktop → WeChat mirroring** (`on` by default). Turning it back on starts a fresh baseline, so messages from while it was off are not replayed. |
 | `/new` / `/reset` | **No longer creates a new chat.** Replies that WeChat and the desktop share the Home Chat; use `/clear` to clear context or `/bot` to switch Bots. |
 
 Other messages go to the selected Bot's Home Chat as `[微信·主人] <text>` plus a short hint that the Bot can reply with `[WX_FILE:<absolute path>]` for local attachments. Only direct messages from the bound owner are accepted; group messages and other senders are ignored.
@@ -100,9 +101,20 @@ Other messages go to the selected Bot's Home Chat as `[微信·主人] <text>` p
 - **Inbound media**: images, files, video and voice messages from the owner are downloaded (with AES-128-ECB decryption when encrypted), saved to `cache/<YYYY-MM-DD>/<uuid>-<sanitized name>`, and their absolute paths are appended to the Home Chat message under `【随消息发来的微信媒体】` (`- 图片 (image/jpeg): \`<path>\`` etc.). Voice text is still read from `voice_item.text` (`[微信语音转文字]: ...`). Per-batch limits: 10 media items, 101 MiB per file, 200 MiB total; over-limit or failed items produce a short notice and the remaining text is still delivered. Quote context (`ref_msg`) is forwarded inline with a `[微信引用，仅作上下文]` header.
 - The connector **never copies** `poll.lock`, logs or QR images from the old bridge, and it refuses attachment paths that resolve into its own data directory, the default data directory or a legacy bridge directory.
 
+## Desktop → WeChat mirror sync
+
+Mirroring is **on by default**: while signed in with a selected Bot and mirroring enabled, a background watcher polls the Home Chat journal (about every 2.5 s when idle, 1 s while the desktop is `working`; a few milliseconds per local Orca RPC) and forwards newly **completed** desktop-originated turns to WeChat.
+
+- **What is sent:** only final text. The desktop user input is sent as `【你】<text>` (when non-empty); assistant text is sent as-is (same reply pipeline: `NO_REPLY` is not sent, `[WX_FILE:<absolute path>]` attachments are sent before the text, and long replies are split into 2000-character chunks). Reasoning, tool calls, tool results, turn markers and error notices are never mirrored. Failed or cancelled turns are skipped.
+- **Ordering and waits:** turns are mirrored one at a time in order, sharing the serial delivery lock with normal WeChat replies. While the Home Chat is `working`, no turn is mirrored; the completed turn is sent once the turn finishes.
+- **No duplicate of WeChat turns:** turns started by a message from WeChat are recorded (`wechatTurnItemIds`) and skipped by the mirror, so the existing reply path remains the only sender.
+- **No replay of old history:** every plugin start/restart, first enable, Bot switch (`/bot` or the panel), `/clear`, and re-enabling `/sync on` records the current newest journal position as the baseline. Older turns are never replayed — use `/history` to read them.
+- **Failure handling and persistence:** each mirrored turn id is recorded (capped at 200) and the cursor is saved to `state.json` only after delivery succeeds. If sending fails, the cursor is not advanced; the watcher backs off and retries, so a successful send is not skipped and a failed one is not silently lost.
+- **Turning it off:** `/sync off` or the panel switch pauses the watcher. The command `/sync` shows the current state. Re-enabling baselines at the current position (no replay).
+
 ## Permissions and privacy
 
-`orca-plugin inspect . --json` (version 1.1.0):
+`orca-plugin inspect . --json` (version 1.2.0):
 
 - **Execution profile**: `trusted-worker` — runs its own code in a separate Node.js process on the Orca host with your user account's access to that machine.
 - **Capabilities**: `settings:own` — read and change the plugin's own settings.
@@ -140,7 +152,7 @@ login-qr.png                       only written when you click "Open QR code in 
 
 ### Cutover steps (old bridge → new bridge)
 
-1. **Prepare** — install/update the plugin (version 1.1.0) and note how to restore the old task. Keep the old data directory and scheduled task until the observation period ends; do not delete anything yet.
+1. **Prepare** — install/update the plugin (version 1.2.0) and note how to restore the old task. Keep the old data directory and scheduled task until the observation period ends; do not delete anything yet.
 2. **Stop the old bridge task** (do not delete it):
    ```powershell
    schtasks /End /TN "com.orca.bot.im-bridge.weixin"
@@ -192,7 +204,7 @@ If the new bridge has a blocking problem during the observation period:
 No build step: Orca loads `.ts` / `.tsx` directly; typings under `.orca/` are generated by `orca plugin types .` (or `dev watch`) and are not committed.
 
 ```sh
-orca plugin validate .          # validate orca-plugin.json (version 1.1.0, engines.orca >= 1.4.316)
+orca plugin validate .          # validate orca-plugin.json (version 1.2.0, engines.orca >= 1.4.316)
 orca plugin test .              # run src/**/*.test.ts(x) in Node; all external services are faked
 orca plugin check .             # render every scenario in src/panel.check.ts; expect 0 issues / 0 warnings
 orca plugin inspect . --json    # contributions and access list
@@ -202,7 +214,7 @@ npm install && npx tsc -p .     # optional type check (needs @types/node and typ
 
 - **Tests never touch real WeChat / iLink, the real Orca runtime, or the real legacy data directory.** Fake loopback HTTP servers (`src/bridge/test-utils.ts`) stand in for iLink, an in-memory RPC fake stands in for Orca, and legacy-import tests build throwaway directories under the system temp directory with demo values. The real-coordinator worker smoke tests pass a non-existent `legacyDir` so the machine's old bridge directory is not even probed.
 - `src/panel.check.ts` renders seven scenarios: `logged-out`, `logged-out-legacy` (import entry), `qr-wait`, `online-idle`, `desktop-busy`, `expired` (English) and `runtime-unreachable`.
-- Test suite at 1.1.0: **12 test files, 174 tests** (`orca plugin test .`), covering the bridge modules, media/attachments, the QR encoder and PNG writer, the legacy importer, `/history`, worker lifecycle/pushes/status bar, the panel and i18n.
+- Test suite at 1.2.0: **12 test files, 184 tests** (`orca plugin test .`), covering the bridge modules, media/attachments, the QR encoder and PNG writer, the legacy importer, `/history`, desktop → WeChat mirroring, worker lifecycle/pushes/status bar, the panel and i18n.
 
 ### Source layout
 

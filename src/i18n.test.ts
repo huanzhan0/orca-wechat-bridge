@@ -23,6 +23,7 @@ function snap(overrides: Partial<BridgeSnapshotV2> = {}): BridgeSnapshot {
     connection: { state: 'offline', failures: 0 },
     runtime: { ok: true },
     bots: [],
+    mirror: { enabled: true },
     busyAction: null,
     dataDirLabel: '%LOCALAPPDATA%\\orca-wechat-bridge',
     ...overrides
@@ -238,6 +239,14 @@ test('action results localize every kind and keep raw errors as-is', () => {
   assert.match(selectEn, /Home Chat "Home"/)
 
   assert.match(actionResultText('zh-CN', result({ kind: 'set-model-ok' })), /Model A · effort high/)
+  assert.equal(
+    actionResultText('zh-CN', result({ kind: 'mirror-ok', snapshot: loggedIn({ mirror: { enabled: true } }) })),
+    '已开启同步桌面聊天到微信。'
+  )
+  assert.equal(
+    actionResultText('en', result({ kind: 'mirror-ok', snapshot: loggedIn({ mirror: { enabled: false } }) })),
+    'Desktop chat mirroring to WeChat is off.'
+  )
   assert.equal(actionResultText('zh-CN', result({ kind: 'clear-ok' })), '已清空与桌面共享的 Home Chat 上下文。')
   assert.equal(actionResultText('en', result({ kind: 'compact-ok' })), 'Compacted the Home Chat context shared with the desktop.')
   assert.match(actionResultText('en', result({ ok: false, kind: 'compact-skipped', snapshot: loggedIn() })), /skipped/i)
