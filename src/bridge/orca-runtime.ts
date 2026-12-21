@@ -79,12 +79,24 @@ export function isRetryableOwnershipError(error: unknown): boolean {
   )
 }
 
+const SESSION_NOT_FOUND_CODE =
+  /(?:session[_ -]?(?:not[_ -]?found|unknown|invalid|closed|missing|gone|expired)|unknown[_ -]?session|invalid[_ -]?session|no[_ -]?such[_ -]?session)/
+const SESSION_NOT_FOUND_MESSAGE =
+  /(?:session\s+(?:not found|unknown|invalid|closed|missing|gone|expired|does not exist)|unknown session|invalid session|no such session)/i
+
 export function isSessionNotFoundError(error: unknown): boolean {
   if (error instanceof OrcaRuntimeError) {
-    if (/session_not_found|session_unknown|unknown_session/.test(error.code)) return true
-    return /session not found|unknown session/i.test(error.message)
+    if (SESSION_NOT_FOUND_CODE.test(error.code.toLowerCase())) return true
+    return SESSION_NOT_FOUND_MESSAGE.test(error.message)
   }
-  return false
+  if (error && typeof error === 'object') {
+    const record = error as { code?: unknown; message?: unknown }
+    const code = typeof record.code === 'string' ? record.code.toLowerCase() : ''
+    const message = typeof record.message === 'string' ? record.message : ''
+    if (code && SESSION_NOT_FOUND_CODE.test(code)) return true
+    if (message && SESSION_NOT_FOUND_MESSAGE.test(message)) return true
+  }
+  return typeof error === 'string' ? SESSION_NOT_FOUND_MESSAGE.test(error) : false
 }
 
 // ---------------------------------------------------------------------------

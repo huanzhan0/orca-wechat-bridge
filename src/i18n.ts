@@ -4,10 +4,8 @@
 import type {
   ActionResultKind,
   ActionResultV2,
-  BridgeActivityView,
   BridgeBotView,
   BridgeConnectionSnapshot,
-  BridgeHomeChatView,
   BridgeSnapshotV2,
   LanguageSetting,
   NoticeTone,
@@ -91,12 +89,8 @@ export interface UiStrings {
   qrCancelButton: string
   qrLinkLabel: string
   qrUnavailable: string
-  accountLabel: string
-  ownerLabel: string
-  loggedInAtLabel: string
   logoutButton: string
   logoutConfirmButton: string
-  logoutWarning: string
 
   connBackoffTitle: string
   connFailures: (count: number) => string
@@ -111,52 +105,18 @@ export interface UiStrings {
   botSelectLabel: string
   botSelectPlaceholder: string
   botPausedSuffix: string
-  botSelectHint: string
-  botPausedTag: string
   botMissingTitle: string
   botMissingText: string
   botNone: string
-  homeChatLabel: string
   homeChatNone: string
   homeChatMissingTitle: string
   homeChatMissingText: string
   homeChatClosedTitle: string
   homeChatClosedText: string
-  homeChatTitleLabel: string
-  homeChatIdLabel: string
-  homeChatStateLabel: string
-  homeChatStateOk: string
-  homeChatStateClosed: string
-  homeChatStateMissing: string
-  homeChatStateUnknown: string
-  botNameLabel: string
-  sharedHomeChatNote: string
   mirrorLabel: string
   mirrorHint: string
-  modelLabel: string
-  modelPlaceholder: string
-  effortLabel: string
-  effortPlaceholder: string
-  applyButton: string
-  modelNone: string
-  activityLabel: string
-  activityIdle: string
-  activityWorking: string
-  activityAwaiting: string
-  activityQueued: (count: number) => string
-  activityWorkingQueued: (count: number) => string
-  activityQueuedLabel: string
-  activityYes: string
-  activityNo: string
 
-  sendCardTitle: string
-  messageLabel: string
-  messagePlaceholder: string
-  sendButton: string
-  sendEmpty: string
-
-  contextCardTitle: string
-  contextHint: string
+  moreActionsTitle: string
   compactLabel: string
   compactPlaceholder: string
   compactButton: string
@@ -182,10 +142,10 @@ export interface UiStrings {
 
 const ZH: UiStrings = {
   title: '微信连接器',
-  badgeLoggedIn: '已登录',
+  badgeLoggedIn: '已连接',
   badgeLoggedOut: '未登录',
-  badgeExpired: '登录已过期',
-  badgeReconnecting: '连接中断（重连中）',
+  badgeExpired: '登录过期',
+  badgeReconnecting: '连接中断',
   langZh: '中文',
   langEn: 'EN',
   langZhTooltip: '切换为中文',
@@ -234,12 +194,8 @@ const ZH: UiStrings = {
   qrCancelButton: '取消登录',
   qrLinkLabel: '登录链接（请勿转发）',
   qrUnavailable: '无法显示二维码：',
-  accountLabel: '账号',
-  ownerLabel: '主人',
-  loggedInAtLabel: '登录时间',
   logoutButton: '退出登录',
   logoutConfirmButton: '确认退出登录',
-  logoutWarning: '退出会停止接收微信消息并清除本机保存的登录凭据。',
 
   connBackoffTitle: '连接中断，正在重连…',
   connFailures: (count) => `已连续失败 ${count} 次`,
@@ -250,56 +206,22 @@ const ZH: UiStrings = {
   runtimeUnavailableTitle: '无法连接 Orca',
   runtimeUnavailableText: '无法连接 Orca（请确认 Orca 正在运行），然后点击右上角刷新。',
 
-  botCardTitle: 'Bot 与 Home Chat',
+  botCardTitle: '绑定的 Bot',
   botSelectLabel: 'Bot',
   botSelectPlaceholder: '请选择已有 Bot',
   botPausedSuffix: '（已暂停）',
-  botSelectHint: '只选择已有 Bot，不会新建 Bot 或会话。',
-  botPausedTag: '已暂停',
   botMissingTitle: '所选 Bot 已不在本机',
-  botMissingText: '所选 Bot 可能已被删除。请在上方重新选择一个已有 Bot。',
+  botMissingText: '所选 Bot 可能已被删除。请重新选择一个已有 Bot。',
   botNone: '本机没有可用的 Bot。请先在 Orca 中配置本机 Bot。',
-  homeChatLabel: '当前 Home Chat',
   homeChatNone: '还没有可用的 Home Chat：请先在 Orca 中为所选 Bot 打开 Home Chat（连接器不会新建会话）。',
   homeChatMissingTitle: 'Home Chat 不存在',
   homeChatMissingText: '该 Bot 的 Home Chat 不存在：请先在 Orca 中为它打开 Home Chat；连接器不会新建会话。',
   homeChatClosedTitle: 'Home Chat 已关闭',
   homeChatClosedText: 'Home Chat 当前处于关闭状态；发送微信消息或切换 Bot 时会尝试自动打开。',
-  homeChatTitleLabel: '标题',
-  homeChatIdLabel: '短 id',
-  homeChatStateLabel: '状态',
-  homeChatStateOk: '已打开',
-  homeChatStateClosed: '已关闭',
-  homeChatStateMissing: '缺失',
-  homeChatStateUnknown: '未知',
-  botNameLabel: 'Bot',
-  sharedHomeChatNote: '微信与桌面共享这个 Home Chat。',
   mirrorLabel: '同步桌面聊天到微信',
   mirrorHint: '只镜像之后的新消息（最终文本）；不回放旧历史，旧内容可发送 /history 查看。',
-  modelLabel: '模型',
-  modelPlaceholder: '选择模型',
-  effortLabel: '推理强度',
-  effortPlaceholder: '选择强度',
-  applyButton: '应用',
-  modelNone: '当前没有可切换的模型信息。',
-  activityLabel: '活动状态',
-  activityIdle: '空闲',
-  activityWorking: '执行中',
-  activityAwaiting: '等待你在电脑上确认',
-  activityQueued: (count) => `排队中（${count}）`,
-  activityWorkingQueued: (count) => `执行中 · 排队中（${count}）`,
-  activityQueuedLabel: '排队',
-  activityYes: '是',
-  activityNo: '否',
 
-  sendCardTitle: '给微信发消息',
-  messageLabel: '消息内容',
-  messagePlaceholder: '输入要发送到微信的文本',
-  sendButton: '发送',
-  sendEmpty: '消息不能为空。',
-
-  contextCardTitle: '上下文操作',
-  contextHint: '操作会作用于微信与桌面共享的 Home Chat。',
+  moreActionsTitle: '更多操作',
   compactLabel: '压缩说明（可选）',
   compactPlaceholder: '例如：保留部署约定和待办事项',
   compactButton: '压缩上下文（/compact）',
@@ -325,10 +247,10 @@ const ZH: UiStrings = {
 
 const EN: UiStrings = {
   title: 'WeChat Bridge',
-  badgeLoggedIn: 'Signed in',
+  badgeLoggedIn: 'Connected',
   badgeLoggedOut: 'Not signed in',
   badgeExpired: 'Sign-in expired',
-  badgeReconnecting: 'Disconnected (reconnecting)',
+  badgeReconnecting: 'Reconnecting',
   langZh: '中文',
   langEn: 'EN',
   langZhTooltip: 'Switch to Chinese',
@@ -377,12 +299,8 @@ const EN: UiStrings = {
   qrCancelButton: 'Cancel sign-in',
   qrLinkLabel: 'Login link (do not share)',
   qrUnavailable: 'Cannot show the QR code: ',
-  accountLabel: 'Account',
-  ownerLabel: 'Owner',
-  loggedInAtLabel: 'Signed in',
   logoutButton: 'Sign out',
   logoutConfirmButton: 'Confirm sign-out',
-  logoutWarning: 'Signing out stops WeChat polling and removes the stored credentials on this computer.',
 
   connBackoffTitle: 'Disconnected, reconnecting…',
   connFailures: (count) => `${count} consecutive failure${count === 1 ? '' : 's'}`,
@@ -393,56 +311,22 @@ const EN: UiStrings = {
   runtimeUnavailableTitle: 'Cannot reach Orca',
   runtimeUnavailableText: 'Cannot reach Orca (make sure Orca is running), then refresh in the top-right corner.',
 
-  botCardTitle: 'Bot & Home Chat',
+  botCardTitle: 'Bound Bot',
   botSelectLabel: 'Bot',
   botSelectPlaceholder: 'Choose an existing Bot',
   botPausedSuffix: ' (paused)',
-  botSelectHint: 'Only existing Bots are listed; no Bot or chat is created.',
-  botPausedTag: 'paused',
   botMissingTitle: 'Selected Bot is missing',
-  botMissingText: 'The selected Bot may have been deleted. Pick another existing Bot above.',
+  botMissingText: 'The selected Bot may have been deleted. Pick another existing Bot.',
   botNone: 'No local Bots found. Configure a local Bot in Orca first.',
-  homeChatLabel: 'Current Home Chat',
   homeChatNone: 'No Home Chat yet: open the Home Chat for the selected Bot in Orca first (the bridge never creates a chat).',
   homeChatMissingTitle: 'Home Chat missing',
   homeChatMissingText: 'This Bot has no Home Chat: open it in Orca first; the bridge never creates one.',
   homeChatClosedTitle: 'Home Chat is closed',
   homeChatClosedText: 'The Home Chat is closed; it will be reopened automatically when a WeChat message arrives or the Bot changes.',
-  homeChatTitleLabel: 'Title',
-  homeChatIdLabel: 'Short id',
-  homeChatStateLabel: 'State',
-  homeChatStateOk: 'Open',
-  homeChatStateClosed: 'Closed',
-  homeChatStateMissing: 'Missing',
-  homeChatStateUnknown: 'Unknown',
-  botNameLabel: 'Bot',
-  sharedHomeChatNote: 'WeChat and the desktop share this Home Chat.',
   mirrorLabel: 'Sync desktop chat to WeChat',
   mirrorHint: 'Only new messages after enabling are mirrored (final text); old history is not replayed — use /history for that.',
-  modelLabel: 'Model',
-  modelPlaceholder: 'Choose a model',
-  effortLabel: 'Effort',
-  effortPlaceholder: 'Choose effort',
-  applyButton: 'Apply',
-  modelNone: 'No switchable model information is available.',
-  activityLabel: 'Activity',
-  activityIdle: 'Idle',
-  activityWorking: 'Working',
-  activityAwaiting: 'Waiting for you on the desktop',
-  activityQueued: (count) => `Queued (${count})`,
-  activityWorkingQueued: (count) => `Working · queued (${count})`,
-  activityQueuedLabel: 'Queued',
-  activityYes: 'Yes',
-  activityNo: 'No',
 
-  sendCardTitle: 'Message WeChat',
-  messageLabel: 'Message',
-  messagePlaceholder: 'Type a message to send to WeChat',
-  sendButton: 'Send',
-  sendEmpty: 'Message cannot be empty.',
-
-  contextCardTitle: 'Context actions',
-  contextHint: 'These actions affect the Home Chat shared by WeChat and the desktop.',
+  moreActionsTitle: 'More actions',
   compactLabel: 'Compaction instructions (optional)',
   compactPlaceholder: 'For example: keep deployment conventions and TODOs',
   compactButton: 'Compact context (/compact)',
@@ -509,41 +393,6 @@ export function badgeView(lang: UiLanguage, snapshot: BridgeSnapshotV2): BadgeVi
   return { text: t.badgeLoggedOut, tone: 'warning' }
 }
 
-export interface ActivityView {
-  text: string
-  tone: 'neutral' | 'accent' | 'success' | 'warning'
-}
-
-/** Human activity label: awaiting confirmation > working > queued > idle. */
-export function activityView(lang: UiLanguage, activity: BridgeActivityView | undefined): ActivityView {
-  const t = uiStrings(lang)
-  if (!activity) return { text: t.activityIdle, tone: 'success' }
-  if (activity.awaitingUser) return { text: t.activityAwaiting, tone: 'warning' }
-  if (activity.working && activity.queued > 0) {
-    return { text: t.activityWorkingQueued(activity.queued), tone: 'accent' }
-  }
-  if (activity.working) return { text: t.activityWorking, tone: 'accent' }
-  if (activity.queued > 0) return { text: t.activityQueued(activity.queued), tone: 'neutral' }
-  return { text: t.activityIdle, tone: 'success' }
-}
-
-export function homeChatStateView(
-  lang: UiLanguage,
-  state: BridgeHomeChatView['state']
-): { text: string; tone: 'neutral' | 'success' | 'warning' | 'danger' } {
-  const t = uiStrings(lang)
-  switch (state) {
-    case 'ok':
-      return { text: t.homeChatStateOk, tone: 'success' }
-    case 'closed':
-      return { text: t.homeChatStateClosed, tone: 'warning' }
-    case 'missing':
-      return { text: t.homeChatStateMissing, tone: 'danger' }
-    default:
-      return { text: t.homeChatStateUnknown, tone: 'neutral' }
-  }
-}
-
 /** Select option label: `Name · agent` plus a paused marker. */
 export function botOptionLabel(lang: UiLanguage, bot: Pick<BridgeBotView, 'name' | 'agent' | 'paused'>): string {
   const t = uiStrings(lang)
@@ -574,19 +423,10 @@ export function actionResultText(
   result: Pick<ActionResultV2, 'ok' | 'kind' | 'error' | 'detail' | 'snapshot'> & Partial<Pick<SnapshotNotice, 'at' | 'message'>>
 ): string {
   const zh = lang === 'zh-CN'
-  const t = uiStrings(lang)
   const snapshot = result.snapshot
   const kind: ActionResultKind = result.kind ?? 'failed'
   const error = result.error
   switch (kind) {
-    case 'send-ok':
-      return zh ? '已发送到微信。' : 'Sent to WeChat.'
-    case 'send-empty':
-      return zh ? t.sendEmpty : 'Message cannot be empty.'
-    case 'send-not-logged-in':
-      return zh ? '微信尚未登录，无法发送。' : 'WeChat is not signed in; cannot send.'
-    case 'send-failed':
-      return `${zh ? '发送到微信失败' : 'Sending to WeChat failed'}${errorTail(zh, error)}`
     case 'select-bot-ok': {
       const bot = snapshot.selectedBot
       if (!bot) return zh ? '已切换 Bot。' : 'Switched Bot.'

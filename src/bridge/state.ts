@@ -53,6 +53,8 @@ export interface MirrorCursorState {
 export interface MirrorScopeState {
   botId?: string
   chatId?: string
+  /** Native session id the mirror cursor/baseline belongs to; a change resets the baseline. */
+  nativeSid?: string
 }
 
 export interface MirrorState {
@@ -519,7 +521,8 @@ function normalizeMirrorState(value: unknown): MirrorState {
     : {}
   const scope: MirrorScopeState = {
     ...(typeof rawScope.botId === 'string' && rawScope.botId ? { botId: rawScope.botId } : {}),
-    ...(typeof rawScope.chatId === 'string' && rawScope.chatId ? { chatId: rawScope.chatId } : {})
+    ...(typeof rawScope.chatId === 'string' && rawScope.chatId ? { chatId: rawScope.chatId } : {}),
+    ...(typeof rawScope.nativeSid === 'string' && rawScope.nativeSid ? { nativeSid: rawScope.nativeSid } : {})
   }
   return {
     enabled: record.enabled !== false,

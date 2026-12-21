@@ -112,7 +112,7 @@ test('pane keys map to native session ids and bot/chat normalization filters rem
   const bots = normalizeLocalBots({
     bots: [
       { id: 'bot-1', name: '管家', agent: 'claude', paused: false, chats: { count: 2, home: true } },
-      { id: 'bot-2', name: '英语老师', agent: 'antigravity', paused: true, chats: { count: 1, home: false } },
+      { id: 'bot-2', name: '语言助手', agent: 'antigravity', paused: true, chats: { count: 1, home: false } },
       { id: 'bot-3', name: '情报官', agent: 'claude', server: { name: 'tencent-122', on: true } },
       { id: 'bot-4', name: '无 chats 字段', agent: 'claude' },
       { name: 'missing id' }
@@ -120,7 +120,7 @@ test('pane keys map to native session ids and bot/chat normalization filters rem
   })
   assert.deepEqual(bots, [
     { id: 'bot-1', name: '管家', agent: 'claude', paused: false, hasHomeChat: true },
-    { id: 'bot-2', name: '英语老师', agent: 'antigravity', paused: true, hasHomeChat: false },
+    { id: 'bot-2', name: '语言助手', agent: 'antigravity', paused: true, hasHomeChat: false },
     { id: 'bot-4', name: '无 chats 字段', agent: 'claude', paused: false, hasHomeChat: true }
   ])
 })

@@ -108,9 +108,7 @@ interface FakeBridgeOptions {
   stopImpl?: () => Promise<void>
   refreshImpl?: () => Promise<BridgeSnapshotV2>
   logoutImpl?: () => Promise<void>
-  sendToOwner?: (text: string) => Promise<BridgeActionResult>
   selectBot?: (botId: string) => Promise<BridgeActionResult>
-  setModel?: (modelId: string, effort?: string) => Promise<BridgeActionResult>
   setMirror?: (enabled: boolean) => Promise<BridgeActionResult>
   compactContext?: (instructions?: string) => Promise<BridgeActionResult>
   clearContext?: () => Promise<BridgeActionResult>
@@ -179,17 +177,9 @@ function createFakeBridge(options: FakeBridgeOptions): FakeBridgeHarness {
       if (options.refreshImpl) current = await options.refreshImpl()
       return current
     },
-    async sendToOwner(text: string) {
-      calls.push({ method: 'sendToOwner', args: [text] })
-      return options.sendToOwner ? options.sendToOwner(text) : bridgeResult('send-ok')
-    },
     async selectBot(botId: string) {
       calls.push({ method: 'selectBot', args: [botId] })
       return options.selectBot ? options.selectBot(botId) : bridgeResult('select-bot-ok')
-    },
-    async setModel(modelId: string, effort?: string) {
-      calls.push({ method: 'setModel', args: [modelId, effort] })
-      return options.setModel ? options.setModel(modelId, effort) : bridgeResult('set-model-ok')
     },
     async setMirror(enabled: boolean) {
       calls.push({ method: 'setMirror', args: [enabled] })
@@ -326,11 +316,12 @@ test('all panel requests are forwarded and return JSON-safe snapshots / action r
   assert.equal(hasUndefined(selected), false)
   assert.deepEqual(fake.calls.find((call) => call.method === 'selectBot')?.args, ['bot-2'])
 
-  const modeled = await worker.request('wechat.setModel', { model: 'claude-opus', effort: 'max' })
-  assert.equal(modeled.ok, true)
-  assert.equal(modeled.kind, 'set-model-ok')
-  assert.match(modeled.message, /Switched model to/)
-  assert.deepEqual(fake.calls.find((call) => call.method === 'setModel')?.args, ['claude-opus', 'max'])
+  // Panel model switching and direct WeChat send entries are removed.
+  await assert.rejects(
+    () => worker.request('wechat.setModel', { model: 'claude-opus', effort: 'max' }),
+    /no panel handler named wechat\.setModel/
+  )
+  await assert.rejects(() => worker.request('wechat.send', { text: 'hi' }), /no panel handler named wechat\.send/)
 
   const mirrored = await worker.request('wechat.setMirror', { enabled: false })
   assert.equal(mirrored.ok, true)
@@ -338,12 +329,6 @@ test('all panel requests are forwarded and return JSON-safe snapshots / action r
   assert.match(mirrored.message, /Desktop chat mirroring to WeChat/)
   assert.equal(hasUndefined(mirrored), false)
   assert.deepEqual(fake.calls.find((call) => call.method === 'setMirror')?.args, [false])
-
-  const sent = await worker.request('wechat.send', { text: '  hello, test  ' })
-  assert.equal(sent.ok, true)
-  assert.equal(sent.kind, 'send-ok')
-  assert.match(sent.message, /Sent to WeChat/)
-  assert.deepEqual(fake.calls.find((call) => call.method === 'sendToOwner')?.args, ['  hello, test  '])
 
   const compacted = await worker.request('wechat.compact', { instructions: '  keep notes  ' })
   assert.equal(compacted.ok, true)
@@ -424,11 +409,7 @@ test('coordinator failures become readable ActionResultV2 values and never rejec
   const fake = createFakeBridge({
     initial: loggedInSnapshot(),
     selectBot: async () => ({ ok: false, kind: 'busy', message: busyMessage }),
-    setModel: async () => ({ ok: false, kind: 'weird-kind', message: 'something odd' }),
-    sendToOwner: async () => {
-      throw new Error('transport exploded')
-    },
-    clearContext: async () => ({ ok: false, kind: 'unsupported', message: '当前代理不支持 /clear。' })
+    clearContext: async () => ({ ok: false, kind: 'unsupported', message: '当前 Agent 不支持 /clear。' })
   })
   const host = mockHost({ settings: { language: 'zh-CN', dataDir: DATA_DIR } })
   const worker = await mountInstance(
@@ -446,21 +427,10 @@ test('coordinator failures become readable ActionResultV2 values and never rejec
   const expectedBusy = actionResultText('en', selected)
   assert.equal(selected.message, expectedBusy)
 
-  const modeled = await worker.request('wechat.setModel', { model: 'x' })
-  assert.equal(modeled.ok, false)
-  assert.equal(modeled.kind, 'failed')
-  assert.equal(modeled.error, 'something odd')
-  assert.match(modeled.message, /Action failed/)
-
-  const sent = await worker.request('wechat.send', { text: 'hi' })
-  assert.equal(sent.ok, false)
-  assert.equal(sent.kind, 'failed')
-  assert.equal(sent.error, 'transport exploded')
-
   const cleared = await worker.request('wechat.clear')
   assert.equal(cleared.ok, false)
   assert.equal(cleared.kind, 'unsupported')
-  assert.equal(cleared.error, '当前代理不支持 /clear。')
+  assert.equal(cleared.error, '当前 Agent 不支持 /clear。')
   assert.match(cleared.message, /does not support this action/)
 
   assert.deepEqual(worker.refusals, [])

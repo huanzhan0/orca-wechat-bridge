@@ -2,10 +2,8 @@ import { assert, test } from 'orca/testing'
 import {
   actionResultText,
   actionResultTone,
-  activityView,
   badgeView,
   botOptionLabel,
-  homeChatStateView,
   normalizeLanguageSetting,
   noticeTitle,
   resolveUiLanguage,
@@ -54,7 +52,7 @@ const loggedIn = (overrides: Partial<BridgeSnapshotV2> = {}): BridgeSnapshot =>
 function result(overrides: Partial<Parameters<typeof actionResultText>[1]> = {}) {
   return {
     ok: true,
-    kind: 'send-ok' as const,
+    kind: 'select-bot-ok' as const,
     snapshot: loggedIn(),
     ...overrides
   }
@@ -110,16 +108,16 @@ test('zh-CN and en have exactly the same non-empty string keys', () => {
   assert.match(en.legacyImportRunningWarning, /legacy bridge endpoint file/)
 })
 
-test('header badge reflects login and connection states', () => {
-  assert.deepEqual(badgeView('zh-CN', loggedIn()), { text: '已登录', tone: 'success' })
+test('header badge reflects connection status', () => {
+  assert.deepEqual(badgeView('zh-CN', loggedIn()), { text: '已连接', tone: 'success' })
   assert.deepEqual(badgeView('en', snap()), { text: 'Not signed in', tone: 'neutral' })
   assert.deepEqual(
     badgeView('zh-CN', loggedIn({ connection: { state: 'backoff', failures: 2, nextRetryAt: NOW + 5000 } })),
-    { text: '连接中断（重连中）', tone: 'warning' }
+    { text: '连接中断', tone: 'warning' }
   )
   assert.deepEqual(
     badgeView('zh-CN', snap({ login: { state: 'expired' }, connection: { state: 'expired', failures: 0 } })),
-    { text: '登录已过期', tone: 'danger' }
+    { text: '登录过期', tone: 'danger' }
   )
   assert.deepEqual(
     badgeView('en', snap({ login: { state: 'expired' } })),
@@ -127,25 +125,13 @@ test('header badge reflects login and connection states', () => {
   )
   assert.deepEqual(
     badgeView('en', loggedIn({ connection: { state: 'offline', failures: 0, lastError: 'network down' } })),
-    { text: 'Disconnected (reconnecting)', tone: 'warning' }
+    { text: 'Reconnecting', tone: 'warning' }
   )
   // Initial `offline` with no failures or error is not a disconnection.
-  assert.deepEqual(badgeView('en', loggedIn()), { text: 'Signed in', tone: 'success' })
+  assert.deepEqual(badgeView('en', loggedIn()), { text: 'Connected', tone: 'success' })
 })
 
-test('activity, Home Chat and bot labels localize and prioritize correctly', () => {
-  assert.equal(activityView('zh-CN', undefined).text, '空闲')
-  assert.equal(activityView('zh-CN', { working: false, queued: 0, awaitingUser: false }).text, '空闲')
-  assert.equal(activityView('zh-CN', { working: true, queued: 0, awaitingUser: false }).text, '执行中')
-  assert.equal(activityView('zh-CN', { working: true, queued: 2, awaitingUser: false }).text, '执行中 · 排队中（2）')
-  assert.equal(activityView('zh-CN', { working: false, queued: 3, awaitingUser: true }).text, '等待你在电脑上确认')
-  assert.equal(activityView('en', { working: true, queued: 2, awaitingUser: false }).text, 'Working · queued (2)')
-  assert.equal(activityView('en', { working: false, queued: 1, awaitingUser: false }).text, 'Queued (1)')
-
-  assert.equal(homeChatStateView('zh-CN', 'ok').text, '已打开')
-  assert.equal(homeChatStateView('zh-CN', 'missing').tone, 'danger')
-  assert.equal(homeChatStateView('en', 'closed').text, 'Closed')
-
+test('bot labels localize', () => {
   assert.equal(botOptionLabel('zh-CN', { name: '管家', agent: 'claude' }), '管家 · claude')
   assert.equal(botOptionLabel('zh-CN', { name: '管家', agent: 'claude', paused: true }), '管家 · claude（已暂停）')
   assert.equal(botOptionLabel('en', { name: 'Butler', agent: 'claude', paused: true }), 'Butler · claude (paused)')
@@ -226,11 +212,6 @@ test('status bar shows neutral, bridge-free localized online / signed out / sign
 })
 
 test('action results localize every kind and keep raw errors as-is', () => {
-  assert.equal(actionResultText('zh-CN', result({ kind: 'send-ok' })), '已发送到微信。')
-  assert.equal(actionResultText('en', result({ kind: 'send-ok' })), 'Sent to WeChat.')
-  assert.equal(actionResultText('zh-CN', result({ ok: false, kind: 'send-empty' })), '消息不能为空。')
-  assert.equal(actionResultText('en', result({ ok: false, kind: 'send-not-logged-in' })), 'WeChat is not signed in; cannot send.')
-
   const select = actionResultText('zh-CN', result({ kind: 'select-bot-ok' }))
   assert.match(select, /已切换到 管家（claude）/)
   assert.match(select, /Home Chat「Home」/)
@@ -276,8 +257,8 @@ test('action results localize every kind and keep raw errors as-is', () => {
     /从旧版导入登录态失败：RAW/
   )
 
-  const zh = actionResultText('zh-CN', result({ ok: false, kind: 'send-failed', error: 'iLink error: rate limited' }))
-  assert.match(zh, /发送到微信失败/)
+  const zh = actionResultText('zh-CN', result({ ok: false, kind: 'failed', error: 'iLink error: rate limited' }))
+  assert.match(zh, /操作失败/)
   assert.match(zh, /iLink error: rate limited/)
   const en = actionResultText('en', result({ ok: false, kind: 'runtime_unavailable', error: 'connect ECONNREFUSED' }))
   assert.match(en, /Cannot reach Orca/)
@@ -296,7 +277,6 @@ test('action results localize every kind and keep raw errors as-is', () => {
     'home_chat',
     'runtime_unavailable',
     'fence',
-    'send-failed',
     'compact-failed',
     'running',
     'compact-running',
@@ -316,11 +296,11 @@ test('action results localize every kind and keep raw errors as-is', () => {
       assert.ok(text.trim().length > 0, `${kind}/${lang}`)
     }
   }
-  assert.equal(actionResultTone({ ok: true, kind: 'send-ok' }), 'success')
+  assert.equal(actionResultTone({ ok: true, kind: 'select-bot-ok' }), 'success')
   assert.equal(actionResultTone({ ok: true, kind: 'legacy-import-ok' }), 'success')
   assert.equal(actionResultTone({ ok: false, kind: 'legacy-import-invalid' }), 'danger')
   assert.equal(actionResultTone({ ok: false, kind: 'compact-running' }), 'warning')
-  assert.equal(actionResultTone({ ok: false, kind: 'send-failed' }), 'danger')
+  assert.equal(actionResultTone({ ok: false, kind: 'failed' }), 'danger')
   assert.equal(noticeTitle('zh-CN', 'success'), '操作完成')
   assert.equal(noticeTitle('en', 'danger'), 'Action failed')
 })

@@ -129,7 +129,7 @@ export interface BridgeActivityView {
   awaitingUser: boolean
 }
 
-export type BridgeBusyAction = 'login' | 'send' | 'setModel' | 'compact' | 'clear' | null
+export type BridgeBusyAction = 'login' | 'setModel' | 'compact' | 'clear' | null
 
 export interface BridgeSnapshotV2 {
   fetchedAt: number
@@ -252,9 +252,9 @@ export const HELP_TEXT = [
   '微信连接器命令：',
   '/bot — 查看本机 Bot 列表',
   '/bot <序号|名称> [首句] — 切换 Bot（不会新建 Bot 或会话）',
-  '/model — 查看当前 Home Chat 的模型列表',
-  '/model <序号|id> [effort] — 切换当前 Home Chat 的模型',
-  '/effort <级别> — 调整当前 Home Chat 的推理强度',
+  '/model — 查看当前 Home Chat 的模型列表（与 Orca 聊天界面一致）',
+  '/model <序号|id> [effort] — 切换当前 Home Chat 的模型（与 Orca 聊天界面一致）',
+  '/effort <级别> — 调整当前 Home Chat 的推理强度（与 Orca 聊天界面一致）',
   '/status — 查看登录、连接、Bot 与活动状态',
   '/clear — 清空与桌面共享的 Home Chat 上下文',
   '/compact [说明] — 压缩与桌面共享的 Home Chat 上下文',
@@ -404,6 +404,65 @@ export function findTurnItem(page: HistoryPage | undefined, providerItemId: stri
   return undefined
 }
 
+/**
+ * Fallback turn lookup for agents/journals without `submissions`: associate the newest turn item
+ * whose `userItemId` points at a user message with the text we just sent (and that is newer than
+ * the baseline turn recorded before sending).
+ */
+export function findTurnByUserText(
+  page: HistoryPage | undefined,
+  text: string,
+  baseline?: { turnItemId?: string; turnSequence?: number }
+): TurnMatch | undefined {
+  if (!page) return undefined
+  const want = (text ?? '').trim()
+  if (!want) return undefined
+  const userTexts = new Map<string, string>()
+  for (const item of page.items) {
+    const body = item.body
+    if (body && body.kind === 'message' && body.role === 'user') {
+      userTexts.set(item.itemId, extractMessageText(body).trim())
+    }
+  }
+  let best: { match: TurnMatch; sequence: number } | undefined
+  for (const item of page.items) {
+    const body = item.body
+    if (!body || body.kind !== 'turn') continue
+    if (baseline?.turnItemId && item.itemId === baseline.turnItemId) continue
+    const sequence = typeof item.sequence === 'number' ? item.sequence : undefined
+    if (baseline?.turnSequence !== undefined && sequence !== undefined && sequence <= baseline.turnSequence) {
+      continue
+    }
+    const userId = typeof body.userItemId === 'string' ? body.userItemId : ''
+    if (!userId) continue
+    const sentText = userTexts.get(userId)
+    if (sentText === undefined) continue
+    if (sentText !== want && !sentText.startsWith(WECHAT_USER_PREFIX)) continue
+    if (!best || (sequence ?? 0) > best.sequence) {
+      best = { match: { itemId: item.itemId, turn: body as TurnBody }, sequence: sequence ?? 0 }
+    }
+  }
+  return best?.match
+}
+
+export function findLatestTurnBaseline(page: HistoryPage | undefined): {
+  turnItemId?: string
+  turnSequence?: number
+} {
+  if (!page) return {}
+  let best: { turnItemId: string; turnSequence?: number; sequence: number } | undefined
+  for (const item of page.items) {
+    if (item.body?.kind !== 'turn') continue
+    const sequence = typeof item.sequence === 'number' ? item.sequence : 0
+    if (!best || sequence >= best.sequence) {
+      best = { turnItemId: item.itemId, ...(typeof item.sequence === 'number' ? { turnSequence: item.sequence } : {}), sequence }
+    }
+  }
+  if (best) return { turnItemId: best.turnItemId, ...(best.turnSequence !== undefined ? { turnSequence: best.turnSequence } : {}) }
+  if (page.latestTurn) return { turnItemId: page.latestTurn.itemId }
+  return {}
+}
+
 function rejectionMessage(row: SubmissionRow): string {
   const rejection = row.rejection
   if (rejection && typeof rejection.message === 'string' && rejection.message) return rejection.message
@@ -503,6 +562,10 @@ interface ActiveTurn {
   cancelPromise?: Promise<StopOutcome>
   turnItemId?: string
   turnId?: string
+  /** Text sent to the Home Chat (used to associate turns when submissions are absent). */
+  sourceText?: string
+  baselineTurnItemId?: string
+  baselineTurnSequence?: number
 }
 
 interface StopOutcome {
@@ -1035,7 +1098,7 @@ export class BridgeCoordinator {
     try {
       const resolved = await this.resolveHomeChat(bot, { reopen: false, persist: false })
       this.homeChatView = resolved.view
-      if (resolved.nativeSid) await this.refreshModelInfo(resolved.nativeSid)
+      if (resolved.nativeSid) await this.refreshModelInfo(resolved.nativeSid, resolved.chat.id)
     } catch (error) {
       const kind = error instanceof BridgeUserError ? error.kind : 'failed'
       this.homeChatView = {
@@ -1047,9 +1110,12 @@ export class BridgeCoordinator {
     }
   }
 
-  private async refreshModelInfo(nativeSid: string): Promise<void> {
+  private async refreshModelInfo(nativeSid: string, chatId?: string): Promise<void> {
+    const owner = { nativeSid }
     try {
-      const options = await this.runtime.getOptions(nativeSid)
+      const options = await this.withSessionRetry(owner, chatId ?? nativeSid, () =>
+        this.runtime.getOptions(owner.nativeSid)
+      )
       this.applyOptionsSnapshot(options, false)
     } catch (error) {
       this.log('warn', `options read failed: ${formatRuntimeError(error)}`)
@@ -1159,6 +1225,51 @@ export class BridgeCoordinator {
       nativeSid: resolved.nativeSid ?? resolved.chat.id,
       title: resolved.chat.title || 'Home',
       chatIdShort: shortId(resolved.chat.id)
+    }
+  }
+
+  /** Record a freshly resolved native session id in the state/active turn without blocking. */
+  private applyNativeSessionId(chatId: string, nativeSid: string): void {
+    let changed = false
+    if (this.state.homeChat && this.state.homeChat.chatId === chatId && this.state.homeChat.nativeSid !== nativeSid) {
+      this.state.homeChat.nativeSid = nativeSid
+      this.state.homeChat.resolvedAt = this.now()
+      changed = true
+    }
+    if (this.pendingTurn && this.pendingTurn.homeChatId === chatId && this.pendingTurn.nativeSid !== nativeSid) {
+      this.pendingTurn.nativeSid = nativeSid
+      if (this.state.pendingTurn && this.state.pendingTurn.operationId === this.pendingTurn.operationId) {
+        this.state.pendingTurn.nativeSid = nativeSid
+      }
+      changed = true
+    }
+    if (this.activeTurn && this.activeTurn.homeChatId === chatId && this.activeTurn.nativeSid !== nativeSid) {
+      this.activeTurn.nativeSid = nativeSid
+      changed = true
+    }
+    if (changed) void this.saveStateSafe()
+  }
+
+  /**
+   * Run an `agentSession.*` operation and, if the session disappeared (for example after the
+   * owner switched the Bot's agent or model in Orca), re-resolve the native session via
+   * `agent.show` and retry exactly once. The mutable owner's `nativeSid` is updated in place.
+   */
+  private async withSessionRetry<T>(
+    owner: { nativeSid: string },
+    chatId: string,
+    run: () => Promise<T>
+  ): Promise<T> {
+    try {
+      return await run()
+    } catch (error) {
+      if (!isSessionNotFoundError(error)) throw error
+      const resolved = await this.runtime.resolveNativeSessionId(chatId)
+      const next = resolved.nativeSid || chatId
+      owner.nativeSid = next
+      this.applyNativeSessionId(chatId, next)
+      this.log('info', `session ${shortId(chatId)} re-resolved after session-not-found`)
+      return await run()
     }
   }
 
@@ -1817,9 +1928,13 @@ export class BridgeCoordinator {
     this.homeChatView = resolved.view
     this.lastModelMenu = undefined
     this.resetMirrorBaseline({ clearDedupe: previousId !== bot.id })
-    this.ensureMirrorState().scope = { botId: bot.id, chatId: resolved.chat.id }
+    this.ensureMirrorState().scope = {
+      botId: bot.id,
+      chatId: resolved.chat.id,
+      nativeSid: resolved.nativeSid ?? resolved.chat.id
+    }
     await this.saveStateSafe()
-    await this.refreshModelInfo(resolved.nativeSid ?? resolved.chat.id)
+    await this.refreshModelInfo(resolved.nativeSid ?? resolved.chat.id, resolved.chat.id)
     this.log('info', `selected bot ${bot.name} (home chat ${shortId(resolved.chat.id)})`)
     this.emitSnapshot()
     return {
@@ -1852,7 +1967,7 @@ export class BridgeCoordinator {
     const trimmed = args.trim()
     if (!trimmed) {
       const ctx = await this.loadSelectedSessionContext()
-      const options = await this.runtime.getOptions(ctx.nativeSid)
+      const options = await this.withSessionRetry(ctx, ctx.chat.id, () => this.runtime.getOptions(ctx.nativeSid))
       this.applyOptionsSnapshot(options)
       const models = options.models
       if (models.length === 0) {
@@ -1880,17 +1995,22 @@ export class BridgeCoordinator {
     const { token, effort } = parseModelArgs(trimmed)
     try {
       const ctx = await this.loadSelectedSessionContext()
-      const options = await this.runtime.getOptions(ctx.nativeSid)
-      this.applyOptionsSnapshot(options)
-      const model = this.resolveModelToken(options, token)
-      if (!model) {
-        await this.sendReply(`未找到模型「${token}」。发送 /model 查看模型列表。`)
-        return
-      }
-      const result = await this.applyModelChange(ctx, options, model, effort)
+      const result = await this.withSessionRetry(ctx, ctx.chat.id, async (): Promise<BridgeActionResult> => {
+        const options = await this.runtime.getOptions(ctx.nativeSid)
+        this.applyOptionsSnapshot(options)
+        const model = this.resolveModelToken(options, token)
+        if (!model) {
+          return { ok: false, kind: 'missing', message: `未找到模型「${token}」。发送 /model 查看模型列表。` }
+        }
+        return await this.applyModelChange(ctx, options, model, effort)
+      })
       await this.sendReply(result.message)
     } catch (error) {
-      await this.sendReply(actionError(error).message)
+      await this.sendReply(
+        isSessionNotFoundError(error)
+          ? '无法读取 Home Chat 会话，请在 Orca 中打开该 Bot 的 Home Chat 后重试。'
+          : actionError(error).message
+      )
     }
   }
 
@@ -1914,12 +2034,15 @@ export class BridgeCoordinator {
       }
     }
     try {
-      const page = await this.runtime.getHistory(ctx.nativeSid, { direction: 'tail', limit: 1 })
+      const page = await this.withSessionRetry(ctx, ctx.chat.id, () =>
+        this.runtime.getHistory(ctx.nativeSid, { direction: 'tail', limit: 1 })
+      )
       this.updateActivity(page)
       if (page.working || page.actionablePromptIds.length > 0 || page.queuedMessages.length > 0) {
         return { ok: false, kind: 'busy', message: 'Home Chat 正在执行或排队中，请等结束后再切换模型。' }
       }
     } catch (error) {
+      if (isSessionNotFoundError(error)) throw error
       return { ok: false, kind: 'failed', message: `无法读取 Home Chat 状态：${formatRuntimeError(error)}` }
     }
     const previousEffort = typeof options.current.effort === 'string' ? options.current.effort : undefined
@@ -1950,6 +2073,7 @@ export class BridgeCoordinator {
         message: `已切换模型为 ${model.label}（${model.id}）${effortNow ? ` · effort ${effortNow}` : ''}`
       }
     } catch (error) {
+      if (isSessionNotFoundError(error)) throw error
       return { ok: false, kind: 'refused', message: `切换模型失败：${formatRuntimeError(error)}` }
     } finally {
       this.busyAction = null
@@ -1983,7 +2107,7 @@ export class BridgeCoordinator {
     const level = args.trim().split(/\s+/)[0] ?? ''
     try {
       const ctx = await this.loadSelectedSessionContext()
-      const options = await this.runtime.getOptions(ctx.nativeSid)
+      const options = await this.withSessionRetry(ctx, ctx.chat.id, () => this.runtime.getOptions(ctx.nativeSid))
       this.applyOptionsSnapshot(options)
       const currentModelId = options.current.model
       const model = options.models.find((candidate) => candidate.id === currentModelId)
@@ -2008,7 +2132,9 @@ export class BridgeCoordinator {
         await this.sendReply('还有微信消息正在处理，请等回复或发送 /stop 后再调整。')
         return
       }
-      const page = await this.runtime.getHistory(ctx.nativeSid, { direction: 'tail', limit: 1 })
+      const page = await this.withSessionRetry(ctx, ctx.chat.id, () =>
+        this.runtime.getHistory(ctx.nativeSid, { direction: 'tail', limit: 1 })
+      )
       this.updateActivity(page)
       if (page.working || page.actionablePromptIds.length > 0 || page.queuedMessages.length > 0) {
         await this.sendReply('Home Chat 正在执行或排队中，请等结束后再调整。')
@@ -2017,18 +2143,27 @@ export class BridgeCoordinator {
       this.busyAction = 'setModel'
       this.emitSnapshot()
       try {
-        await this.setOptionWithFenceRetry(ctx.nativeSid, 'effort', level)
-        const after = await this.runtime.getOptions(ctx.nativeSid)
+        await this.withSessionRetry(ctx, ctx.chat.id, () =>
+          this.setOptionWithFenceRetry(ctx.nativeSid, 'effort', level)
+        )
+        const after = await this.withSessionRetry(ctx, ctx.chat.id, () =>
+          this.runtime.getOptions(ctx.nativeSid)
+        )
         this.applyOptionsSnapshot(after)
         await this.sendReply(`已切换推理强度为 ${level}（模型 ${model.label}）。`)
       } catch (error) {
+        if (isSessionNotFoundError(error)) throw error
         await this.sendReply(`调整推理强度失败：${formatRuntimeError(error)}`)
       } finally {
         this.busyAction = null
         this.emitSnapshot()
       }
     } catch (error) {
-      await this.sendReply(actionError(error).message)
+      await this.sendReply(
+        isSessionNotFoundError(error)
+          ? '无法读取 Home Chat 会话，请在 Orca 中打开该 Bot 的 Home Chat 后重试。'
+          : actionError(error).message
+      )
     }
   }
 
@@ -2052,15 +2187,35 @@ export class BridgeCoordinator {
     )
     lines.push(`- Orca Runtime：${this.runtimeOk ? '可用' : `不可用（${this.runtimeError ?? '未知错误'}）`}`)
     const selected = this.state.selectedBot
+    let freshCtx: SessionContext | undefined
+    if (selected && this.runtimeOk) {
+      try {
+        freshCtx = await this.resolveHistoryContext()
+      } catch {
+        freshCtx = undefined
+      }
+    }
     if (!selected) {
       lines.push('- Bot：尚未选择（发送 /bot 选择）')
     } else {
       const bot = this.localBots.find((candidate) => candidate.id === selected.id)
       lines.push(`- Bot：${selected.name}（${bot?.agent ?? this.selectedBotAgent ?? '未知 agent'}）${bot ? '' : ' · 当前列表未找到'}`)
-      if (this.homeChatView) {
+      if (freshCtx) {
+        lines.push(`- Home Chat：${freshCtx.title}（${freshCtx.chatIdShort}）· ok`)
+      } else if (this.homeChatView) {
         lines.push(`- Home Chat：${this.homeChatView.title}（${this.homeChatView.chatIdShort}）· ${this.homeChatView.state}`)
       } else if (this.state.homeChat) {
         lines.push(`- Home Chat：${this.state.homeChat.title || 'Home'}（${shortId(this.state.homeChat.chatId)}）`)
+      }
+    }
+    if (freshCtx && this.runtimeOk) {
+      try {
+        const options = await this.withSessionRetry(freshCtx, freshCtx.chat.id, () =>
+          this.runtime.getOptions(freshCtx!.nativeSid)
+        )
+        this.applyOptionsSnapshot(options)
+      } catch {
+        // keep cached model info
       }
     }
     if (this.modelView) {
@@ -2068,13 +2223,24 @@ export class BridgeCoordinator {
         `- 模型：${this.modelView.label}（${this.modelView.id}）${this.modelView.effort ? ` · effort ${this.modelView.effort}` : ''}`
       )
     }
-    const nativeSid = this.state.homeChat?.nativeSid
-    if (nativeSid && this.runtimeOk) {
+    if (freshCtx && this.runtimeOk) {
       try {
-        const page = await this.runtime.getHistory(nativeSid, { direction: 'tail', limit: 1 })
+        const page = await this.withSessionRetry(freshCtx, freshCtx.chat.id, () =>
+          this.runtime.getHistory(freshCtx!.nativeSid, { direction: 'tail', limit: 1 })
+        )
         this.updateActivity(page)
       } catch {
         // keep cached activity
+      }
+    } else {
+      const nativeSid = this.state.homeChat?.nativeSid
+      if (nativeSid && this.runtimeOk) {
+        try {
+          const page = await this.runtime.getHistory(nativeSid, { direction: 'tail', limit: 1 })
+          this.updateActivity(page)
+        } catch {
+          // keep cached activity
+        }
       }
     }
     if (this.activity) {
@@ -2168,6 +2334,7 @@ export class BridgeCoordinator {
               body = full.body
             }
           } catch (error) {
+            if (isSessionNotFoundError(error)) throw error
             this.log('warn', `shortened history item fetch failed: ${formatRuntimeError(error)}`)
           }
         }
@@ -2190,6 +2357,7 @@ export class BridgeCoordinator {
       try {
         older = await this.runtime.getHistory(sessionId, { direction: 'before', cursor, limit: 60 })
       } catch (error) {
+        if (isSessionNotFoundError(error)) throw error
         this.log('warn', `older history page fetch failed: ${formatRuntimeError(error)}`)
         break
       }
@@ -2221,7 +2389,9 @@ export class BridgeCoordinator {
     }
     let entries: HistoryEntry[]
     try {
-      entries = await this.collectHistoryEntries(ctx.nativeSid, count)
+      entries = await this.withSessionRetry(ctx, ctx.chat.id, () =>
+        this.collectHistoryEntries(ctx.nativeSid, count)
+      )
     } catch (error) {
       if (isSessionNotFoundError(error)) {
         await this.sendReply('无法读取主聊天记录，请在 Orca 中打开该 Bot 的 Home Chat 后重试。')
@@ -2384,11 +2554,11 @@ export class BridgeCoordinator {
       ...(latestTurnId ? { turnItemId: latestTurnId } : {}),
       sequence: newest
     }
-    mirror.scope = { botId: ctx.bot.id, chatId: ctx.chat.id }
+    mirror.scope = { botId: ctx.bot.id, chatId: ctx.chat.id, nativeSid: ctx.nativeSid }
   }
 
   private async collectMirrorPages(
-    sessionId: string,
+    ctx: SessionContext,
     tailPage: HistoryPage,
     cursor: MirrorCursorState | undefined
   ): Promise<HistoryPage[]> {
@@ -2410,12 +2580,13 @@ export class BridgeCoordinator {
       const before = page.window?.oldest ?? page.window?.nextCursor
       if (!before) break
       try {
-        page = await this.runtime.getHistory(sessionId, {
+        page = await this.runtime.getHistory(ctx.nativeSid, {
           direction: 'before',
           cursor: before,
           limit: MIRROR_TAIL_LIMIT
         })
       } catch (error) {
+        if (isSessionNotFoundError(error)) throw error
         this.log('warn', `mirror older page fetch failed: ${formatRuntimeError(error)}`)
         break
       }
@@ -2478,6 +2649,7 @@ export class BridgeCoordinator {
         const full = await this.runtime.getItem(sessionId, item.itemId)
         if (full?.body) body = full.body
       } catch (error) {
+        if (isSessionNotFoundError(error)) throw error
         this.log('warn', `mirror shortened item fetch failed: ${formatRuntimeError(error)}`)
       }
     }
@@ -2568,16 +2740,27 @@ export class BridgeCoordinator {
     }
     let tailPage: HistoryPage
     try {
-      tailPage = await this.runtime.getHistory(ctx.nativeSid, {
-        direction: 'tail',
-        limit: MIRROR_TAIL_LIMIT
-      })
+      tailPage = await this.withSessionRetry(ctx, ctx.chat.id, () =>
+        this.runtime.getHistory(ctx.nativeSid, {
+          direction: 'tail',
+          limit: MIRROR_TAIL_LIMIT
+        })
+      )
     } catch (error) {
       this.noteMirrorReadFailure('history', error)
       return 'read-backoff'
     }
     this.mirrorReadFailures = 0
     this.updateActivity(tailPage)
+    // Agent/model switches can move the Home Chat to a new native session: start a fresh
+    // baseline there so an old sequence cursor neither blocks nor replays turns.
+    const mirrorScope = this.state.mirror?.scope
+    if (mirrorScope && mirrorScope.chatId === ctx.chat.id && mirrorScope.nativeSid && mirrorScope.nativeSid !== ctx.nativeSid) {
+      this.mirrorBaselinePending = true
+    } else if (mirrorScope && mirrorScope.chatId === ctx.chat.id && !mirrorScope.nativeSid) {
+      mirrorScope.nativeSid = ctx.nativeSid
+      void this.saveStateSafe()
+    }
     if (this.mirrorBaselinePending) {
       this.applyMirrorBaseline(tailPage, ctx)
       this.mirrorBaselinePending = false
@@ -2588,7 +2771,13 @@ export class BridgeCoordinator {
     if (this.stopped || signal.aborted) return 'idle'
 
     const cursor = this.state.mirror?.cursor
-    const pages = await this.collectMirrorPages(ctx.nativeSid, tailPage, cursor)
+    let pages: HistoryPage[]
+    try {
+      pages = await this.withSessionRetry(ctx, ctx.chat.id, () => this.collectMirrorPages(ctx, tailPage, cursor))
+    } catch (error) {
+      this.noteMirrorReadFailure('history', error)
+      return 'read-backoff'
+    }
     if (this.stopped || signal.aborted) return 'idle'
     const allItems = new Map<string, JournalItem>()
     const turns: Array<{ item: JournalItem; body: TurnBody; pageIndex: number; indexInPage: number }> = []
@@ -2616,7 +2805,15 @@ export class BridgeCoordinator {
       if (candidate.body.state === 'running') return 'working'
       const mirror = this.ensureMirrorState()
       const userItem = this.findMirrorUserItem(candidate.item, candidate.body, allItems, pages)
-      const userRawText = userItem ? await this.mirrorItemText(ctx.nativeSid, userItem) : ''
+      let userRawText = ''
+      try {
+        userRawText = userItem
+          ? await this.withSessionRetry(ctx, ctx.chat.id, () => this.mirrorItemText(ctx.nativeSid, userItem))
+          : ''
+      } catch (error) {
+        this.noteMirrorReadFailure('item', error)
+        return 'read-backoff'
+      }
       if (this.isMirrorTurnFromWechat(candidate.item, candidate.body, userRawText, pages)) {
         this.recordWechatTurn(candidate.item.itemId)
         this.advanceMirrorCursor(mirror, candidate.item)
@@ -2632,7 +2829,15 @@ export class BridgeCoordinator {
         await this.saveStateSafe()
         continue
       }
-      const replies = await this.collectAssistantReplies(ctx.nativeSid, candidate.item.itemId, tailPage)
+      let replies: Array<{ itemId: string; text: string; fileTags: string[] }>
+      try {
+        replies = await this.withSessionRetry(ctx, ctx.chat.id, () =>
+          this.collectAssistantReplies(ctx.nativeSid, candidate.item.itemId, tailPage, candidate.item.sequence)
+        )
+      } catch (error) {
+        this.noteMirrorReadFailure('replies', error)
+        return 'read-backoff'
+      }
       const userText = userRawText.trim()
       if (!userText && replies.length === 0) {
         this.advanceMirrorCursor(mirror, candidate.item)
@@ -2703,19 +2908,31 @@ export class BridgeCoordinator {
     let ctx: SessionContext
     try {
       ctx = await this.loadSelectedSessionContext()
-      const options = await this.runtime.getOptions(ctx.nativeSid)
+      const options = await this.withSessionRetry(ctx, ctx.chat.id, () =>
+        this.runtime.getOptions(ctx.nativeSid)
+      )
       this.applyOptionsSnapshot(options)
       if (!options.conversationCommands.includes('clear')) {
-        return { ok: false, kind: 'unsupported', message: '当前代理不支持 /clear。' }
+        return { ok: false, kind: 'unsupported', message: '当前 Agent 不支持 /clear。' }
       }
-      await this.assertHomeIdle(ctx.nativeSid, '当前会话仍在执行或排队中，请等完成后再发送 /clear。')
+      await this.withSessionRetry(ctx, ctx.chat.id, () =>
+        this.assertHomeIdle(ctx.nativeSid, '当前会话仍在执行或排队中，请等完成后再发送 /clear。')
+      )
     } catch (error) {
       return actionError(error)
     }
     this.busyAction = 'clear'
     this.emitSnapshot()
     try {
-      const outcome = await this.runConversationCommand(ctx.nativeSid, 'clear')
+      let outcome: { operationId: string; value: ConversationCommandResult }
+      try {
+        outcome = await this.withSessionRetry(ctx, ctx.chat.id, () =>
+          this.runConversationCommand(ctx.nativeSid, 'clear')
+        )
+      } catch (error) {
+        if (isSessionNotFoundError(error)) throw error
+        return { ok: false, kind: 'failed', message: `清空失败：${formatRuntimeError(error)}` }
+      }
       const value = outcome.value
       if (value.state !== 'completed' || value.command !== 'clear' || value.error) {
         const reason = value.error || (value.state !== 'completed' ? `状态 ${value.state}` : 'Orca 未返回完成凭据')
@@ -2741,32 +2958,46 @@ export class BridgeCoordinator {
     let ctx: SessionContext
     try {
       ctx = await this.loadSelectedSessionContext()
-      const options = await this.runtime.getOptions(ctx.nativeSid)
+      const options = await this.withSessionRetry(ctx, ctx.chat.id, () =>
+        this.runtime.getOptions(ctx.nativeSid)
+      )
       this.applyOptionsSnapshot(options)
       if (!options.conversationCommands.includes('compact')) {
-        return { ok: false, kind: 'unsupported', message: '当前代理不支持 /compact。' }
+        return { ok: false, kind: 'unsupported', message: '当前 Agent 不支持 /compact。' }
       }
       if (instructions && options.compactInstructions !== true) {
         return {
           ok: false,
           kind: 'unsupported',
-          message: '当前代理支持 /compact，但不支持附带说明。请直接发送 /compact。'
+          message: '当前 Agent 支持 /compact，但不支持附带说明。请直接发送 /compact。'
         }
       }
-      await this.assertHomeIdle(ctx.nativeSid, '当前会话仍在执行或排队中，请等完成后再发送 /compact。')
+      await this.withSessionRetry(ctx, ctx.chat.id, () =>
+        this.assertHomeIdle(ctx.nativeSid, '当前会话仍在执行或排队中，请等完成后再发送 /compact。')
+      )
     } catch (error) {
       return actionError(error)
     }
     this.busyAction = 'compact'
     this.emitSnapshot()
     try {
-      const outcome = await this.runConversationCommand(ctx.nativeSid, 'compact', instructions)
+      let outcome: { operationId: string; value: ConversationCommandResult }
+      try {
+        outcome = await this.withSessionRetry(ctx, ctx.chat.id, () =>
+          this.runConversationCommand(ctx.nativeSid, 'compact', instructions)
+        )
+      } catch (error) {
+        if (isSessionNotFoundError(error)) throw error
+        return { ok: false, kind: 'failed', message: `压缩失败：${formatRuntimeError(error)}` }
+      }
       const value = outcome.value
       if (value.state !== 'completed' || value.command !== 'compact' || value.error) {
         const reason = value.error || (value.state !== 'completed' ? `状态 ${value.state}` : 'Orca 未返回完成凭据')
         return { ok: false, kind: 'failed', message: `压缩失败：${reason}` }
       }
-      const result = await this.waitForCompaction(ctx.nativeSid, outcome.operationId)
+      const result = await this.withSessionRetry(ctx, ctx.chat.id, () =>
+        this.waitForCompaction(ctx.nativeSid, outcome.operationId)
+      )
       this.log('info', `compact finished: ${result.kind}`)
       return result
     } catch (error) {
@@ -2786,6 +3017,7 @@ export class BridgeCoordinator {
       try {
         item = await this.runtime.getItem(sessionId, itemId)
       } catch (error) {
+        if (isSessionNotFoundError(error)) throw error
         this.log('warn', `compact item poll failed: ${formatRuntimeError(error)}`)
       }
       const body = (item?.body ?? undefined) as TurnBody | undefined
@@ -2811,6 +3043,7 @@ export class BridgeCoordinator {
     try {
       page = await this.runtime.getHistory(sessionId, { direction: 'tail', limit: 40 })
     } catch (error) {
+      if (isSessionNotFoundError(error)) throw error
       return { ok: false, kind: 'failed', message: `无法读取压缩结果：${formatRuntimeError(error)}` }
     }
     this.updateActivity(page)
@@ -2849,7 +3082,7 @@ export class BridgeCoordinator {
       if (!bot) return
       const resolved = await this.resolveHomeChat(bot, { reopen: false, persist: true })
       this.homeChatView = resolved.view
-      if (resolved.nativeSid) await this.refreshModelInfo(resolved.nativeSid)
+      if (resolved.nativeSid) await this.refreshModelInfo(resolved.nativeSid, resolved.chat.id)
       await this.saveStateSafe()
       this.emitSnapshot()
     } catch (error) {
@@ -2892,21 +3125,28 @@ export class BridgeCoordinator {
     for (let attempt = 0; attempt < 4; attempt += 1) {
       if (this.stopped) return false
       try {
-        await this.runtime.sendMessage({ sessionId: turn.nativeSid, fence, text, operationId })
+        await this.withSessionRetry(turn, turn.homeChatId, () =>
+          this.runtime.sendMessage({ sessionId: turn.nativeSid, fence, text, operationId })
+        )
         return true
       } catch (error) {
         if (this.stopped) return false
         if (isFenceStaleError(error)) {
           let latest: HistoryPage | undefined
           try {
-            latest = await this.runtime.getHistory(turn.nativeSid, { direction: 'tail', limit: 60 })
+            latest = await this.withSessionRetry(turn, turn.homeChatId, () =>
+              this.runtime.getHistory(turn.nativeSid, { direction: 'tail', limit: 60 })
+            )
           } catch {
             latest = undefined
           }
           if (latest && (findSubmission(latest, operationId) || isQueuedInPage(latest, operationId))) return true
           if (attempt >= 1) throw error
           const fresh =
-            latest ?? (await this.runtime.getHistory(turn.nativeSid, { direction: 'tail', limit: 1 }))
+            latest ??
+            (await this.withSessionRetry(turn, turn.homeChatId, () =>
+              this.runtime.getHistory(turn.nativeSid, { direction: 'tail', limit: 1 })
+            ))
           if (!Number.isInteger(fresh.fence) || fresh.fence <= 0) throw error
           fence = fresh.fence
           operationId = createOperationId()
@@ -2920,7 +3160,9 @@ export class BridgeCoordinator {
         // deduplicates by clientOperationId so the message is never delivered twice.
         let landed = false
         try {
-          const latest = await this.runtime.getHistory(turn.nativeSid, { direction: 'tail', limit: 60 })
+          const latest = await this.withSessionRetry(turn, turn.homeChatId, () =>
+            this.runtime.getHistory(turn.nativeSid, { direction: 'tail', limit: 60 })
+          )
           landed = Boolean(findSubmission(latest, operationId) || isQueuedInPage(latest, operationId))
         } catch {
           landed = false
@@ -3031,11 +3273,13 @@ export class BridgeCoordinator {
       else await this.sendReply(`无法解析 Home Chat：${formatRuntimeError(error)}`)
       return
     }
-    const nativeSid = resolved.nativeSid ?? resolved.chat.id
+    const sessionRef = { nativeSid: resolved.nativeSid ?? resolved.chat.id }
     this.emitSnapshot()
     let preflight: HistoryPage
     try {
-      preflight = await this.runtime.getHistory(nativeSid, { direction: 'tail', limit: 1 })
+      preflight = await this.withSessionRetry(sessionRef, resolved.chat.id, () =>
+        this.runtime.getHistory(sessionRef.nativeSid, { direction: 'tail', limit: 1 })
+      )
     } catch (error) {
       if (isSessionNotFoundError(error)) {
         await this.sendReply('无法读取 Home Chat 会话，请在 Orca 中打开该 Bot 的 Home Chat 后重试。')
@@ -3044,6 +3288,7 @@ export class BridgeCoordinator {
       }
       return
     }
+    const nativeSid = sessionRef.nativeSid
     this.updateActivity(preflight)
     if (preflight.actionablePromptIds.length > 0) {
       await this.sendReply('当前 Home Chat 正在等待你在电脑上确认（权限 / 提问），本条消息未发送；请先在 Orca 中处理。')
@@ -3071,6 +3316,7 @@ export class BridgeCoordinator {
     const sendSettled = new Promise<boolean>((resolve) => {
       resolveSend = resolve
     })
+    const baseline = findLatestTurnBaseline(preflight)
     const turn: ActiveTurn = {
       operationId: createOperationId(),
       botId: bot.id,
@@ -3080,7 +3326,10 @@ export class BridgeCoordinator {
       phase: 'sending',
       cancelRequested: false,
       sendSettled,
-      abort: new AbortController()
+      abort: new AbortController(),
+      sourceText: homeText,
+      baselineTurnItemId: baseline.turnItemId,
+      baselineTurnSequence: baseline.turnSequence
     }
     this.activeTurn = turn
     try {
@@ -3145,7 +3394,9 @@ export class BridgeCoordinator {
       if (this.now() >= deadline) return { kind: 'timeout' }
       let page: HistoryPage
       try {
-        page = await this.runtime.getHistory(turn.nativeSid, { direction: 'tail', limit: 60 })
+        page = await this.withSessionRetry(turn, turn.homeChatId, () =>
+          this.runtime.getHistory(turn.nativeSid, { direction: 'tail', limit: 60 })
+        )
         readFailures = 0
       } catch (error) {
         if (isSessionNotFoundError(error)) {
@@ -3171,12 +3422,18 @@ export class BridgeCoordinator {
       const queued = isQueuedInPage(page, turn.operationId)
       if (!match) {
         if (!submission && !queued && !page.working && polls >= 3) {
-          const found = await this.findSubmissionInOlderPages(turn.nativeSid, turn.operationId, page)
+          const found = await this.findSubmissionInOlderPages(turn, page)
           if (found.submission) {
             if (found.submission.dispatchState === 'rejected') {
               return { kind: 'rejected', message: rejectionMessage(found.submission) }
             }
             match = found.turn
+          }
+          if (!match) {
+            match = findTurnByUserText(page, turn.sourceText ?? '', {
+              turnItemId: turn.baselineTurnItemId,
+              turnSequence: turn.baselineTurnSequence
+            })
           }
           if (!match) return { kind: 'unconfirmed' }
         }
@@ -3191,7 +3448,10 @@ export class BridgeCoordinator {
         turn.turnId = match.turn.turnId
         const state = match.turn.state
         if (state && state !== 'running') {
-          const replies = await this.collectAssistantReplies(turn.nativeSid, match.itemId, page)
+          const matchedItem = page.items.find((item) => item.itemId === match.itemId)
+          const replies = await this.withSessionRetry(turn, turn.homeChatId, () =>
+            this.collectAssistantReplies(turn.nativeSid, match.itemId, page, matchedItem?.sequence)
+          )
           return { kind: 'done', turnItemId: match.itemId, turn: match.turn, replies }
         }
       }
@@ -3201,8 +3461,7 @@ export class BridgeCoordinator {
   }
 
   private async findSubmissionInOlderPages(
-    sessionId: string,
-    operationId: string,
+    turn: ActiveTurn,
     tailPage: HistoryPage
   ): Promise<{ submission?: SubmissionRow; turn?: TurnMatch }> {
     let page = tailPage
@@ -3210,15 +3469,22 @@ export class BridgeCoordinator {
       const cursor = page.window?.oldest ?? page.window?.nextCursor
       if (!cursor) break
       try {
-        page = await this.runtime.getHistory(sessionId, { direction: 'before', cursor, limit: 60 })
+        page = await this.withSessionRetry(turn, turn.homeChatId, () =>
+          this.runtime.getHistory(turn.nativeSid, { direction: 'before', cursor, limit: 60 })
+        )
       } catch {
         break
       }
-      const submission = findSubmission(page, operationId)
+      const submission = findSubmission(page, turn.operationId)
       if (submission) {
-        const turn = submission.providerItemId ? findTurnItem(page, submission.providerItemId) : undefined
-        return { submission, ...(turn ? { turn } : {}) }
+        const turnMatch = submission.providerItemId ? findTurnItem(page, submission.providerItemId) : undefined
+        return { submission, ...(turnMatch ? { turn: turnMatch } : {}) }
       }
+      const byText = findTurnByUserText(page, turn.sourceText ?? '', {
+        turnItemId: turn.baselineTurnItemId,
+        turnSequence: turn.baselineTurnSequence
+      })
+      if (byText) return { turn: byText }
     }
     return {}
   }
@@ -3226,11 +3492,13 @@ export class BridgeCoordinator {
   private async collectAssistantReplies(
     sessionId: string,
     turnItemId: string,
-    tailPage: HistoryPage
+    tailPage: HistoryPage,
+    turnSequence?: number
   ): Promise<Array<{ itemId: string; text: string; fileTags: string[] }>> {
     const seen = new Set<string>()
     const candidates: Array<{ item: JournalItem; sequence: number }> = []
-    const collect = (page: HistoryPage): void => {
+    const pages: HistoryPage[] = [tailPage]
+    const collectScoped = (page: HistoryPage): void => {
       for (const item of page.items) {
         if (item.turnScope?.kind !== 'turn' || item.turnScope.turnItemId !== turnItemId) continue
         const body = item.body ?? {}
@@ -3240,7 +3508,7 @@ export class BridgeCoordinator {
         candidates.push({ item, sequence: typeof item.sequence === 'number' ? item.sequence : 0 })
       }
     }
-    collect(tailPage)
+    collectScoped(tailPage)
     if (candidates.length === 0) {
       let page = tailPage
       for (let index = 0; index < this.maxHistoryPages && page.hasOlder; index += 1) {
@@ -3248,10 +3516,43 @@ export class BridgeCoordinator {
         if (!cursor) break
         try {
           page = await this.runtime.getHistory(sessionId, { direction: 'before', cursor, limit: 60 })
-        } catch {
+        } catch (error) {
+          if (isSessionNotFoundError(error)) throw error
           break
         }
-        collect(page)
+        pages.push(page)
+        collectScoped(page)
+      }
+    }
+    if (candidates.length === 0 && turnSequence !== undefined) {
+      // Fallback for journals without turnScope on assistant messages: take assistant text items
+      // after this turn item and before the next turn item.
+      let nextTurnSequence = Infinity
+      for (const page of pages) {
+        for (const item of page.items) {
+          if (item.body?.kind !== 'turn' || typeof item.sequence !== 'number') continue
+          if (item.sequence > turnSequence && item.sequence < nextTurnSequence) {
+            nextTurnSequence = item.sequence
+          }
+        }
+      }
+      for (const page of pages) {
+        for (const item of page.items) {
+          const body = item.body ?? {}
+          if (body.kind !== 'message' || body.role !== 'assistant') continue
+          if (typeof item.sequence !== 'number') continue
+          if (item.sequence <= turnSequence || item.sequence >= nextTurnSequence) continue
+          if (
+            item.turnScope?.kind === 'turn' &&
+            item.turnScope.turnItemId &&
+            item.turnScope.turnItemId !== turnItemId
+          ) {
+            continue
+          }
+          if (seen.has(item.itemId)) continue
+          seen.add(item.itemId)
+          candidates.push({ item, sequence: item.sequence })
+        }
       }
     }
     candidates.sort((a, b) => a.sequence - b.sequence)
@@ -3265,6 +3566,7 @@ export class BridgeCoordinator {
             body = full.body
           }
         } catch (error) {
+          if (isSessionNotFoundError(error)) throw error
           this.log('warn', `shortened item fetch failed: ${formatRuntimeError(error)}`)
         }
       }
@@ -3455,7 +3757,9 @@ export class BridgeCoordinator {
     // No WeChat-originated turn is active: inspect read-only and never cancel desktop turns.
     try {
       const ctx = await this.loadSelectedSessionContext()
-      const page = await this.runtime.getHistory(ctx.nativeSid, { direction: 'tail', limit: 1 })
+      const page = await this.withSessionRetry(ctx, ctx.chat.id, () =>
+        this.runtime.getHistory(ctx.nativeSid, { direction: 'tail', limit: 1 })
+      )
       this.updateActivity(page)
       if (page.working || page.queuedMessages.length > 0 || page.actionablePromptIds.length > 0) {
         await this.sendReply(`当前任务由桌面发起（或不是微信本轮提交），不在微信中断；请在电脑上停止。${localNote}`)
@@ -3481,7 +3785,9 @@ export class BridgeCoordinator {
   private async performCancelActiveTurn(turn: ActiveTurn): Promise<StopOutcome> {
     let page: HistoryPage
     try {
-      page = await this.runtime.getHistory(turn.nativeSid, { direction: 'tail', limit: 60 })
+      page = await this.withSessionRetry(turn, turn.homeChatId, () =>
+        this.runtime.getHistory(turn.nativeSid, { direction: 'tail', limit: 60 })
+      )
     } catch (error) {
       return { kind: 'failed', message: `未能读取 Home Chat 状态：${formatRuntimeError(error)}` }
     }
@@ -3494,10 +3800,18 @@ export class BridgeCoordinator {
     if (submission && submission.providerItemId) {
       match = findTurnItem(page, submission.providerItemId)
     }
+    if (!match && !submission) {
+      match = findTurnByUserText(page, turn.sourceText ?? '', {
+        turnItemId: turn.baselineTurnItemId,
+        turnSequence: turn.baselineTurnSequence
+      })
+    }
     if (match && match.turn.state === 'running') {
       const turnId = match.turn.turnId
       if (!turnId) return { kind: 'failed', message: '未能停止：Orca 未返回 turnId。' }
-      const result = await this.cancelTurnWithFence(turn.nativeSid, turnId)
+      const result = await this.withSessionRetry(turn, turn.homeChatId, () =>
+        this.cancelTurnWithFence(turn.nativeSid, turnId)
+      )
       if (result.cancelled && (result.turnId === undefined || result.turnId === turnId)) {
         return { kind: 'cancelled', message: '已停止本轮微信任务。' }
       }
@@ -3508,7 +3822,9 @@ export class BridgeCoordinator {
     }
     const queued = isQueuedInPage(page, turn.operationId)
     if (queued || (submission && submission.dispatchState !== 'rejected' && !submission.providerItemId)) {
-      const result = await this.deleteQueuedWithFence(turn.nativeSid, turn.operationId)
+      const result = await this.withSessionRetry(turn, turn.homeChatId, () =>
+        this.deleteQueuedWithFence(turn.nativeSid, turn.operationId)
+      )
       if (result.deleted || result.disposition === 'withdrawn') {
         return { kind: 'withdrawn', message: '已撤回排队中的微信消息。' }
       }
@@ -3570,7 +3886,9 @@ export class BridgeCoordinator {
     this.log('info', `pending turn from a previous run found (age ${Math.max(0, this.now() - pending.queuedAt)} ms)`)
     let detail = ''
     try {
-      const page = await this.runtime.getHistory(pending.nativeSid, { direction: 'tail', limit: 60 })
+      const page = await this.withSessionRetry(pending, pending.homeChatId, () =>
+        this.runtime.getHistory(pending.nativeSid, { direction: 'tail', limit: 60 })
+      )
       const submission = findSubmission(page, pending.operationId)
       const match = submission?.providerItemId ? findTurnItem(page, submission.providerItemId) : undefined
       if (match) {
@@ -3597,47 +3915,11 @@ export class BridgeCoordinator {
     return this.getSnapshot()
   }
 
-  async sendToOwner(text: string): Promise<BridgeActionResult> {
-    const body = (text ?? '').trim()
-    if (!body) return { ok: false, kind: 'send-empty', message: '消息不能为空。' }
-    if (this.loginState !== 'logged_in' || !this.ilink.configuredToken || !this.state.ownerUserId) {
-      return { ok: false, kind: 'send-not-logged-in', message: '微信尚未登录，无法发送。' }
-    }
-    this.busyAction = 'send'
-    this.emitSnapshot()
-    try {
-      const ids = await this.ilink.sendText(this.state.ownerUserId, body)
-      return { ok: true, kind: 'send-ok', message: `已发送到微信（${ids.length} 条消息）。` }
-    } catch (error) {
-      if (error instanceof ILinkError && error.code === 'session_expired') await this.markSessionExpired()
-      return { ok: false, kind: 'send-failed', message: `发送到微信失败：${formatBridgeError(error)}` }
-    } finally {
-      this.busyAction = null
-      this.emitSnapshot()
-    }
-  }
-
   async selectBot(botId: string): Promise<BridgeActionResult> {
     const id = (botId ?? '').trim()
     if (!id) return { ok: false, kind: 'missing', message: '缺少 Bot id。' }
     try {
       return await this.selectBotByToken(id)
-    } catch (error) {
-      return actionError(error)
-    }
-  }
-
-  async setModel(modelId: string, effort?: string): Promise<BridgeActionResult> {
-    const token = (modelId ?? '').trim()
-    if (!token) return { ok: false, kind: 'missing', message: '缺少模型 id。' }
-    const effortValue = effort === undefined || effort.trim() === '' ? undefined : effort.trim()
-    try {
-      const ctx = await this.loadSelectedSessionContext()
-      const options = await this.runtime.getOptions(ctx.nativeSid)
-      this.applyOptionsSnapshot(options)
-      const model = this.resolveModelToken(options, token)
-      if (!model) return { ok: false, kind: 'missing', message: `未找到模型「${token}」。` }
-      return await this.applyModelChange(ctx, options, model, effortValue)
     } catch (error) {
       return actionError(error)
     }

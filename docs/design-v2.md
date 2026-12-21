@@ -1,6 +1,6 @@
 # orca-wechat-bridge v2 设计文档：Orca 原生微信连接器
 
-> 状态：已实现（插件 1.2.0，Implemented in 1.0.0；v1–v4 实施备注及 v1.0.1 / v1.1.0 / v1.2.0 备注见 §9；最初为设计 + 可行性调研）
+> 状态：已实现（插件 1.3.0，Implemented in 1.0.0；v1–v4 实施备注及 v1.0.1 / v1.1.0 / v1.2.0 / v1.3.0 备注见 §9；最初为设计 + 可行性调研）
 > 日期：2026-12-21
 > 分支：`zrishen/wechat-bridge-v2`（基于 v0.4.0 `992256c`；`main` 上已有 v0.5.0 `9b35504`（移除日志区），实施前先合并 / rebase `main`）
 > 目标版本：插件 v1.0.0（文档中按里程碑 v1 / v2 / v3 / v4 拆分）
@@ -26,7 +26,7 @@
 1. 不再依赖 Python 上游 `orca-im-bridge`（venv + Windows 计划任务 + 本机 IPC）。在 `orca-wechat-bridge`
    插件（`trusted-worker`，Node/TS 常驻 worker）里**自己实现 iLink 协议**（扫码登录、长轮询、收发文本 / 文件 / 媒体）。
    Orca 开着，桥就在跑；不再需要独立守护进程。
-2. 路由单位 = **Orca Bot**（`orca bot list` 里的本机 Bot，如「管家」「英语老师」…），不是「模型」。
+2. 路由单位 = **Orca Bot**（`orca bot list` 里的本机 Bot，如「管家」「语言助手」…），不是「模型」。
    微信里用 `/bot`（列表 / 序号 / 名称）或面板选择**已有 Bot**，**绝不新建 Bot，也不新建聊天会话**。
 3. 方案 A（已确认）：微信消息进入所选 Bot 的 **Home Chat**（`orca bot chats --bot <name>` 中 `home: true` 的 chat）。
    桌面与微信共享同一个 Home Chat 上下文。
@@ -349,7 +349,7 @@ loop:
 
 ## 5. Orca 运行时 API 调研结论（实测）
 
-> 实测环境：Orca 1.4.316（`orca --version` = 1.4.316），本机 Bot 有「管家」（agent `claude`）、「英语老师」（agent `antigravity`）以及两个远端 Bot（`server` 字段非空，不在本机，桥不选）。运行时 RPC 通过
+> 实测环境：Orca 1.4.316（`orca --version` = 1.4.316），本机 Bot 有「管家」（agent `claude`）、「语言助手」（agent `antigravity`）以及两个远端 Bot（`server` 字段非空，不在本机，桥不选）。运行时 RPC 通过
 > `D:\Softwares\Orca\resources\app.asar.unpacked\out\cli\runtime\client.js` 的 `RuntimeClient.call(method, params, {timeoutMs})` 调用；底层走本机 runtime socket（`ORCA_USER_DATA_PATH` / `%APPDATA%\orca` 元数据），不需要配对码。
 
 ### 5.1 Bot 列表
@@ -364,7 +364,7 @@ loop:
 
 - CLI：`orca bot chats --bot <name> [--all] --json`；等价 RPC：`bots.chats`，参数 `{botId: "<uuid>", all?: true}`（实测只传 `botId` 也可，`callerSessionId` 可省略）。
 - 返回：`{bot: "<name>", chats: [{id, title, lastActivityAt, lastAsked, lastSaid, home, homeOf, self, closed}]}`。
-  - **Home Chat 定位**：`chats.find(c => c.home === true && c.homeOf === "owner") ?? chats.find(c => c.home === true)`。实测「管家」的 Home Chat：`title: "Home"`, `home: true`, `homeOf: "owner"`, `closed: false`，`id` 为 `<home-chat-uuid>`；「英语老师」同理（`home: true, homeOf: "owner"`）。
+  - **Home Chat 定位**：`chats.find(c => c.home === true && c.homeOf === "owner") ?? chats.find(c => c.home === true)`。实测「管家」的 Home Chat：`title: "Home"`, `home: true`, `homeOf: "owner"`, `closed: false`，`id` 为 `<home-chat-uuid>`；「语言助手」同理（`home: true, homeOf: "owner"`）。
   - 老 v1 桥建的「微信 · 管家 (Bot default)」等会话 `home: false`，v2 不再使用。
   - `home` 也可能在关闭列表里；需要 `all: true` 才能看到 `closed: true` 的 Home Chat。若 Home Chat 关闭（`closed === true`）：调用 `bots.chats.open`，参数 `{bot: "<name>", chatId: "<home-chat-id>"}`（CLI `orca bot chats open` 用的就是它；`focus` 缺省 false，不会抢焦点），重新在 Bot 标签栏打开（不新建 chat）。
   - `bots.chat.reset`（`orca bot new-chat`）会创建新的 Home Chat——**禁止调用**（违反「不新建会话」；需要清上下文用 `/clear`）。
@@ -396,7 +396,7 @@ loop:
     "permissionMode": "full-access"
   }
   ```
-- `current`（英语老师 / antigravity，Home Chat 实测）：
+- `current`（语言助手 / antigravity，Home Chat 实测）：
   ```json
   {
     "model": "gemini-4-neon", "effort": "high", "defaulted": ["model", "effort"],
@@ -404,11 +404,11 @@ loop:
   }
   ```
 - `models[]` 元素（claude 实测）：`id, resolvedModel, label, description, isDefault, efforts: [{value, label}], supportsAutoMode, chatEfforts?: [{value, label}], defaultEffort?, declaredDefaultEffort?`。
-  - antigravity 实测：`id, label, isDefault, efforts, defaultEffort?, declaredDefaultEffort?`（无 `resolvedModel`）。
+  - antigravity 实测（v1.3.0 只读复测）：`id, label, isDefault, efforts, defaultEffort?, declaredDefaultEffort?`（无 `resolvedModel`）；部分模型的 `efforts` 为空数组（代码必须容忍 0 个 effort 选项）。
   - `id` 即 `setOption` 的 `model` 取值（可能带 `[1M]` 等限定符）；`efforts[].value` 是 `effort` 取值。
-- `conversationCommands`：实测两个 Bot 都是 `["clear", "compact"]`。
-- `compactInstructions`：claude 为 `true`；antigravity 缺失（→ 不支持带说明的 `/compact`，必须拒绝 `instructions`）。
-- 另：`acceptsImages: true`, `steering: "inject"`。
+- `conversationCommands`：实测两个 Bot 都是 `["clear", "compact"]`（代码仍按字段是否存在 / 包含判断；缺失即按不支持处理）。
+- `compactInstructions`：claude 为 `true`；v1.3.0 只读复测 antigravity **存在且为 `false`**（此前记为缺失；无论缺失还是 `false` 都拒绝带说明的 `/compact`）。
+- 另：claude 复测有 `acceptsImages: true`, `steering: "inject"`；antigravity 快照无这两个键（均视为可选，不依赖）。
 - 注意：`result` 里**没有** `agent` / `sessionId` / `botId` / `orcaSessionId` / `worktreeId` 回显（上游旧版本才有）；v2 只校验 `sessionId` 回显如果存在，不强制。
 
 ### 5.5 `agentSession.history`（实测形状，轮询读取的基础）
@@ -422,9 +422,10 @@ loop:
 - **item**：`{itemId, sequence, revision, observedAt, body, turnScope}`；`turnScope = {kind: "turn", turnItemId} | {kind: "thread"}`。
   - `body.kind === "turn"`：`{kind, turnId (uuid), state: "running"|"completed"|"interrupted"|"unverifiable", outcome?: "success"|"failure"|"cancellation", userItemId (opener itemId), startedAt, requestedAt, completedAt?, durationMs?, contextUsage?}`。
     - 实测 turn itemId 形如 `legacy:claude:<providerSessionId>:turn-lifecycle%3A<turnId>`；`body.turnId` 是 UUID（`agentSession.cancel` 用 `turnId`）。
-  - `body.kind === "message"`：`{kind, role: "user"|"assistant"|"reasoning", blocks: [{type: "text", text}], typedBy?}`；assistant 文本块都是 `type: "text"`。
+  - `body.kind === "message"`：`{kind, role: "user"|"assistant"|"reasoning", blocks: [{type: "text", text}], typedBy?}`；claude 与 antigravity 实测 assistant 文本块均为 `type: "text"`；antigravity 消息还可能出现 `type: "image-ref"` 块（忽略非文本块）。
   - `shortened: true` 的 item 需用 `agentSession.item {sessionId, itemId}` 取全文（返回 `{item}` 或 `{item: null}`）。
-  - 还有 `tool-call`、`status`、`agent-start`、`automation-saved`、`bot-item-note` 等 body.kind，桥忽略。
+  - 还有 `tool-call`（antigravity 实测为带连字符的 kind）、`diff`、`status`、`agent-start`、`automation-saved`、`bot-item-note` 等 body.kind，桥只读取 `turn` 与 `message`，其余忽略。
+  - antigravity 实测 `role: "reasoning"` 也是 `body.kind === "message"` 的 item（不是单独 kind）；桥只取 `role` 为 `user` / `assistant` 的消息，因此 reasoning 会被跳过。
 - **submissions[]**（实测键）：`acceptedSequence, clientMessageId, dispatchState ("accepted"|"pending"|"rejected"), fence, handedOverAt, handoverRecorded, options, origin ("client"|"host"), payloadFingerprint, providerItemId, reason?, resolvedAt, source?, submittedAt, submittedSequence, targetSelection`；上游 `retry.py` 还见过 `clientOperationId, queuedMessageId, keptAsQueuedMessageId, rejection, turnId, keptAsQueuedMessageId`。
   - **关联关系（实测验证）**：`submission.clientMessageId` 等于 `agentSession.send` 的 `clientOperationId`；`submission.providerItemId` 等于 turn 记录的 `body.userItemId`；据此可找到本轮 turn：
     `submission(clientMessageId=opId).providerItemId → turn(body.userItemId === providerItemId).itemId`。
@@ -519,9 +520,9 @@ loop:
 
 | 场景 | 用法 | 理由 |
 | --- | --- | --- |
-| 微信 `/model` / 面板改模型（默认） | `agentSession.setOption` 改 Home Chat 的 `model`（必要时再改 `effort`），带 `agent.show`→`history` 取 `fence` | 只影响当前 Home Chat，不新建 chat、不改 Bot、不动该 Bot 的其它桌面会话；实测 schema / handler 明确；生效于下一轮 |
-| 可选「同时设为该 Bot 默认」 | `bots.update {updates:{setupEdit:{model, effort}}}`（等价 `orca bot set --model --effort`） | 仅当主人明确想改 Bot 默认时；会传播到该 Bot 所有 chat |
-| 切换 agent（如 claude ↔ antigravity） | **不支持**；让主人用 `/bot` 切到别的 Bot（Bot 自带 agent） | `setOption` 没有 agent 键；改 agent 属于改 Bot |
+| 微信 `/model` / `/effort` 改模型（v1.3.0 起面板不再提供改模型控件） | `agentSession.setOption` 改 Home Chat 的 `model`（必要时再改 `effort`），带 `agent.show`→`history` 取 `fence` | 只影响当前 Home Chat，不新建 chat、不改 Bot、不动该 Bot 的其它桌面会话；与 Orca 聊天界面一致；生效于下一轮 |
+| 可选「同时设为该 Bot 默认」 | `bots.update {updates:{setupEdit:{model, effort}}}`（等价 `orca bot set --model --effort`） | 仅当主人明确想改 Bot 默认时；会传播到该 Bot 所有 chat；面板不提供 |
+| 切换 agent（如 claude ↔ antigravity）或换模型 | 由主人在 Orca 聊天界面 / Bot 设置里操作；微信下一轮自动重新 `agent.show` 解析 nativeSid，并对 `agentSession.*` 的 session-not-found 重新解析后重试一次 | `setOption` 没有 agent 键；v1.3.0 起不要求重启插件或重新 `/bot`，换 agent / 模型后微信照常工作 |
 
 **切模型实现细节**
 
@@ -636,6 +637,24 @@ Orca 对同一 chat 的发送是**串行排队**的：`agentSession.send` 带 `d
 6. `bots.update {setupEdit:{model, effort}}`（等价 `orca bot set`）：在测试 Bot 上确认对既有 chat 的传播范围（验证 §5.7 的结论）。
 7. 真实 iLink：停旧任务后，新客户端扫码登录 → 主人发 `/status` / 文本 → 桥回复；再测文件收发、登录过期。
 
+### 5.12 多 Agent 兼容（v1.3.0 只读探测与兜底）
+
+v1.3.0 对一个本地 antigravity Bot 的 Home Chat 做了**只读**探测（仅 `bots.chats` / `agent.show` / `agentSession.options` / `agentSession.history`，未写入真实聊天；测试 fixture 全部使用脱敏假数据）。与 claude 的差异与对应处理：
+
+| 维度 | claude | antigravity（只读探测） | 桥的处理 |
+| --- | --- | --- | --- |
+| `agent.show` → `paneKey` | `structured-agent-session-<nativeSid>:<uuid>`，`places[0].kind = chat` | 同格式（同 paneKey 前缀 / 2 个冒号段 / UUID），`fromPaneKey: true` | 复用同一 `resolveNativeSessionId`；每轮发送 / 镜像 / 命令读取前重新解析，session-not-found 时再解析并重试一次 |
+| `options.models` / `efforts` | 两个模型均带 effort 列表 | 多个模型；部分模型 `efforts` 为 `[]` | 容忍缺失字段 / 空列表 / 0 个 effort；`/model` 空列表回可读提示，`/effort` 校验可选值 |
+| `conversationCommands` | `['clear', 'compact']` | `['clear', 'compact']` | 仍按字段包含判断；缺失 / 不支持时回「当前 Agent 不支持 /clear|/compact」 |
+| `compactInstructions` | `true` | 存在且为 `false`（此前误记为缺失） | 仅 `=== true` 才接受 `/compact` 说明；否则回可读提示 |
+| 其它 options 键 | 有 `acceptsImages`、`steering` | 快照无这两个键 | 均为可选，不依赖 |
+| history item kinds | `message`、`turn` 等 | `message`、`turn`、`tool-call`（连字符）、`diff`、`status` | 只读取 `body.kind === 'turn'` 与 `body.kind === 'message'`，其余跳过 |
+| reasoning | `role: "reasoning"` 的 message | 同样是 `body.kind === 'message', role: 'reasoning'` | `/history` 与回复提取只取 role 为 `user` / `assistant` 的消息，跳过 reasoning |
+| message blocks | `text` | `text`、`image-ref` | 只拼接 `type === 'text'` 块；非文本块忽略 |
+| turn 关联 | `submissions[].clientMessageId = opId` → `providerItemId` → `turn.userItemId` | `turn.userItemId` 指向已有 user message item；`turnScope` 为 user/turn 的 `{kind:'thread'}` 与 assistant/reasoning/tool-call 的 `{kind:'turn', turnItemId}` | 优先沿用 submissions 关联；缺失 submissions / 缺少 `providerItemId` 时按「本轮发送文本 + 基线之后的最新 turn.userItemId」兜底关联（`/stop` 亦同） |
+| assistant 提取 | `turnScope.turnItemId` + `sequence` | 同形；assistant 可 2–4 条 / turn | helper 优先 `turnScope` 匹配；若某些 agent 不带 `turnScope`，按 turn item 的 sequence 与下一个 turn 之间的 assistant 文本兜底 |
+| `shortened` / `item` | 支持 | 窗口内 `shortenedCount` 为 0，字段形态相同 | `/history`、镜像与回复提取仍在 `shortened: true` 时调用 `agentSession.item` 取全文 |
+
 ---
 
 ## 6. 方案 A 的桥行为设计
@@ -648,7 +667,7 @@ Orca 对同一 chat 的发送是**串行排队**的：`agentSession.send` 带 `d
   2. `bots.chats {botId, all:true}` → 找 `home === true`（优先 `homeOf === "owner"`）的行；没有 → 提示该 Bot 没有 Home Chat（不新建）。
   3. `closed === true` → `bots.chats.open {bot: bot.name, chatId: homeChatId}` 重新打开；失败则提示在 Orca 打开该 Bot。
   4. `agent.show {id: "orca_session_id:" + homeChatId}` → `places[0].paneKey` 解析 nativeSid（`places` 为空时先用 homeChatId 试 `agentSession.history`）。
-- 首次使用未选 Bot：面板与微信都提示选择；`/bot` 列出本机 Bot（序号 + 名称 + agent + 是否 paused + Home Chat 是否可用）。选择序号 / 名称（支持引号多词，如 `/bot 英语老师`）后保存；若附带文字（`/bot 2 你好`），切换成功后把「你好」作为下一条消息处理（仅当切换空闲时）。
+- 首次使用未选 Bot：面板与微信都提示选择；`/bot` 列出本机 Bot（序号 + 名称 + agent + 是否 paused + Home Chat 是否可用）。选择序号 / 名称（支持引号多词，如 `/bot 语言助手`）后保存；若附带文字（`/bot 2 你好`），切换成功后把「你好」作为下一条消息处理（仅当切换空闲时）。
 
 ### 6.2 微信命令面（worker 内处理，不进 Home Chat）
 
@@ -836,6 +855,11 @@ Home Chat 与桌面共享，v1 那种大段「投递规则」头部会污染桌�
 7. **断线 / 异常提示**：轮询失败退避中显示 `连接中断，正在重连…`（附带下次重试时间 / 错误码）；`-14` 登录过期显示重新扫码入口；Orca runtime 不可达显示「无法连接 Orca（请确认 Orca 正在运行）」；Bot 被删 / Home Chat 缺失给出明确指引。
 8. 不再有日志区（沿用 v0.5.0）。
 
+> **v1.3.0 面板现状（覆盖上文 v2 草案的已登录首屏）**：只保留「连接状态 + 绑定 Bot + 必要登录/退出」。
+> - 顶栏 Badge 按连接状态显示：已登录且在线 `已连接`；已登录但连接中断/退避 `连接中断`；未登录 / 扫码登录中沿用 `未登录`；过期 `登录过期`（英文 `Connected` / `Reconnecting` / `Not signed in` / `Sign-in expired`）。Badge 颜色保留 success / warning / danger。
+> - 已登录首屏只有：顶栏（标题 + Badge + 中文/EN + 刷新）→ 绑定 Bot 卡片（仅 Bot 下拉，选项 `名称 · agent`；不显示说明/标题/短 id/状态/模型/活动，仅在 Bot 缺失、无 Home Chat、Home Chat 缺失或关闭时显示简短异常提示）→ 默认折叠的「更多操作」（同步桌面聊天到微信 Switch + `/compact` 可选说明/按钮 + `/clear` 二次确认）→ 低调的「退出登录」（保留两步确认）。账号/主人/登录时间、模型/推理强度/应用、活动状态、共享说明、给微信发消息文本框全部移除。
+> - 移除面板请求 `wechat.setModel` 与 `wechat.send`；底层 iLink 发送能力保留在回复路径、镜像同步与 `[WX_FILE:]` 附件中。快照中的 `model` 仅继续供状态栏 tooltip 使用；`/model` `/effort` 仍可在微信里使用。未登录 / 过期 / 扫码流程保持原有登录引导与旧版导入 UI。
+
 ### 8.2 面板 ↔ worker 协议（`src/protocol.ts` v2 草案）
 
 **Snapshot（`wechat.state` 推送 + `wechat.refresh` / `wechat.state` 请求返回）**：
@@ -1010,6 +1034,12 @@ export interface BridgeSnapshotV2 {
 > - 新增「主聊天 → 微信」镜像同步，默认开启：`state.json` 增加 `mirror: { enabled, cursor: { turnItemId?, sequence? }, mirroredTurnIds?, scope? }` 与本桥轮次去重 `wechatTurnItemIds`（上限 200）。启动/重启、首次开启、`/bot` / 面板切换 Bot、`/clear`、重新 `/sync on` 都先记录当前最新日志位置为基线，不回放旧消息。
 > - coordinator 内置后台 watcher（独立 `mirrorSleep` 定时器）：已登录 + 选中 Bot + Home Chat 可解析 + `mirror.enabled` 时轮询 `agentSession.history` tail（limit 50；空闲 2.5 s、`working` 1 s；读失败指数退避并限频日志）；`working` 时不动作，完成后按顺序逐轮镜像已完成且成功的桌面轮次；跳过本桥发起的轮次（`pendingTurn`/submission、`wechatTurnItemIds`、`deliveredItemIds`、`[微信·主人]` 兜底）。每轮发 `【你】<桌面用户文本>`（非空时）+ assistant 最终文本（复用 `turnScope`/sequence/`shortened` 取全文；`NO_REPLY` 不发；`[WX_FILE:]` 附件先发再发文字；2000 字分片），与现有回复共用 coordinator `deliveryChain` 锁。失败/取消轮次不镜像也不发报错。发送成功才记录 `mirroredTurnIds`、推进游标并写盘；发送失败不推进游标，指数退避重试。
 > - 开关：微信 `/sync`（查看）/ `/sync on|off`；面板请求 `wechat.setMirror { enabled }`，快照新增 `mirror: { enabled }`；Bot 卡片新增「同步桌面聊天到微信」Switch（中英 i18n、`panel.check` 增加 `mirror-off` 场景）。关闭时暂停 watcher，重新开启重置基线。版本升至 `1.2.0`，测试 184 项。
+>
+> **v1.3.0 备注**
+> - 面板精简为「连接状态 + 绑定 Bot + 必要登录/退出」：顶栏 Badge 改为 `已连接` / `连接中断` / `未登录` / `登录过期`（英文 `Connected` / `Reconnecting` / `Not signed in` / `Sign-in expired`）；已登录只显示 Bot 下拉（`名称 · agent`）与异常提示（Bot 缺失、无 Home Chat、Home Chat 缺失/关闭），「更多操作」默认折叠（镜像同步开关 + `/compact` + `/clear`），下方保留低调的两步确认「退出登录」。删除账号/主人/登录时间、Home Chat 标题/短 id/状态、模型/推理强度/应用、活动状态、共享说明与整个「给微信发消息」区块；删除面板请求 `wechat.setModel` 与 `wechat.send`（以及 `send-*` ActionResultKind 与不再使用的 i18n 文案 / 活动与 Home Chat 状态视图）；快照保留 `model` 供状态栏 tooltip。底层 iLink 发送（回复、镜像、`[WX_FILE:]`）不变。
+> - 跨 Agent / 模型对齐：每次微信轮次发送、镜像读取与命令读取前仍通过 `agent.show` 重新解析 nativeSid（不信任缓存 `homeChat.nativeSid`）；`agentSession.*` 返回 session-not-found / invalid / closed 等错误时重新 `agent.show` 并重试一次（轮次 preflight/send/wait/replies、`/history`、`/model`、`/effort`、`/clear`、`/compact`、`/status`、`/stop`、镜像读取均覆盖），新 nativeSid 同步写回状态与当前 turn/pendingTurn。镜像 scope 记录 `nativeSid`：检测到 Home Chat 移到新 native 会话（如换 Agent）时在新会话上重新取基线，旧游标既不阻塞也不回放。选项读取容忍缺失字段、空模型列表、0 个 effort；`/model` 空列表、`/effort` 无法确定当前模型、`/clear` `/compact` 不支持均回可读提示（`当前 Agent 不支持 …`）；`optionRejected` 等拒绝原因原样可读保留。
+> - 多 Agent 兼容：只读探测 antigravity Home Chat（脱敏结论见 §5.12），解析代码兼容 `tool-call` / `diff` / `status`、reasoning 作为 message role、`image-ref` 文本外块、0 effort 模型、`compactInstructions: false` 与缺失 `acceptsImages`/`steering`；对缺失 `submissions` 用发送文本 + 基线后 turn.userItemId 兜底关联，对缺失 `turnScope` 的 assistant 用 sequence 区间兜底提取。测试新增脱敏 antigravity fixture（轮次关联、助手提取、镜像、`/history`）、换 agent 后 nativeSid 重解析、session-not-found 重试、选项边界用例；原测试 fixture 中的 Bot 名统一脱敏为「语言助手」。
+> - 文档 / 检查 / 截图：README 中英更新面板说明、多 Agent 兼容说明与版本；`panel.check` 场景更新为 `logged-out`、`logged-out-legacy`、`qr-wait`、`online-idle`、`mirror-off`、`home-chat-closed`、`expired`、`runtime-unreachable`；`docs/screenshot.png` 以中文 demo 数据（`已连接` + `管家 · claude`）重拍，不含账号/主人/登录时间/Home/短 id/模型/活动/发送框。版本升至 `1.3.0`，测试 190 项。
 
 ### 测试策略
 

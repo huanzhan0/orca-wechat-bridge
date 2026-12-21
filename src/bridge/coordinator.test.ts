@@ -29,7 +29,7 @@ import {
   sendFingerprintFields,
   setOptionFingerprintFields
 } from './orca-runtime'
-import type { UserMessageBody } from './orca-runtime'
+import type { JournalItem, UserMessageBody } from './orca-runtime'
 import { BridgeStateStore } from './state'
 import type { BridgeStateFile } from './state'
 import { aes128EcbDecrypt, aes128EcbEncrypt, aesKeyForApi } from './media'
@@ -280,7 +280,7 @@ async function createHarness(options: HarnessOptions = {}): Promise<Harness> {
   const fake = new FakeOrcaRpc()
   fake.bots = [
     { id: BOT_ID, name: '管家', agent: 'claude', paused: false, chats: { count: 1, home: true } },
-    { id: OTHER_BOT_ID, name: '英语老师', agent: 'antigravity', paused: false, chats: { count: 1, home: true } },
+    { id: OTHER_BOT_ID, name: '语言助手', agent: 'antigravity', paused: false, chats: { count: 1, home: true } },
     { id: 'bot-remote', name: '情报官', agent: 'claude', server: { name: 'tencent-122', on: true } }
   ]
   fake.chats.set(BOT_ID, [{ id: HOME_CHAT_ID, title: 'Home', home: true, homeOf: 'owner', closed: false, self: false }])
@@ -343,7 +343,7 @@ async function createHarness(options: HarnessOptions = {}): Promise<Harness> {
       retryDelayMs: 3,
       backoffDelayMs: 6,
       maxConsecutiveFailures: 3,
-      initialLongPollTimeoutMs: 40,
+      initialLongPollTimeoutMs: 100,
       sleepImpl: fastSleep
     }
   }
@@ -629,6 +629,96 @@ function desktopTurn(
   return items
 }
 
+/**
+ * Sanitized fixture modelled on the read-only antigravity probe: hyphenated non-message kinds
+ * (`tool-call`, `diff`, `status`), reasoning as a `message` role, `image-ref` blocks, a turn item
+ * linked by `userItemId`, and assistant text scoped by `turnScope`.
+ */
+function antigravityTurnItems(
+  n: number,
+  opts: {
+    userText: string
+    assistant?: string
+    state?: string
+    outcome?: string
+    baseSeq?: number
+    unscopedAssistant?: boolean
+  }
+): {
+  items: Array<Record<string, unknown>>
+  turnItemId: string
+  userId: string
+  turn: Record<string, unknown>
+} {
+  const base = opts.baseSeq ?? n * 10
+  const userId = `orca:user-demo-${n}`
+  const turnItemId = `legacy:antigravity:demo-bot:turn-lifecycle%3Aantigravity-${n}`
+  const turn: Record<string, unknown> = {
+    kind: 'turn',
+    turnId: `turn-body-demo-${n}`,
+    state: opts.state ?? 'completed',
+    outcome: opts.outcome ?? 'success',
+    userItemId: userId
+  }
+  const items: Array<Record<string, unknown>> = [
+    {
+      itemId: userId,
+      sequence: base,
+      body: {
+        kind: 'message',
+        role: 'user',
+        blocks: [
+          { type: 'text', text: opts.userText },
+          { type: 'image-ref', imageId: 'demo-image' }
+        ],
+        typedBy: 'user'
+      },
+      turnScope: { kind: 'thread' }
+    },
+    { itemId: turnItemId, sequence: base + 1, body: turn, turnScope: { kind: 'thread' } },
+    {
+      itemId: `orca:reasoning-demo-${n}`,
+      sequence: base + 2,
+      body: { kind: 'message', role: 'reasoning', blocks: [{ type: 'text', text: '内部推理不应出现' }] },
+      turnScope: { kind: 'turn', turnItemId }
+    },
+    {
+      itemId: `orca:tool-demo-${n}`,
+      sequence: base + 3,
+      body: { kind: 'tool-call', role: 'assistant', blocks: [{ type: 'text', text: '工具调用不应出现' }] },
+      turnScope: { kind: 'turn', turnItemId }
+    },
+    {
+      itemId: `orca:diff-demo-${n}`,
+      sequence: base + 4,
+      body: { kind: 'diff', role: 'assistant', blocks: [{ type: 'text', text: 'diff 不应出现' }] },
+      turnScope: { kind: 'turn', turnItemId }
+    },
+    {
+      itemId: `orca:status-demo-${n}`,
+      sequence: base + 5,
+      body: { kind: 'status', tone: 'info', text: '状态不应出现' },
+      turnScope: { kind: 'turn', turnItemId }
+    }
+  ]
+  if (opts.assistant !== undefined) {
+    items.push({
+      itemId: `orca:assistant-demo-${n}`,
+      sequence: base + 6,
+      body: {
+        kind: 'message',
+        role: 'assistant',
+        blocks: [
+          { type: 'text', text: opts.assistant },
+          { type: 'image-ref', imageId: 'demo-image-out' }
+        ]
+      },
+      ...(opts.unscopedAssistant === true ? {} : { turnScope: { kind: 'turn', turnItemId } })
+    })
+  }
+  return { items, turnItemId, userId, turn }
+}
+
 async function createMirrorHarness(
   initial: {
     native?: Array<Record<string, unknown>>
@@ -689,7 +779,7 @@ test('command, bot-argument and model-argument parsers', () => {
 
   assert.deepEqual(parseBotArgs('2 你好'), { token: '2', remainder: '你好' })
   assert.deepEqual(parseBotArgs('"工作 助手" 你好 世界'), { token: '工作 助手', remainder: '你好 世界' })
-  assert.deepEqual(parseBotArgs('英语老师'), { token: '英语老师', remainder: '' })
+  assert.deepEqual(parseBotArgs('语言助手'), { token: '语言助手', remainder: '' })
   assert.deepEqual(parseBotArgs('   '), { token: '', remainder: '' })
   assert.deepEqual(parseBotArgs('"unterminated 你好'), { token: '"unterminated', remainder: '你好' })
 
@@ -715,7 +805,7 @@ test('QR login persists credentials, masks the snapshot and starts polling', asy
       assert.equal(initial.runtime.ok, true)
       assert.deepEqual(
         initial.bots.map((bot) => bot.name),
-        ['管家', '英语老师']
+        ['管家', '语言助手']
       )
       assert.equal(initial.selectedBot, undefined)
 
@@ -1288,15 +1378,15 @@ test('/bot lists local bots, switches by index or name without creating anything
       h.pushInbound('/bot')
       const list = await h.waitForReply('本机 Bot 列表')
       assert.ok(list.includes('1. 管家（claude）'))
-      assert.ok(list.includes('2. 英语老师（antigravity）'))
+      assert.ok(list.includes('2. 语言助手（antigravity）'))
       assert.ok(!list.includes('情报官'))
       assert.equal(sendCalls(h).length, 0)
 
       h.pushInbound('/bot 2')
-      await h.waitForReply('已切换到 英语老师')
-      assert.deepEqual((await h.store.loadState()).selectedBot, { id: OTHER_BOT_ID, name: '英语老师' })
+      await h.waitForReply('已切换到 语言助手')
+      assert.deepEqual((await h.store.loadState()).selectedBot, { id: OTHER_BOT_ID, name: '语言助手' })
       assert.equal((await h.store.loadState()).homeChat?.chatId, OTHER_HOME_CHAT)
-      assert.equal(h.coordinator.getSnapshot().selectedBot?.name, '英语老师')
+      assert.equal(h.coordinator.getSnapshot().selectedBot?.name, '语言助手')
       assert.equal(h.coordinator.getSnapshot().homeChat?.chatIdShort, OTHER_HOME_CHAT.slice(0, 8))
       await waitFor(() => h.coordinator.getSnapshot().model?.id === 'model-b', { label: 'model refreshed' })
       assert.equal(h.coordinator.getSnapshot().model?.effort, 'low')
@@ -1546,7 +1636,7 @@ test('/clear sends conversationCommand clear, re-resolves the native session and
     // Unsupported by the agent -> refused without calling conversationCommand.
     h.fake.options.set('native-after-clear', defaultOptions({ conversationCommands: [] }))
     h.pushInbound('/clear')
-    await h.waitForReply('当前代理不支持 /clear')
+    await h.waitForReply('当前 Agent 不支持 /clear')
     assert.equal(callsOf(h, 'agentSession.conversationCommand').length, 1)
 
     // Argument rejected.
@@ -1771,16 +1861,11 @@ test('context tokens and the poll cursor survive a coordinator restart', async (
   })
 })
 
-test('direct actions: sendToOwner, selectBot busy checks, setModel, clear/compact, and not-logged-in send', async () => {
+test('direct actions: selectBot validation and busy checks', async () => {
   await withHarness(async (h) => {
-    const empty = await h.coordinator.sendToOwner('   ')
+    const empty = await h.coordinator.selectBot('   ')
     assert.equal(empty.ok, false)
-    assert.equal(empty.kind, 'send-empty')
-    const sent = await h.coordinator.sendToOwner('面板消息')
-    assert.equal(sent.ok, true)
-    assert.equal(sent.kind, 'send-ok')
-    assert.equal(h.sentTexts().at(-1), '面板消息')
-    assert.equal(h.sentMessages.at(-1)?.to_user_id, OWNER)
+    assert.equal(empty.kind, 'missing')
 
     const switched = await h.coordinator.selectBot(OTHER_BOT_ID)
     assert.equal(switched.ok, true)
@@ -1790,36 +1875,17 @@ test('direct actions: sendToOwner, selectBot busy checks, setModel, clear/compac
     assert.equal(missing.ok, false)
     assert.equal(missing.kind, 'missing')
 
-    const modelOk = await h.coordinator.setModel('model-a', 'low')
-    assert.equal(modelOk.ok, true)
-    assert.equal(h.coordinator.getSnapshot().model?.id, 'model-a')
-    assert.equal(h.coordinator.getSnapshot().model?.effort, 'low')
-
-    // selectBot/setModel refuse while a WeChat turn is active.
+    // selectBot refuses while a WeChat turn is active.
     h.pushInbound('占住')
     await waitFor(() => sendCalls(h)[0], { label: 'send' })
     const busySelect = await h.coordinator.selectBot(BOT_ID)
     assert.equal(busySelect.ok, false)
     assert.equal(busySelect.kind, 'busy')
-    const busyModel = await h.coordinator.setModel('model-b', 'high')
-    assert.equal(busyModel.ok, false)
-    assert.equal(busyModel.kind, 'busy')
     h.fake.completeTurn(OTHER_NATIVE_SID, ['回去了'])
     await h.waitForReply('回去了')
     await waitPendingCleared(h)
     await h.coordinator.stop()
   })
-
-  const fresh = await createHarness({ seed: false })
-  try {
-    await fresh.coordinator.start()
-    const result = await fresh.coordinator.sendToOwner('hi')
-    assert.equal(result.ok, false)
-    assert.equal(result.kind, 'send-not-logged-in')
-    await fresh.coordinator.stop()
-  } finally {
-    await fresh.close()
-  }
 })
 
 test('stop() aborts the long poll quickly and persists state', async () => {
@@ -3034,7 +3100,7 @@ test('switching Bot via /bot resets the mirror baseline and only mirrors new tur
   try {
     await waitMirrorCursor(h)
     bySession.set(OTHER_NATIVE_SID, desktopTurn(2, { userText: '旧英语问题', assistant: '旧英语回答', baseSeq: 10 }))
-    h.pushInbound('/bot 英语老师')
+    h.pushInbound('/bot 语言助手')
     await h.waitForReply('已切换到')
     await waitFor(async () => (await h.store.loadState()).mirror?.scope?.botId === OTHER_BOT_ID, {
       label: 'mirror scope switched'
@@ -3151,4 +3217,270 @@ test('mirror keeps the cursor when sending fails, backs off and retries until de
   } finally {
     await h.close()
   }
+})
+
+// ---------------------------------------------------------------------------
+// Cross-agent / model alignment
+// ---------------------------------------------------------------------------
+
+test('agent switch: the next WeChat turn re-resolves agent.show and uses the new native session', async () => {
+  await withHarness(async (h) => {
+    const switchedSid = 'native-switched-agent-5555'
+    const showsBefore = callsOf(h, 'agent.show').length
+    h.fake.nativeSidByChat.set(HOME_CHAT_ID, switchedSid)
+    h.fake.options.set(switchedSid, defaultOptions({ models: [], current: { model: 'model-new' } }))
+
+    h.pushInbound('换 Agent 后的提问')
+    await waitFor(() => sendCalls(h)[0], { label: 'send after agent switch' })
+    assert.equal(envelopeOf(sendCalls(h)[0]).sessionId, switchedSid)
+    assert.ok(callsOf(h, 'agent.show').length > showsBefore)
+
+    h.fake.completeTurn(switchedSid, ['换 Agent 后的回复'])
+    await h.waitForReply('换 Agent 后的回复')
+    await waitPendingCleared(h)
+    await waitFor(async () => (await h.store.loadState()).homeChat?.nativeSid === switchedSid, {
+      label: 'nativeSid persisted after switch'
+    })
+    await h.coordinator.stop()
+  })
+})
+
+test('session-not-found re-resolves agent.show and retries agentSession calls once for turns and /history', async () => {
+  await withHarness(async (h) => {
+    const retrySid = 'native-turn-retry-6666'
+    let failedOnce = false
+    h.fake.hooks.history = async (sessionId, params) => {
+      if (!failedOnce && sessionId === NATIVE_SID && params.limit === 1) {
+        failedOnce = true
+        h.fake.nativeSidByChat.set(HOME_CHAT_ID, retrySid)
+        throw Object.assign(new Error('session not found'), { code: 'agent_session_not_found' })
+      }
+      return undefined
+    }
+    h.pushInbound('会话失效后重试')
+    await waitFor(() => sendCalls(h)[0], { label: 'send after retry' })
+    assert.equal(envelopeOf(sendCalls(h)[0]).sessionId, retrySid)
+    h.fake.completeTurn(retrySid, ['重试一次成功'])
+    await h.waitForReply('重试一次成功')
+    await waitPendingCleared(h)
+    await waitFor(async () => (await h.store.loadState()).homeChat?.nativeSid === retrySid, {
+      label: 'retry nativeSid persisted'
+    })
+    await h.coordinator.stop()
+  })
+
+  await withHarness(async (h) => {
+    const retrySid = 'native-history-retry-7777'
+    const historyFresh = h.fake.historyFor(retrySid)
+    historyFresh.items.push(
+      historyTextItem('orca:user-history-old', 1, 'user', '旧问题') as unknown as JournalItem,
+      historyTextItem('orca:assistant-history-old', 2, 'assistant', '旧回答') as unknown as JournalItem
+    )
+    let failedOnce = false
+    h.fake.hooks.history = async (sessionId, params) => {
+      if (!failedOnce && sessionId === NATIVE_SID && params.limit === 60) {
+        failedOnce = true
+        h.fake.nativeSidByChat.set(HOME_CHAT_ID, retrySid)
+        throw Object.assign(new Error('unknown session'), { code: 'invalid_session' })
+      }
+      return undefined
+    }
+    h.pushInbound('/history')
+    const reply = await h.waitForReply('旧回答')
+    assert.match(reply, /— Home · 最近 2 条 —/)
+    assert.match(reply, /【你】旧问题/)
+    assert.match(reply, /【管家】旧回答/)
+    await waitFor(async () => (await h.store.loadState()).homeChat?.nativeSid === retrySid, {
+      label: 'history retry nativeSid persisted'
+    })
+    await h.coordinator.stop()
+  })
+})
+
+test('options edge cases (missing fields/models/efforts, unsupported commands, rejected options) stay readable', async () => {
+  await withHarness(async (h) => {
+    h.fake.options.set(NATIVE_SID, {
+      current: {},
+      models: [],
+      listedModelIds: [],
+      conversationCommands: [],
+      compactInstructions: false
+    })
+    h.pushInbound('/model')
+    await h.waitForReply('当前会话没有可切换的模型列表。')
+    h.pushInbound('/effort')
+    await h.waitForReply('无法确定当前模型，不能调整推理强度。')
+    h.pushInbound('/clear')
+    await h.waitForReply('当前 Agent 不支持 /clear。')
+    h.pushInbound('/compact')
+    await h.waitForReply('当前 Agent 不支持 /compact。')
+
+    // Partial options (no `efforts`, no `conversationCommands` beyond compact, instructions off).
+    h.fake.options.set(NATIVE_SID, {
+      current: { model: 'model-z' },
+      models: [{ id: 'model-z', label: 'Model Z' }],
+      conversationCommands: ['compact'],
+      compactInstructions: false
+    })
+    h.pushInbound('/model')
+    const menu = await h.waitForReply('当前模型：Model Z（model-z）')
+    assert.match(menu, /1\. Model Z（model-z） · 当前/)
+    h.pushInbound('/effort')
+    await h.waitForReply('无 effort 选项')
+    h.pushInbound('/effort high')
+    await h.waitForReply('不支持 effort「high」')
+    h.pushInbound('/compact 带说明')
+    await h.waitForReply('不支持附带说明')
+
+    // optionRejected refusal is preserved in a readable message (existing behavior, re-checked).
+    h.fake.hooks.setOption = () => ({
+      ok: false,
+      refusal: {
+        code: 'agent_session_operation_invalid',
+        details: { reason: 'optionRejected' },
+        message: 'this agent does not allow model switches'
+      }
+    })
+    h.pushInbound('/model model-z')
+    const rejected = await h.waitForReply('optionRejected')
+    assert.match(rejected, /切换模型失败/)
+    assert.match(rejected, /this agent does not allow model switches/)
+    await h.coordinator.stop()
+  })
+})
+
+test('mirror starts a fresh baseline when the Home Chat moves to a new native session', async () => {
+  const { h, bySession } = await createMirrorHarness()
+  try {
+    await waitMirrorCursor(h)
+    bySession.get(NATIVE_SID)!.push(...desktopTurn(1, { userText: '旧会话问题', assistant: '旧会话回答', baseSeq: 10 }))
+    await h.waitForReply('旧会话回答')
+    await waitFor(async () => (await h.store.loadState()).mirror?.cursor?.turnItemId === 'turn-1', {
+      label: 'old session mirrored'
+    })
+    const switchedSid = 'native-mirror-switched-8888'
+    bySession.set(
+      switchedSid,
+      desktopTurn(9, { userText: '新会话旧问题', assistant: '新会话旧回答', baseSeq: 100 })
+    )
+    h.fake.nativeSidByChat.set(HOME_CHAT_ID, switchedSid)
+    await waitFor(
+      async () => {
+        const state = await h.store.loadState()
+        return state.mirror?.scope?.nativeSid === switchedSid && state.mirror?.cursor?.turnItemId === 'turn-9'
+          ? state.mirror
+          : undefined
+      },
+      { label: 'mirror baseline moved to new native session', timeoutMs: 2000 }
+    )
+    await delay(40)
+    assert.deepEqual(h.sentTexts(), ['【你】旧会话问题', '旧会话回答'])
+
+    bySession.get(switchedSid)!.push(...desktopTurn(10, { userText: '新会话新问题', assistant: '新会话新回答', baseSeq: 200 }))
+    await h.waitForReply('新会话新回答')
+    assert.deepEqual(h.sentTexts(), [
+      '【你】旧会话问题',
+      '旧会话回答',
+      '【你】新会话新问题',
+      '新会话新回答'
+    ])
+  } finally {
+    await h.close()
+  }
+})
+
+test('antigravity-shaped journal: mirror and /history extract only text messages and skip reasoning/tool/diff/status', async () => {
+  const { h, bySession } = await createMirrorHarness()
+  try {
+    await waitMirrorCursor(h)
+    bySession.get(NATIVE_SID)!.push(
+      ...antigravityTurnItems(1, { userText: '桌面问题一', assistant: '造型助手回答一', baseSeq: 10 }).items,
+      ...antigravityTurnItems(2, {
+        userText: '桌面问题二',
+        assistant: '无 scope 回答二',
+        baseSeq: 30,
+        unscopedAssistant: true
+      }).items
+    )
+    await h.waitForReply('造型助手回答一')
+    await h.waitForReply('无 scope 回答二')
+    assert.deepEqual(h.sentTexts(), [
+      '【你】桌面问题一',
+      '造型助手回答一',
+      '【你】桌面问题二',
+      '无 scope 回答二'
+    ])
+    for (const text of h.sentTexts()) {
+      assert.ok(!text.includes('内部推理'))
+      assert.ok(!text.includes('工具调用'))
+      assert.ok(!text.includes('diff 不应出现'))
+      assert.ok(!text.includes('状态不应出现'))
+    }
+  } finally {
+    await h.close()
+  }
+
+  await withHarness(async (h) => {
+    const fixture = antigravityTurnItems(1, { userText: '历史问题', assistant: '历史造型回答', baseSeq: 10 })
+    h.fake.hooks.history = (sessionId, params) => {
+      if (sessionId !== NATIVE_SID || params.limit !== 60) return undefined
+      return historyWirePage(NATIVE_SID, fixture.items)
+    }
+    h.pushInbound('/history')
+    const reply = await h.waitForReply('历史造型回答')
+    assert.match(reply, /— Home · 最近 2 条 —/)
+    assert.match(reply, /【你】历史问题/)
+    assert.match(reply, /【管家】历史造型回答/)
+    assert.ok(!reply.includes('内部推理'))
+    assert.ok(!reply.includes('工具调用'))
+    assert.ok(!reply.includes('diff 不应出现'))
+    assert.ok(!reply.includes('状态不应出现'))
+    await h.coordinator.stop()
+  })
+})
+
+test('antigravity-shaped journal without submissions: turns associate by userItemId/text and assistant text extracts', async () => {
+  await withHarness(async (h) => {
+    let sentFixture:
+      | ReturnType<typeof antigravityTurnItems>
+      | undefined
+    h.fake.hooks.send = (params) => {
+      const envelope = params.envelope as Record<string, unknown>
+      const operationId = String(envelope.clientOperationId ?? '')
+      const body = params.body as { blocks?: Array<{ text?: string }> } | undefined
+      const text = body?.blocks?.map((block) => block.text ?? '').join('') ?? ''
+      const state = h.fake.historyFor(NATIVE_SID)
+      sentFixture = antigravityTurnItems(1, { userText: text, state: 'running', outcome: undefined, baseSeq: 10 })
+      sentFixture.turn.outcome = undefined
+      state.items.push(...(sentFixture.items as unknown as JournalItem[]))
+      state.latestTurn = { itemId: sentFixture.turnItemId, turn: sentFixture.turn as never }
+      state.working = true
+      return { ok: true, value: { clientMessageId: operationId } }
+    }
+
+    h.pushInbound('没有提交记录的一轮')
+    await waitFor(() => sendCalls(h)[0], { label: 'antigravity send' })
+    const state = h.fake.historyFor(NATIVE_SID)
+    assert.equal(state.submissions.length, 0)
+    assert.ok(sentFixture)
+    sentFixture.turn.state = 'completed'
+    sentFixture.turn.outcome = 'success'
+    state.items.push(
+      historyMessageItem('orca:assistant-demo-final', 20, 'assistant', [{ type: 'text', text: '无提交时的回答' }], {
+        turnScope: { kind: 'turn', turnItemId: sentFixture.turnItemId }
+      }) as unknown as JournalItem
+    )
+    state.working = false
+    state.fence += 1
+
+    await h.waitForReply('无提交时的回答')
+    await waitPendingCleared(h)
+    const saved = await h.store.loadState()
+    assert.ok(saved.wechatTurnItemIds?.includes(sentFixture.turnItemId))
+    for (const text of h.sentTexts()) {
+      assert.ok(!text.includes('内部推理'))
+      assert.ok(!text.includes('工具调用'))
+    }
+    await h.coordinator.stop()
+  })
 })

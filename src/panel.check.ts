@@ -71,16 +71,9 @@ const snapshots = {
     ...loggedInBase,
     mirror: { enabled: false }
   }),
-  desktopBusy: snapshot({
+  homeChatClosed: snapshot({
     ...loggedInBase,
-    model: {
-      id: 'claude-opus',
-      label: 'Claude Opus',
-      effort: 'max',
-      compactInstructions: false,
-      models: loggedInBase.model!.models
-    },
-    activity: { working: true, queued: 2, awaitingUser: false }
+    homeChat: { chatIdShort: 'a1b2c3d4', title: 'Home', state: 'closed' }
   }),
   expired: snapshot({
     login: { state: 'expired' },
@@ -113,7 +106,7 @@ export default defineCheck({
   'qr-wait': scenario(snapshots.qrWait, 'zh-CN'),
   'online-idle': scenario(snapshots.onlineIdle, 'zh-CN'),
   'mirror-off': scenario(snapshots.mirrorOff, 'zh-CN'),
-  'desktop-busy': scenario(snapshots.desktopBusy, 'zh-CN'),
+  'home-chat-closed': scenario(snapshots.homeChatClosed, 'zh-CN'),
   expired: scenario(snapshots.expired, 'en'),
   'runtime-unreachable': scenario(snapshots.runtimeUnreachable, 'zh-CN')
 })

@@ -7,10 +7,8 @@ import type { ActionResultKind, ActionResultV2, BridgeSnapshot, BridgeSnapshotV2
 const DATA_DIR = 'C:\\Users\\demo\\AppData\\Local\\orca-wechat-bridge'
 const DATA_DIR_LABEL = '%LOCALAPPDATA%\\orca-wechat-bridge'
 const DEMO_QR = 'https://example.com/wechat-login?token=demo-qr-not-a-real-credential'
-const CONTEXT_TITLE_ZH = '上下文操作'
-const CONTEXT_TITLE_EN = 'Context actions'
-const MESSAGE_LABEL_ZH = '消息内容'
-const MESSAGE_LABEL_EN = 'Message'
+const MORE_TITLE_ZH = '更多操作'
+const MORE_TITLE_EN = 'More actions'
 const COMPACT_LABEL_ZH = '压缩说明（可选）'
 
 function baseSnapshot(overrides: Partial<BridgeSnapshotV2> = {}): BridgeSnapshot {
@@ -69,15 +67,6 @@ function action(
   }
 }
 
-type KvItem = { label?: string; value?: unknown }
-
-function keyValueItems(view: TestPanel): Array<{ label?: string; items: KvItem[] }> {
-  return view.findAll({ type: 'KeyValue' }).map((element) => {
-    const props = element.props as { label?: string; items?: KvItem[] }
-    return { label: props.label, items: props.items ?? [] }
-  })
-}
-
 // TestElement.text folds whitespace, so the half-block QR (whose rows and quiet zone are
 // significant) is read from the raw tree instead.
 function rawQrCode(view: TestPanel): string {
@@ -103,15 +92,6 @@ function invertHalfBlocks(line: string): string {
   let out = ''
   for (const char of line) out += pairs[char] ?? char
   return out
-}
-
-function kvValue(view: TestPanel, itemLabel: string): unknown {
-  for (const group of keyValueItems(view)) {
-    for (const item of group.items) {
-      if (item.label === itemLabel) return item.value
-    }
-  }
-  return undefined
 }
 
 function hostFor(
@@ -152,7 +132,7 @@ test('logged out: shows the login entry and never requests a QR automatically', 
   assert.deepEqual(view.errors, [])
   assert.equal(startedLogin, false)
   // The login card is the only content while signed out.
-  assert.equal(view.find({ type: 'Button', text: '发送' }), null)
+  assert.equal(view.find({ type: 'Textarea' }), null)
   assert.equal(view.find({ label: 'Bot' }), null)
 
   await view.press({ type: 'Button', text: '登录微信' })
@@ -421,21 +401,13 @@ test('sign-in error and login-expired states show raw errors and a re-login entr
   await en.unmount()
 })
 
-test('logged in: account is masked, Bot/Home Chat/model/activity render, context is folded', async () => {
+test('logged in: only connection status, bound Bot, More actions and low-key logout render', async () => {
   const snapshot = loggedInSnapshot()
   const host = hostFor(snapshot)
   const view = await mount(panel, { host })
 
-  assert.ok(view.find({ type: 'Badge', text: '已登录' }))
-  assert.ok(view.find({ type: 'Card', label: '微信登录' }))
-  assert.ok(view.find({ text: '账号' }))
-  assert.ok(view.find({ text: 'demo…@im.bot' }))
-  assert.ok(view.find({ text: '主人' }))
-  assert.ok(view.find({ text: '…1234@im.wechat' }))
-  assert.ok(view.find({ text: '登录时间' }))
-  assert.ok(view.find({ text: /2026-01-02 \d\d:\d\d/ }))
-
-  assert.ok(view.find({ type: 'Card', label: 'Bot 与 Home Chat' }))
+  assert.ok(view.find({ type: 'Badge', text: '已连接' }))
+  assert.ok(view.find({ type: 'Card', label: '绑定的 Bot' }))
   const botSelect = view.find({ type: 'Select', label: 'Bot' })
   assert.ok(botSelect)
   assert.equal(view.valueOf({ label: 'Bot' }), 'bot-1')
@@ -443,23 +415,29 @@ test('logged in: account is masked, Bot/Home Chat/model/activity render, context
     (botSelect.props.options as Array<{ value: string; label: string }>).map((option) => option.label),
     ['管家 · claude', '写作助手 · codex（已暂停）']
   )
-  assert.ok(view.find({ text: '只选择已有 Bot，不会新建 Bot 或会话。' }))
-  assert.ok(keyValueItems(view).some((group) => group.label === '当前 Home Chat'))
-  assert.equal(kvValue(view, '标题'), 'Home')
-  assert.equal(kvValue(view, '短 id'), 'a1b2c3d4')
-  assert.equal(kvValue(view, '状态'), '已打开')
-  assert.ok(view.find({ text: '微信与桌面共享这个 Home Chat。' }))
-  assert.equal(view.valueOf({ label: '模型' }), 'claude-sonnet')
-  assert.equal(view.valueOf({ label: '推理强度' }), 'high')
-  assert.ok(view.find({ type: 'Button', text: '应用' }))
-  assert.ok(view.find({ type: 'Badge', text: '空闲' }))
 
-  // Context actions are folded away until opened.
-  const context = view.find({ type: 'Collapsible', label: CONTEXT_TITLE_ZH })
-  assert.ok(context)
+  // Slim panel: no account/owner/time, Home Chat details, model controls, activity or send box.
+  for (const hidden of ['账号', '主人', '登录时间', '当前 Home Chat', '短 id', '模型', '推理强度', '应用', '活动状态', '同步桌面聊天到微信']) {
+    assert.equal(view.find({ text: hidden }), null, `should not show ${hidden}`)
+  }
+  assert.equal(view.find({ text: /demo…@im\.bot|…1234@im\.wechat/ }), null)
+  assert.equal(view.find({ text: '只选择已有 Bot，不会新建 Bot 或会话。' }), null)
+  assert.equal(view.find({ text: '微信与桌面共享这个 Home Chat。' }), null)
+  assert.equal(view.find({ text: /2026-01-02/ }), null)
+  assert.equal(view.find({ type: 'Textarea' }), null)
+  assert.equal(view.find({ type: 'Button', text: '发送' }), null)
+  assert.equal(view.find({ type: 'Card', label: '给微信发消息' }), null)
+  assert.equal(view.find({ type: 'Button', text: '退出登录' })?.disabled, false)
+  assert.equal(view.find({ text: /退出会停止接收微信消息/ }), null)
+
+  // More actions is folded by default; mirror and context actions live inside.
+  const more = view.find({ type: 'Collapsible', label: MORE_TITLE_ZH })
+  assert.ok(more)
+  assert.equal(view.find({ type: 'Switch', label: '同步桌面聊天到微信' }), null)
   assert.equal(view.find({ type: 'Button', text: '压缩上下文（/compact）' }), null)
   assert.equal(view.find({ type: 'Button', text: '清空上下文（/clear）' }), null)
-  await view.toggle(context)
+  await view.toggle(more)
+  assert.ok(view.find({ type: 'Switch', label: '同步桌面聊天到微信' }))
   assert.ok(view.find({ type: 'Button', text: '压缩上下文（/compact）' }))
   assert.ok(view.find({ type: 'Button', text: '清空上下文（/clear）' }))
   assert.ok(view.find({ text: '会清空与桌面共享的 Home Chat 上下文。' }))
@@ -484,15 +462,15 @@ test('language toggle and refresh: updates the UI and persists settings.language
   const view = await mount(panel, { host })
   assert.ok(view.find({ text: '微信连接器' }))
   assert.equal(refreshCalls, 1)
-  assert.equal(view.valueOf({ label: '模型' }), 'claude-sonnet')
+  assert.equal(view.find({ label: '模型' }), null)
 
   await view.press({ type: 'Button', text: 'EN' })
   await view.settled()
   assert.ok(view.find({ text: 'WeChat Bridge' }))
-  assert.ok(view.find({ type: 'Badge', text: 'Signed in' }))
-  assert.ok(view.find({ type: 'Card', label: 'Bot & Home Chat' }))
+  assert.ok(view.find({ type: 'Badge', text: 'Connected' }))
+  assert.ok(view.find({ type: 'Card', label: 'Bound Bot' }))
   assert.equal(host.data().settings.language, 'en')
-  assert.ok(view.find({ type: 'Collapsible', label: CONTEXT_TITLE_EN }))
+  assert.ok(view.find({ type: 'Collapsible', label: MORE_TITLE_EN }))
   assert.ok(refreshCalls >= 2)
 
   const before = refreshCalls
@@ -507,33 +485,23 @@ test('language toggle and refresh: updates the UI and persists settings.language
   await view.unmount()
 })
 
-test('Bot selection and model apply send requests and show localized results', async () => {
+test('Bot selection sends wechat.selectBot and no model controls exist', async () => {
   const initial = loggedInSnapshot()
   const afterBot = loggedInSnapshot({
     selectedBot: { id: 'bot-2', name: '写作助手', agent: 'codex' },
     homeChat: { chatIdShort: 'ffffffff', title: 'Home', state: 'ok' }
   })
-  const afterModel = loggedInSnapshot({
-    selectedBot: { id: 'bot-2', name: '写作助手', agent: 'codex' },
-    homeChat: { chatIdShort: 'ffffffff', title: 'Home', state: 'ok' },
-    model: {
-      id: 'claude-opus',
-      label: 'Claude Opus',
-      effort: 'max',
-      compactInstructions: true,
-      models: initial.model!.models
-    }
-  })
   const seen: Record<string, unknown> = {}
+  let modelCalls = 0
   const host = hostFor(initial, {
     extras: {
       'wechat.selectBot': (input: { botId: string }) => {
         seen.selectBot = input
         return action(afterBot, { kind: 'select-bot-ok' })
       },
-      'wechat.setModel': (input: { model: string; effort?: string }) => {
-        seen.setModel = input
-        return action(afterModel, { kind: 'set-model-ok' })
+      'wechat.setModel': () => {
+        modelCalls += 1
+        return action(afterBot, { kind: 'set-model-ok' })
       }
     }
   })
@@ -543,24 +511,18 @@ test('Bot selection and model apply send requests and show localized results', a
   assert.deepEqual(seen.selectBot, { botId: 'bot-2' })
   assert.ok(view.find({ text: '已切换到 写作助手（codex） · Home Chat「Home」。' }))
   assert.equal(view.valueOf({ label: 'Bot' }), 'bot-2')
-  assert.equal(kvValue(view, '短 id'), 'ffffffff')
-  assert.equal(kvValue(view, 'Bot'), '写作助手 · codex')
-
-  await view.select({ label: '模型' }, 'claude-opus')
-  assert.equal(view.valueOf({ label: '推理强度' }), 'high')
-  await view.select({ label: '推理强度' }, 'max')
-  await view.press({ type: 'Button', text: '应用' })
-  assert.deepEqual(seen.setModel, { model: 'claude-opus', effort: 'max' })
-  assert.ok(view.find({ text: '已切换模型为 Claude Opus · effort max。' }))
-  assert.equal(view.valueOf({ label: '模型' }), 'claude-opus')
-  assert.equal(view.valueOf({ label: '推理强度' }), 'max')
+  assert.equal(view.find({ label: '模型' }), null)
+  assert.equal(view.find({ label: '推理强度' }), null)
+  assert.equal(view.find({ type: 'Button', text: '应用' }), null)
+  assert.equal(view.find({ text: '短 id' }), null)
+  assert.equal(modelCalls, 0)
 
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])
   await view.unmount()
 })
 
-test('desktop mirror toggle sends wechat.setMirror and shows a localized result', async () => {
+test('desktop mirror toggle lives in More actions and sends wechat.setMirror', async () => {
   const initial = loggedInSnapshot({ mirror: { enabled: true } })
   const offSnapshot = loggedInSnapshot({ mirror: { enabled: false } })
   const seen: unknown[] = []
@@ -573,6 +535,7 @@ test('desktop mirror toggle sends wechat.setMirror and shows a localized result'
     }
   })
   const view = await mount(panel, { host })
+  await view.toggle(view.find({ type: 'Collapsible', label: MORE_TITLE_ZH })!)
   assert.ok(view.find({ type: 'Switch', label: '同步桌面聊天到微信' }))
   assert.ok(view.find({ text: '只镜像之后的新消息（最终文本）；不回放旧历史，旧内容可发送 /history 查看。' }))
   await view.toggle({ label: '同步桌面聊天到微信' })
@@ -584,50 +547,24 @@ test('desktop mirror toggle sends wechat.setMirror and shows a localized result'
   await view.unmount()
 })
 
-test('send message: empty, success, host error and language switch preserve raw error text', async () => {
+test('send-to-WeChat box is removed from the panel', async () => {
   const snapshot = loggedInSnapshot()
-  const seen: Array<{ text: string }> = []
-  let fail = false
   const host = hostFor(snapshot, {
     extras: {
-      'wechat.send': (input: { text: string }) => {
-        seen.push(input)
-        if (fail) {
-          return action(snapshot, {
-            ok: false,
-            kind: 'send-failed',
-            error: 'iLink error: rate limited'
-          })
-        }
-        return action(snapshot, { kind: 'send-ok' })
+      'wechat.send': () => {
+        throw new Error('wechat.send must not be requested by the panel')
       }
     }
   })
   const view = await mount(panel, { host })
-
-  await view.type({ label: MESSAGE_LABEL_ZH }, '   ', { submit: true })
-  assert.ok(view.find({ text: '消息不能为空。' }))
-  assert.equal(seen.length, 0)
-
-  await view.type({ label: MESSAGE_LABEL_ZH }, 'hello from panel')
-  await view.press({ type: 'Button', text: '发送' })
-  assert.deepEqual(seen, [{ text: 'hello from panel' }])
-  assert.ok(view.find({ text: '已发送到微信。' }))
-  assert.equal(view.valueOf({ label: MESSAGE_LABEL_ZH }), '')
-
-  fail = true
-  await view.type({ label: MESSAGE_LABEL_ZH }, 'draft stays')
-  await view.press({ type: 'Button', text: '发送' })
-  assert.ok(view.find({ text: /发送到微信失败：iLink error: rate limited/ }))
-  assert.equal(view.valueOf({ label: MESSAGE_LABEL_ZH }), 'draft stays')
-
-  // Switching language re-renders the notice; the raw host error is not translated.
-  await view.press({ type: 'Button', text: 'EN' })
-  await view.settled()
-  assert.ok(view.find({ text: /Sending to WeChat failed: iLink error: rate limited/ }))
-  assert.ok(view.find({ type: 'Card', label: 'Message WeChat' }))
-  assert.equal(view.valueOf({ label: MESSAGE_LABEL_EN }), 'draft stays')
-
+  assert.equal(view.find({ type: 'Card', label: '给微信发消息' }), null)
+  assert.equal(view.find({ type: 'Textarea' }), null)
+  assert.equal(view.find({ label: '消息内容' }), null)
+  assert.equal(view.find({ type: 'Button', text: '发送' }), null)
+  await view.toggle(view.find({ type: 'Collapsible', label: MORE_TITLE_ZH })!)
+  assert.equal(view.find({ label: '消息内容' }), null)
+  assert.equal(view.find({ type: 'Button', text: '发送' }), null)
+  assert.ok(view.find({ label: COMPACT_LABEL_ZH }))
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])
   await view.unmount()
@@ -637,7 +574,7 @@ test('timeouts and thrown request errors surface as readable notices', async () 
   const snapshot = loggedInSnapshot()
   const host = hostFor(snapshot, {
     extras: {
-      'wechat.send': () => {
+      'wechat.selectBot': () => {
         throw hostError('timeout', 'request timed out')
       },
       'wechat.clear': () => {
@@ -646,11 +583,10 @@ test('timeouts and thrown request errors surface as readable notices', async () 
     }
   })
   const view = await mount(panel, { host })
-  await view.type({ label: MESSAGE_LABEL_ZH }, 'hi')
-  await view.press({ type: 'Button', text: '发送' })
+  await view.select({ label: 'Bot' }, 'bot-2')
   assert.ok(view.find({ text: '操作超时，请稍后重试。' }))
 
-  await view.toggle(view.find({ type: 'Collapsible', label: CONTEXT_TITLE_ZH })!)
+  await view.toggle(view.find({ type: 'Collapsible', label: MORE_TITLE_ZH })!)
   await view.press({ type: 'Button', text: '清空上下文（/clear）' })
   await view.press({ type: 'Button', text: '确认清空' })
   assert.ok(view.find({ text: '操作失败：boom' }))
@@ -697,7 +633,7 @@ test('two-step confirmations guard logout and clear', async () => {
 
   // Re-login for the clear two-step flow.
   await view.post('wechat.state', { snapshot })
-  await view.toggle(view.find({ type: 'Collapsible', label: CONTEXT_TITLE_ZH })!)
+  await view.toggle(view.find({ type: 'Collapsible', label: MORE_TITLE_ZH })!)
   await view.press({ type: 'Button', text: '清空上下文（/clear）' })
   assert.deepEqual(seen, ['logout'])
   assert.ok(view.find({ type: 'Button', text: '确认清空' }))
@@ -734,7 +670,7 @@ test('compact: optional instructions respect compactInstructions and running res
     }
   })
   const view = await mount(panel, { host })
-  await view.toggle(view.find({ type: 'Collapsible', label: CONTEXT_TITLE_ZH })!)
+  await view.toggle(view.find({ type: 'Collapsible', label: MORE_TITLE_ZH })!)
   await view.type({ label: COMPACT_LABEL_ZH }, 'keep the deployment notes')
   await view.press({ type: 'Button', text: '压缩上下文（/compact）' })
   assert.equal(JSON.stringify(seen), JSON.stringify([{ instructions: 'keep the deployment notes' }]))
@@ -744,14 +680,9 @@ test('compact: optional instructions respect compactInstructions and running res
   assert.ok(view.find({ text: '已压缩与桌面共享的 Home Chat 上下文。' }))
   await view.unmount()
 
-  // When the agent does not support instructions, the field is disabled with a hint.
+  // When the agent does not accept compaction instructions, the field is disabled with a hint.
   const noInstructions = loggedInSnapshot({
-    model: {
-      id: 'claude-sonnet',
-      label: 'Claude Sonnet',
-      effort: 'high',
-      models: [{ id: 'claude-sonnet', label: 'Claude Sonnet', efforts: ['low', 'high'] }]
-    }
+    model: { id: 'model-z', label: 'Model Z', models: [] }
   })
   const plainHost = hostFor(noInstructions, {
     extras: {
@@ -762,7 +693,7 @@ test('compact: optional instructions respect compactInstructions and running res
     }
   })
   const plain = await mount(panel, { host: plainHost })
-  await plain.toggle(plain.find({ type: 'Collapsible', label: CONTEXT_TITLE_ZH })!)
+  await plain.toggle(plain.find({ type: 'Collapsible', label: MORE_TITLE_ZH })!)
   assert.equal(plain.find({ label: COMPACT_LABEL_ZH })?.disabled, true)
   assert.ok(plain.find({ text: '当前 Agent 不支持附带压缩说明，将直接执行 /compact。' }))
   await plain.press({ type: 'Button', text: '压缩上下文（/compact）' })
@@ -771,7 +702,7 @@ test('compact: optional instructions respect compactInstructions and running res
   await plain.unmount()
 })
 
-test('push updates: reconnecting, runtime unreachable, desktop busy and error guidance', async () => {
+test('push updates: connection badge, runtime unreachable and Bot/Home Chat anomalies', async () => {
   const snapshot = loggedInSnapshot()
   const host = hostFor(snapshot)
   const view = await mount(panel, { host })
@@ -786,26 +717,14 @@ test('push updates: reconnecting, runtime unreachable, desktop busy and error gu
       }
     })
   })
-  assert.ok(view.find({ type: 'Badge', text: '连接中断（重连中）' }))
+  assert.ok(view.find({ type: 'Badge', text: '连接中断' }))
   assert.ok(view.find({ type: 'Callout', label: '连接中断，正在重连…' }))
   assert.ok(view.find({ text: /已连续失败 3 次/ }))
   assert.ok(view.find({ text: /下次重试：\d\d:\d\d:\d\d/ }))
   assert.ok(view.find({ text: /dial tcp: i\/o timeout/ }))
 
-  await view.post('wechat.state', {
-    snapshot: loggedInSnapshot({
-      activity: { working: true, queued: 2, awaitingUser: false }
-    })
-  })
-  assert.ok(view.find({ type: 'Badge', text: '执行中 · 排队中（2）' }))
-  assert.ok(view.find({ type: 'Badge', text: '已登录' }))
-
-  await view.post('wechat.state', {
-    snapshot: loggedInSnapshot({
-      activity: { working: true, queued: 0, awaitingUser: true }
-    })
-  })
-  assert.ok(view.find({ type: 'Badge', text: '等待你在电脑上确认' }))
+  await view.post('wechat.state', { snapshot: loggedInSnapshot() })
+  assert.ok(view.find({ type: 'Badge', text: '已连接' }))
 
   await view.post('wechat.state', {
     snapshot: loggedInSnapshot({
@@ -822,7 +741,7 @@ test('push updates: reconnecting, runtime unreachable, desktop busy and error gu
 
   await view.post('wechat.state', {
     snapshot: loggedInSnapshot({
-      bots: [{ id: 'bot-9', name: '新 Bot', agent: 'claude', hasHomeChat: true }],
+      bots: [{ id: 'bot-demo', name: '示例 Bot', agent: 'claude', hasHomeChat: true }],
       selectedBot: { id: 'bot-gone', name: '旧 Bot', agent: 'claude' },
       homeChat: { chatIdShort: 'deadbeef', title: 'Home', state: 'missing' }
     })
@@ -830,6 +749,14 @@ test('push updates: reconnecting, runtime unreachable, desktop busy and error gu
   assert.ok(view.find({ type: 'Callout', label: '所选 Bot 已不在本机' }))
   assert.ok(view.find({ type: 'Callout', label: 'Home Chat 不存在' }))
   assert.ok(view.find({ text: /连接器不会新建会话/ }))
+
+  await view.post('wechat.state', {
+    snapshot: loggedInSnapshot({
+      homeChat: { chatIdShort: 'a1b2c3d4', title: 'Home', state: 'closed' }
+    })
+  })
+  assert.ok(view.find({ type: 'Callout', label: 'Home Chat 已关闭' }))
+  assert.ok(view.find({ text: /发送微信消息或切换 Bot 时会尝试自动打开/ }))
 
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])

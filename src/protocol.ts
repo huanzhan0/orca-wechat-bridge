@@ -90,7 +90,7 @@ export interface BridgeActivityView {
   awaitingUser: boolean
 }
 
-export type BridgeBusyAction = 'login' | 'send' | 'setModel' | 'compact' | 'clear' | null
+export type BridgeBusyAction = 'login' | 'setModel' | 'compact' | 'clear' | null
 
 export interface BridgeMirrorView {
   enabled: boolean
@@ -124,10 +124,6 @@ export type ActionResultKind =
   | 'home_chat'
   | 'runtime_unavailable'
   | 'fence'
-  | 'send-ok'
-  | 'send-empty'
-  | 'send-not-logged-in'
-  | 'send-failed'
   | 'select-bot-ok'
   | 'set-model-ok'
   | 'mirror-ok'
@@ -179,7 +175,7 @@ declare module 'orca' {
   interface PluginRequests {
     /** Last snapshot without re-probing Orca or iLink. */
     'wechat.state': { output: { snapshot: BridgeSnapshot } }
-    /** Re-reads login / Bot / model / activity state. `uiLang` drives the status bar under `auto`. */
+    /** Re-reads login / Bot / Home Chat / activity state. `uiLang` drives the status bar under `auto`. */
     'wechat.refresh': {
       input: { uiLang?: UiLanguage } | undefined
       output: { snapshot: BridgeSnapshot }
@@ -199,12 +195,8 @@ declare module 'orca' {
     'wechat.importLegacy': { output: ActionResultV2 }
     /** Selects an existing local Bot and resolves its Home Chat. */
     'wechat.selectBot': { input: { botId: string }; output: ActionResultV2 }
-    /** Switches the Home Chat model (and optional effort) via `agentSession.setOption`. */
-    'wechat.setModel': { input: { model: string; effort?: string }; output: ActionResultV2 }
     /** Enables or disables mirroring desktop Home Chat turns to WeChat (re-enabling starts a fresh baseline). */
     'wechat.setMirror': { input: { enabled: boolean }; output: ActionResultV2 }
-    /** Sends a plain text message to the bound owner's WeChat (does not wait for a Bot reply). */
-    'wechat.send': { input: { text: string }; output: ActionResultV2 }
     /** Runs `/compact` in the background; returns `compact-running` when it outlives the wait. */
     'wechat.compact': { input: { instructions?: string } | undefined; output: ActionResultV2 }
     /** Runs `/clear` on the shared Home Chat in the background. */
