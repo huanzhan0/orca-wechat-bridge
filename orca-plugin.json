@@ -43,19 +43,10 @@
       },
       {
         "key": "dataDir",
-        "title": "Bridge data directory",
-        "description": "Data directory of the orca-im-bridge WeChat channel (contains state/ and logs/). Leave empty to use %LOCALAPPDATA%\\orca-im-bridge\\bot\\weixin.",
+        "title": "WeChat bridge data directory",
+        "description": "Data directory of the Orca-native WeChat bridge (state.json, credentials, cached media and login-qr.png). Leave empty to use %LOCALAPPDATA%\\orca-wechat-bridge.",
         "type": "string",
         "default": ""
-      },
-      {
-        "key": "pollSeconds",
-        "title": "Polling interval (seconds)",
-        "description": "How often the worker reads the daemon status in the background and updates the status bar item. Set to 0 to disable polling.",
-        "type": "integer",
-        "default": 10,
-        "minimum": 0,
-        "maximum": 300
       }
     ],
     "statusBarItems": [

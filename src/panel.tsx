@@ -1,74 +1,90 @@
 // The sidebar panel (components UI). No build step: Orca strips the types and compiles the JSX
 // when the panel loads. State lives in atoms; the worker answers plugin.request and pushes
-// `wechat.state` posts. Every piece of copy comes from src/i18n.ts, so the language toggle in
-// the header re-renders the whole panel immediately. The layout is deliberately compact: a
-// two-column status grid, a one-line health check when all is well, and the technical details
-// folded away.
+// `wechat.state` posts (throttled, on change). All copy comes from src/i18n.ts so the language
+// toggle re-renders the whole panel immediately. Layout: header, notice, login (QR / account),
+// Bot & Home Chat, message box, and folded context actions.
 import {
   atom,
   Badge,
   Box,
   Button,
   Callout,
+  Card,
+  Code,
   Collapsible,
   env,
-  Grid,
   Heading,
   IconButton,
-  Input,
   KeyValue,
   plugin,
   read,
   Row,
-  Separator,
+  Select,
   set,
   settings,
   Spinner,
   Stack,
   Text,
+  Textarea,
   type PanelContext
 } from 'orca'
 import {
   actionResultText,
-  diagnosticsErrorText,
+  actionResultTone,
+  activityView,
+  badgeView,
+  botOptionLabel,
+  homeChatStateView,
   normalizeLanguageSetting,
   noticeTitle,
-  offlineText,
-  offlineTitle,
-  problemText,
   resolveUiLanguage,
-  sessionStateText,
-  uiStrings
+  uiStrings,
+  type UiStrings
 } from './i18n'
-import type { LanguageSetting, UiLanguage, WeChatActionResult, WeChatSnapshot } from './protocol'
-
-type Tone = 'neutral' | 'accent' | 'success' | 'warning' | 'danger'
+import type {
+  ActionResultKind,
+  ActionResultV2,
+  BridgeSnapshot,
+  BridgeSnapshotV2,
+  LanguageSetting,
+  NoticeTone,
+  UiLanguage
+} from './protocol'
+import { QrCodeView } from './panel-qr'
 
 /** Last snapshot the worker reported; null until the first answer. */
-const snapshotAtom = atom<WeChatSnapshot | null>(null)
-const busyAtom = atom(false)
+const snapshotAtom = atom<BridgeSnapshot | null>(null)
+/** Which foreground request is in flight (action key); null when idle. */
+const busyAtom = atom<string | null>(null)
 /** The persisted `language` setting: auto / zh-CN / en. */
 const languageAtom = atom<LanguageSetting>('auto')
 const noticeAtom = atom<Notice | null>(null)
 /** Draft inputs are kept in memory only, never persisted to storage. */
 const messageAtom = atom('')
-const modelAtom = atom('')
 const compactAtom = atom('')
+const modelDraftAtom = atom<string | null>(null)
+const effortDraftAtom = atom<string | null>(null)
+const logoutConfirmAtom = atom(false)
+const clearConfirmAtom = atom(false)
+/** The UI language the worker was last told about; avoids redundant refreshes. */
+const lastReportedLangAtom = atom<UiLanguage | null>(null)
+/** `at` of the last background result already folded into the notice area. */
+const lastSeenResultAtAtom = atom<number | null>(null)
 
-type NoticeKey =
-  | 'send-empty'
-  | 'model-empty'
-  | 'refresh-failed'
-  | 'action-failed'
-  | 'timeout'
-  | 'language-failed'
+type NoticeKey = 'refresh-failed' | 'action-failed' | 'timeout' | 'language-failed' | 'send-empty'
+
+type ResultNotice = {
+  ok: boolean
+  kind: ActionResultKind
+  message: string
+  error?: string
+  detail?: string
+  snapshot: BridgeSnapshot
+}
 
 type Notice =
-  | { tone: 'success' | 'danger' | 'warning'; kind: 'result'; result: WeChatActionResult }
-  | { tone: 'success' | 'danger' | 'warning'; kind: 'message'; messageKey: NoticeKey; detail?: string }
-
-/** The UI language the worker was last told about; avoids redundant refreshes. */
-let lastReportedUiLang: UiLanguage | undefined
+  | { tone: NoticeTone; type: 'result'; result: ResultNotice }
+  | { tone: NoticeTone; type: 'local'; key: NoticeKey; detail?: string }
 
 function hostLocale(): string {
   try {
@@ -96,15 +112,11 @@ function errorDetail(err: unknown): string {
   return String(err)
 }
 
-function noticeText(lang: UiLanguage, notice: Notice): string {
-  if (notice.kind === 'result') return actionResultText(lang, notice.result)
+function noticeText(lang: UiLanguage, notice: Notice, snapshot: BridgeSnapshot | null): string {
   const t = uiStrings(lang)
+  if (notice.type === 'result') return actionResultText(lang, notice.result)
   const detail = notice.detail || t.unknownError
-  switch (notice.messageKey) {
-    case 'send-empty':
-      return t.sendEmpty
-    case 'model-empty':
-      return t.modelEmpty
+  switch (notice.key) {
     case 'refresh-failed':
       return `${t.refreshFailedPrefix}${detail}`
     case 'action-failed':
@@ -113,6 +125,46 @@ function noticeText(lang: UiLanguage, notice: Notice): string {
       return t.timeoutMessage
     case 'language-failed':
       return `${t.languageFailedPrefix}${detail}`
+    case 'send-empty':
+      return t.sendEmpty
+  }
+}
+
+function setNoticeError(err: unknown): void {
+  set(
+    noticeAtom,
+    isTimeout(err)
+      ? { tone: 'danger', type: 'local', key: 'timeout' }
+      : { tone: 'danger', type: 'local', key: 'action-failed', detail: errorDetail(err) }
+  )
+}
+
+/** Folds a snapshot into the panel state and surfaces new background results. */
+function acceptSnapshot(snap: BridgeSnapshot, showBackgroundResult: boolean): void {
+  const previous = read(snapshotAtom)
+  set(snapshotAtom, snap)
+  const last = snap.lastResult
+  const seen = read(lastSeenResultAtAtom)
+  if (seen === null) {
+    set(lastSeenResultAtAtom, last ? last.at : 0)
+  } else if (last && last.at !== seen) {
+    set(lastSeenResultAtAtom, last.at)
+    if (showBackgroundResult) {
+      set(noticeAtom, {
+        tone: actionResultTone({ ok: last.ok, kind: last.kind }),
+        type: 'result',
+        result: { ...last, snapshot: snap }
+      })
+    }
+  }
+  if (previous && previous.selectedBot?.id !== snap.selectedBot?.id) {
+    set(modelDraftAtom, null)
+    set(effortDraftAtom, null)
+    set(clearConfirmAtom, false)
+  }
+  if (snap.login.state !== 'logged_in') {
+    set(logoutConfirmAtom, false)
+    set(clearConfirmAtom, false)
   }
 }
 
@@ -126,39 +178,39 @@ async function loadLanguage(): Promise<void> {
   set(languageAtom, next)
 }
 
-async function refreshAll(): Promise<void> {
+async function refreshAll(initial = false): Promise<void> {
   if (read(busyAtom)) return
-  set(busyAtom, true)
+  set(busyAtom, 'refresh')
   try {
     for (let attempt = 0; attempt < 2; attempt++) {
       const uiLang = currentUiLang()
-      const answer = await plugin.request('wechat.refresh', { uiLang }, { timeoutMs: 60000 })
-      lastReportedUiLang = uiLang
-      set(snapshotAtom, answer.snapshot)
+      const answer = await plugin.request('wechat.refresh', { uiLang }, { timeoutMs: 60_000 })
+      set(lastReportedLangAtom, uiLang)
+      acceptSnapshot(answer.snapshot, true)
       if (currentUiLang() === uiLang) break
     }
+    void initial
   } catch (err) {
     set(
       noticeAtom,
       isTimeout(err)
-        ? { tone: 'danger', kind: 'message', messageKey: 'timeout' }
-        : { tone: 'danger', kind: 'message', messageKey: 'refresh-failed', detail: errorDetail(err) }
+        ? { tone: 'danger', type: 'local', key: 'timeout' }
+        : { tone: 'danger', type: 'local', key: 'refresh-failed', detail: errorDetail(err) }
     )
   } finally {
-    set(busyAtom, false)
+    set(busyAtom, null)
   }
 }
 
 /** Tells the worker the resolved UI language when it changed (mainly for `auto` + status bar). */
 function reportUiLanguage(): void {
-  if (currentUiLang() === lastReportedUiLang) return
+  if (currentUiLang() === read(lastReportedLangAtom)) return
   void refreshAll()
 }
 
 async function chooseLanguage(next: UiLanguage): Promise<void> {
   if (next === currentUiLang()) return
   const previous = read(languageAtom)
-  // Apply immediately; persistence follows.
   set(languageAtom, next)
   try {
     await settings.set('language', next)
@@ -167,75 +219,193 @@ async function chooseLanguage(next: UiLanguage): Promise<void> {
     set(languageAtom, previous)
     set(noticeAtom, {
       tone: 'danger',
-      kind: 'message',
-      messageKey: 'language-failed',
+      type: 'local',
+      key: 'language-failed',
       detail: errorDetail(err)
     })
   }
 }
 
-async function perform(call: () => Promise<WeChatActionResult>, after?: () => void): Promise<void> {
+async function runActionResult(
+  action: string,
+  call: () => Promise<ActionResultV2>,
+  after?: (result: ActionResultV2) => void
+): Promise<void> {
   if (read(busyAtom)) return
-  set(busyAtom, true)
+  set(busyAtom, action)
   set(noticeAtom, null)
   try {
     const result = await call()
-    set(snapshotAtom, result.snapshot)
-    set(noticeAtom, { tone: result.ok ? 'success' : 'danger', kind: 'result', result })
-    if (result.ok) after?.()
+    acceptSnapshot(result.snapshot, false)
+    set(noticeAtom, { tone: actionResultTone(result), type: 'result', result })
+    if (result.ok) after?.(result)
   } catch (err) {
-    set(
-      noticeAtom,
-      isTimeout(err)
-        ? { tone: 'danger', kind: 'message', messageKey: 'timeout' }
-        : { tone: 'danger', kind: 'message', messageKey: 'action-failed', detail: errorDetail(err) }
-    )
+    setNoticeError(err)
   } finally {
-    set(busyAtom, false)
+    set(busyAtom, null)
   }
 }
 
-function sendMessage(): Promise<void> {
+function loginStart(): void {
+  if (read(busyAtom)) return
+  set(logoutConfirmAtom, false)
+  set(clearConfirmAtom, false)
+  set(busyAtom, 'login-start')
+  set(noticeAtom, null)
+  void (async () => {
+    try {
+      const answer = await plugin.request('wechat.login.start', undefined, { timeoutMs: 60_000 })
+      acceptSnapshot(answer.snapshot, false)
+    } catch (err) {
+      setNoticeError(err)
+    } finally {
+      set(busyAtom, null)
+    }
+  })()
+}
+
+function loginCancel(): void {
+  if (read(busyAtom)) return
+  set(busyAtom, 'login-cancel')
+  set(noticeAtom, null)
+  void (async () => {
+    try {
+      const answer = await plugin.request('wechat.login.cancel', undefined, { timeoutMs: 60_000 })
+      acceptSnapshot(answer.snapshot, false)
+    } catch (err) {
+      setNoticeError(err)
+    } finally {
+      set(busyAtom, null)
+    }
+  })()
+}
+
+function openQr(): void {
+  void runActionResult('open-qr', () => plugin.request('wechat.login.openQr', undefined, { timeoutMs: 60_000 }))
+}
+
+function logoutClick(): void {
+  if (!read(logoutConfirmAtom)) {
+    set(logoutConfirmAtom, true)
+    set(clearConfirmAtom, false)
+    return
+  }
+  if (read(busyAtom)) return
+  set(logoutConfirmAtom, false)
+  set(busyAtom, 'logout')
+  set(noticeAtom, null)
+  void (async () => {
+    try {
+      const answer = await plugin.request('wechat.logout', undefined, { timeoutMs: 60_000 })
+      acceptSnapshot(answer.snapshot, false)
+      if (answer.result) {
+        set(noticeAtom, {
+          tone: actionResultTone(answer.result),
+          type: 'result',
+          result: answer.result
+        })
+      } else if (answer.snapshot.login.state === 'logged_out') {
+        set(noticeAtom, {
+          tone: 'success',
+          type: 'result',
+          result: {
+            ok: true,
+            kind: 'logout-ok',
+            message: 'Signed out.',
+            snapshot: answer.snapshot
+          }
+        })
+      }
+      set(messageAtom, '')
+      set(compactAtom, '')
+      set(modelDraftAtom, null)
+      set(effortDraftAtom, null)
+      set(clearConfirmAtom, false)
+    } catch (err) {
+      setNoticeError(err)
+    } finally {
+      set(busyAtom, null)
+    }
+  })()
+}
+
+function selectBot(botId: string): void {
+  if (!botId) return
+  void runActionResult(
+    'select-bot',
+    () => plugin.request('wechat.selectBot', { botId }, { timeoutMs: 60_000 }),
+    (result) => {
+      if (result.ok) {
+        set(modelDraftAtom, null)
+        set(effortDraftAtom, null)
+        set(clearConfirmAtom, false)
+      }
+    }
+  )
+}
+
+function applyModel(modelId: string, effort: string): void {
+  if (!modelId) return
+  void runActionResult(
+    'set-model',
+    () =>
+      plugin.request(
+        'wechat.setModel',
+        effort ? { model: modelId, effort } : { model: modelId },
+        { timeoutMs: 65_000 }
+      ),
+    (result) => {
+      if (result.ok) {
+        set(modelDraftAtom, null)
+        set(effortDraftAtom, null)
+      }
+    }
+  )
+}
+
+function sendMessage(): void {
   const text = read(messageAtom).trim()
   if (!text) {
-    set(noticeAtom, { tone: 'warning', kind: 'message', messageKey: 'send-empty' })
-    return Promise.resolve()
+    set(noticeAtom, { tone: 'warning', type: 'local', key: 'send-empty' })
+    return
   }
-  return perform(
-    () => plugin.request('wechat.send', { text }, { timeoutMs: 65000 }),
-    () => set(messageAtom, '')
+  void runActionResult(
+    'send',
+    () => plugin.request('wechat.send', { text }, { timeoutMs: 65_000 }),
+    (result) => {
+      if (result.ok) set(messageAtom, '')
+    }
   )
 }
 
-function newSession(): Promise<void> {
-  return perform(() => plugin.request('wechat.newSession', undefined, { timeoutMs: 65000 }))
-}
-
-function switchModel(): Promise<void> {
-  const model = read(modelAtom).trim()
-  if (!model) {
-    set(noticeAtom, { tone: 'warning', kind: 'message', messageKey: 'model-empty' })
-    return Promise.resolve()
-  }
-  return perform(() => plugin.request('wechat.switchModel', { model }, { timeoutMs: 65000 }))
-}
-
-function compact(): Promise<void> {
+function compactContext(): void {
   const instructions = read(compactAtom).trim()
-  return perform(() =>
-    plugin.request('wechat.compact', instructions ? { instructions } : {}, { timeoutMs: 120000 })
+  void runActionResult(
+    'compact',
+    () =>
+      plugin.request(
+        'wechat.compact',
+        instructions ? { instructions } : {},
+        { timeoutMs: 120_000 }
+      ),
+    (result) => {
+      if (result.ok) set(compactAtom, '')
+    }
   )
 }
 
-function clear(): Promise<void> {
-  return perform(() => plugin.request('wechat.clear', undefined, { timeoutMs: 120000 }))
+function clearContext(): void {
+  set(clearConfirmAtom, false)
+  void runActionResult('clear', () =>
+    plugin.request('wechat.clear', undefined, { timeoutMs: 120_000 })
+  )
 }
 
 /** Runs once before the first render; what it pushes to `subscriptions` ends with the panel. */
 export function setup(ctx: PanelContext): void {
   ctx.subscriptions.push(
     plugin.on('wechat.state', ({ snapshot }) => {
-      set(snapshotAtom, snapshot)
+      acceptSnapshot(snapshot, true)
     })
   )
   ctx.subscriptions.push(
@@ -246,53 +416,592 @@ export function setup(ctx: PanelContext): void {
   )
   void (async () => {
     await loadLanguage()
-    await refreshAll()
+    await refreshAll(true)
   })()
 }
 
-/** 24-hour local clock time for the last snapshot; `snap.fetchedAt` updates on every refresh. */
 function clockTime(ms: number): string {
   const date = new Date(ms)
   const pad = (value: number): string => String(value).padStart(2, '0')
   return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
 }
 
-/** One label/value cell of the compact two-column status grid. */
-function statusCell(
-  label: string,
-  value: string,
-  options?: {
-    tone?: Tone
-    muted?: boolean
-    truncate?: boolean
-    info?: { label: string; tooltip: string }
-  }
-) {
+function formatDateTime(value: string | undefined): string {
+  if (!value) return '—'
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return value
+  const pad = (part: number): string => String(part).padStart(2, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
+}
+
+function Header({
+  lang,
+  t,
+  badge,
+  busy
+}: {
+  lang: UiLanguage
+  t: UiStrings
+  badge: ReturnType<typeof badgeView> | null
+  busy: string | null
+}) {
   return (
-    <Stack gap="none">
+    <Row justify="between" align="center" gap="xs" wrap>
       <Row gap="xs" align="center">
-        <Text muted size="xs">
-          {label}
-        </Text>
-        {options?.info && (
+        <Heading>{t.title}</Heading>
+        {badge && <Badge tone={badge.tone}>{badge.text}</Badge>}
+      </Row>
+      <Row gap="xs" align="center">
+        <Button
+          size="sm"
+          variant={lang === 'zh-CN' ? 'solid' : 'ghost'}
+          tone="neutral"
+          tooltip={t.langZhTooltip}
+          onPress={() => void chooseLanguage('zh-CN')}
+        >
+          {t.langZh}
+        </Button>
+        <Button
+          size="sm"
+          variant={lang === 'en' ? 'solid' : 'ghost'}
+          tone="neutral"
+          tooltip={t.langEnTooltip}
+          onPress={() => void chooseLanguage('en')}
+        >
+          {t.langEn}
+        </Button>
+        {busy === 'refresh' ? (
+          <Spinner label={t.loading} labelHidden />
+        ) : (
           <IconButton
-            icon="info"
-            size="xs"
+            icon="refresh"
+            label={t.refreshLabel}
+            tooltip={t.refreshTooltip}
+            size="sm"
             variant="ghost"
-            label={options.info.label}
-            tooltip={options.info.tooltip}
+            disabled={busy !== null}
+            onPress={() => void refreshAll()}
           />
         )}
       </Row>
-      <Text
-        size="sm"
-        tone={options?.tone ?? 'neutral'}
-        muted={options?.muted ?? false}
-        truncate={options?.truncate ?? true}
-      >
-        {value}
-      </Text>
-    </Stack>
+    </Row>
+  )
+}
+
+function LoginCard({
+  snap,
+  t,
+  busy
+}: {
+  snap: BridgeSnapshot
+  t: UiStrings
+  busy: string | null
+}) {
+  const login = snap.login
+  const locked = busy !== null
+  if (login.state === 'logged_in') {
+    const confirm = read(logoutConfirmAtom)
+    const field = (label: string, value: string) => (
+      <Row gap="xs" align="center">
+        <Text size="xs" muted>
+          {label}
+        </Text>
+        <Text size="sm">{value}</Text>
+      </Row>
+    )
+    return (
+      <Card title={t.loginCardTitle}>
+        <Stack gap="xs">
+          <Row wrap gap="sm" align="center">
+            {field(t.accountLabel, login.accountMasked || '—')}
+            {field(t.ownerLabel, login.ownerMasked || '—')}
+            {field(t.loggedInAtLabel, formatDateTime(login.loggedInAt))}
+          </Row>
+          <Row gap="xs" align="center" wrap>
+            {confirm ? (
+              <>
+                <Button
+                  size="sm"
+                  tone="danger"
+                  variant="solid"
+                  disabled={locked}
+                  onPress={logoutClick}
+                >
+                  {t.logoutConfirmButton}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={locked}
+                  onPress={() => set(logoutConfirmAtom, false)}
+                >
+                  {t.cancelButton}
+                </Button>
+              </>
+            ) : (
+              <Button
+                size="sm"
+                tone="danger"
+                variant="outline"
+                disabled={locked}
+                onPress={logoutClick}
+              >
+                {t.logoutButton}
+              </Button>
+            )}
+          </Row>
+          <Text size="xs" muted>
+            {t.logoutWarning}
+          </Text>
+        </Stack>
+      </Card>
+    )
+  }
+
+  const qr = login.qr
+  let calloutTone: NoticeTone | 'neutral' | 'accent' = 'neutral'
+  let calloutTitle = t.loginLoggedOutTitle
+  let calloutText = t.loginLoggedOutText
+  let showQr = false
+  let showLink = false
+  let rawError: string | undefined
+
+  if (login.state === 'expired') {
+    calloutTone = 'danger'
+    calloutTitle = t.loginExpiredTitle
+    calloutText = t.loginExpiredText
+  } else if (login.state === 'error') {
+    calloutTone = 'danger'
+    calloutTitle = t.loginErrorTitle
+    calloutText = ''
+    rawError = login.error || t.unknownError
+  } else if (login.state === 'logging_in') {
+    calloutTone = 'neutral'
+    calloutTitle = t.loginLoggingInTitle
+    calloutText = t.loginLoggingInText
+  } else if (login.state === 'qr_wait') {
+    if (qr && qr.refreshCount > 0) {
+      calloutTone = 'warning'
+      calloutTitle = t.qrRefreshedTitle(qr.refreshCount, qr.maxRefresh)
+      calloutText = t.qrRefreshedText
+    } else {
+      calloutTone = 'neutral'
+      calloutTitle = t.qrWaitTitle
+      calloutText = t.qrWaitText
+    }
+    showQr = !!qr
+    showLink = !!qr
+  } else if (login.state === 'qr_scanned') {
+    calloutTone = 'accent'
+    calloutTitle = t.qrScannedTitle
+    calloutText = t.qrScannedText
+    showQr = !!qr
+    showLink = !!qr
+  } else if (login.state === 'qr_expired') {
+    calloutTone = 'warning'
+    calloutTitle = t.qrExpiredTitle
+    calloutText = t.qrExpiredText
+  }
+
+  return (
+    <Card title={t.loginCardTitle}>
+      <Stack gap="sm">
+        <Callout tone={calloutTone} title={calloutTitle}>
+          {rawError ? (
+            <Text size="sm">{rawError}</Text>
+          ) : login.state === 'logging_in' ? (
+            <Row gap="xs" align="center">
+              <Spinner label={t.loading} labelHidden />
+              <Text size="sm">{calloutText}</Text>
+            </Row>
+          ) : (
+            <Text size="sm">{calloutText}</Text>
+          )}
+        </Callout>
+        {login.state === 'logged_out' && (
+          <Row>
+            <Button variant="solid" tone="accent" disabled={locked} onPress={loginStart}>
+              {t.loginButton}
+            </Button>
+          </Row>
+        )}
+        {login.state === 'expired' && (
+          <Row>
+            <Button variant="solid" tone="accent" disabled={locked} onPress={loginStart}>
+              {t.loginReloginButton}
+            </Button>
+          </Row>
+        )}
+        {login.state === 'logging_in' && (
+          <Row>
+            <Button variant="ghost" disabled={locked} onPress={loginCancel}>
+              {t.qrCancelButton}
+            </Button>
+          </Row>
+        )}
+        {(login.state === 'error' || login.state === 'qr_expired') && (
+          <Row gap="xs" wrap>
+            <Button variant="solid" tone="accent" icon="refresh" disabled={locked} onPress={loginStart}>
+              {t.qrRegenerateButton}
+            </Button>
+            <Button variant="ghost" disabled={locked} onPress={loginCancel}>
+              {t.qrCancelButton}
+            </Button>
+          </Row>
+        )}
+        {showQr && qr && (
+          <>
+            <QrCodeView content={qr.content} label={t.qrLabel} unavailableLabel={t.qrUnavailable} />
+            <Row gap="xs" wrap>
+              <Button
+                size="sm"
+                variant="outline"
+                icon="open-external"
+                disabled={locked}
+                onPress={openQr}
+              >
+                {t.qrOpenButton}
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                icon="refresh"
+                disabled={locked}
+                onPress={loginStart}
+              >
+                {t.qrRegenerateButton}
+              </Button>
+              <Button size="sm" variant="ghost" disabled={locked} onPress={loginCancel}>
+                {t.qrCancelButton}
+              </Button>
+            </Row>
+          </>
+        )}
+        {showLink && qr && (
+          <Stack gap="xs">
+            <Text size="xs" muted>
+              {t.qrLinkLabel}
+            </Text>
+            <Code block>{qr.content}</Code>
+          </Stack>
+        )}
+      </Stack>
+    </Card>
+  )
+}
+
+function RuntimeCallout({ snap, t }: { snap: BridgeSnapshot; t: UiStrings }) {
+  if (snap.runtime.ok) return null
+  return (
+    <Callout tone="danger" title={t.runtimeUnavailableTitle}>
+      <Stack gap="xs">
+        <Text size="sm">{t.runtimeUnavailableText}</Text>
+        {snap.runtime.error && (
+          <Text size="xs" muted>
+            {snap.runtime.error}
+          </Text>
+        )}
+      </Stack>
+    </Callout>
+  )
+}
+
+function ConnectionCallout({ snap, t }: { snap: BridgeSnapshot; t: UiStrings }) {
+  if (snap.login.state !== 'logged_in') return null
+  const conn = snap.connection
+  if (conn.state === 'backoff') {
+    const next = conn.nextRetryAt ? ` · ${t.nextRetry(clockTime(conn.nextRetryAt))}` : ''
+    return (
+      <Callout tone="warning" title={t.connBackoffTitle}>
+        <Stack gap="xs">
+          <Text size="sm">
+            {t.connFailures(conn.failures)}
+            {next}
+          </Text>
+          {conn.lastError && (
+            <Text size="xs" muted>
+              {t.connLastErrorPrefix}
+              {conn.lastError}
+            </Text>
+          )}
+        </Stack>
+      </Callout>
+    )
+  }
+  if (conn.state === 'offline' && (conn.failures > 0 || !!conn.lastError)) {
+    return (
+      <Callout tone="danger" title={t.connOfflineTitle}>
+        <Stack gap="xs">
+          <Text size="sm">{t.connOfflineText}</Text>
+          {conn.lastError && (
+            <Text size="xs" muted>
+              {t.connLastErrorPrefix}
+              {conn.lastError}
+            </Text>
+          )}
+        </Stack>
+      </Callout>
+    )
+  }
+  return null
+}
+
+function BotCard({
+  snap,
+  lang,
+  t,
+  busy
+}: {
+  snap: BridgeSnapshot
+  lang: UiLanguage
+  t: UiStrings
+  busy: string | null
+}) {
+  const locked = busy !== null
+  const runtimeOk = snap.runtime.ok
+  const bots = snap.bots
+  const selected = snap.selectedBot
+  const selectedInList = !!selected && bots.some((bot) => bot.id === selected.id)
+  const homeState = snap.homeChat ? homeChatStateView(lang, snap.homeChat.state) : null
+  const act = activityView(lang, snap.activity)
+
+  const model = snap.model
+  const modelOptions = (() => {
+    if (!model) return []
+    const options = model.models.map((entry) => ({
+      value: entry.id,
+      label: entry.label && entry.label !== entry.id ? `${entry.label} · ${entry.id}` : entry.id
+    }))
+    const chosen = read(modelDraftAtom) ?? model.id
+    if (chosen && !options.some((option) => option.value === chosen)) {
+      options.unshift({ value: chosen, label: model.label && model.label !== chosen ? `${model.label} · ${chosen}` : chosen })
+    }
+    return options
+  })()
+  const chosenModelId = read(modelDraftAtom) ?? model?.id ?? ''
+  const chosenModel = model?.models.find((entry) => entry.id === chosenModelId)
+  const effortChoices = chosenModel?.efforts ?? []
+  const defaultEffort =
+    chosenModelId === model?.id
+      ? model?.effort && effortChoices.includes(model.effort)
+        ? model.effort
+        : undefined
+      : undefined
+  const fallbackEffort =
+    chosenModel?.defaultEffort && effortChoices.includes(chosenModel.defaultEffort)
+      ? chosenModel.defaultEffort
+      : effortChoices[0] ?? ''
+  const chosenEffort = read(effortDraftAtom) ?? defaultEffort ?? fallbackEffort
+
+  return (
+    <Card title={t.botCardTitle}>
+      <Stack gap="sm">
+        <Stack gap="xs">
+          <Select
+            label={t.botSelectLabel}
+            value={selected?.id ?? ''}
+            placeholder={t.botSelectPlaceholder}
+            options={bots.map((bot) => ({ value: bot.id, label: botOptionLabel(lang, bot) }))}
+            disabled={locked || !runtimeOk || bots.length === 0}
+            onChange={(value) => selectBot(value)}
+          />
+          <Text size="xs" muted>
+            {t.botSelectHint}
+          </Text>
+          {runtimeOk && bots.length === 0 && (
+            <Text size="sm" tone="warning">
+              {t.botNone}
+            </Text>
+          )}
+          {runtimeOk && selected && !selectedInList && (
+            <Callout tone="warning" title={t.botMissingTitle}>
+              <Text size="sm">{t.botMissingText}</Text>
+            </Callout>
+          )}
+        </Stack>
+
+        {runtimeOk && selected && snap.homeChat && homeState && (
+          <Stack gap="xs">
+            <KeyValue
+              label={t.homeChatLabel}
+              items={[
+                {
+                  label: t.botNameLabel,
+                  value: `${selected.name}${selected.agent ? ` · ${selected.agent}` : ''}`
+                },
+                { label: t.homeChatTitleLabel, value: snap.homeChat.title },
+                { label: t.homeChatIdLabel, value: snap.homeChat.chatIdShort, code: true },
+                { label: t.homeChatStateLabel, value: homeState.text, tone: homeState.tone }
+              ]}
+            />
+            {snap.homeChat.state === 'missing' && (
+              <Callout tone="danger" title={t.homeChatMissingTitle}>
+                <Text size="sm">{t.homeChatMissingText}</Text>
+              </Callout>
+            )}
+            {snap.homeChat.state === 'closed' && (
+              <Callout tone="warning" title={t.homeChatClosedTitle}>
+                <Text size="sm">{t.homeChatClosedText}</Text>
+              </Callout>
+            )}
+          </Stack>
+        )}
+        {runtimeOk && selected && !snap.homeChat && (
+          <Text size="sm" muted>
+            {t.homeChatNone}
+          </Text>
+        )}
+
+        {runtimeOk && selected && (
+          <Stack gap="xs">
+            {model && model.models.length > 0 ? (
+              <Row gap="sm" align="center" wrap>
+                <Select
+                  label={t.modelLabel}
+                  value={chosenModelId}
+                  placeholder={t.modelPlaceholder}
+                  options={modelOptions}
+                  disabled={locked}
+                  onChange={(value) => {
+                    set(modelDraftAtom, value)
+                    set(effortDraftAtom, null)
+                  }}
+                />
+                <Select
+                  label={t.effortLabel}
+                  value={chosenEffort}
+                  placeholder={t.effortPlaceholder}
+                  options={effortChoices.map((effort) => ({ value: effort, label: effort }))}
+                  disabled={locked || effortChoices.length === 0}
+                  onChange={(value) => set(effortDraftAtom, value)}
+                />
+                <Button
+                  variant="outline"
+                  disabled={locked || !chosenModelId || !chosenModel}
+                  onPress={() => applyModel(chosenModelId, chosenEffort)}
+                >
+                  {t.applyButton}
+                </Button>
+              </Row>
+            ) : (
+              <Text size="sm" muted>
+                {t.modelNone}
+              </Text>
+            )}
+          </Stack>
+        )}
+
+        <Row gap="xs" align="center" wrap>
+          <Text size="xs" muted>
+            {t.activityLabel}
+          </Text>
+          <Badge tone={act.tone}>{act.text}</Badge>
+        </Row>
+        <Text size="xs" muted>
+          {t.sharedHomeChatNote}
+        </Text>
+      </Stack>
+    </Card>
+  )
+}
+
+function SendCard({ lang, t, busy }: { lang: UiLanguage; t: UiStrings; busy: string | null }) {
+  const message = read(messageAtom)
+  const locked = busy !== null
+  void lang
+  return (
+    <Card title={t.sendCardTitle}>
+      <Stack gap="sm">
+        <Textarea
+          label={t.messageLabel}
+          value={message}
+          placeholder={t.messagePlaceholder}
+          rows={2}
+          disabled={locked}
+          onChange={(value) => set(messageAtom, value)}
+          onSubmit={() => sendMessage()}
+        />
+        <Row justify="end">
+          <Button
+            variant="solid"
+            tone="accent"
+            disabled={locked || !message.trim()}
+            onPress={() => sendMessage()}
+          >
+            {t.sendButton}
+          </Button>
+        </Row>
+      </Stack>
+    </Card>
+  )
+}
+
+function ContextCard({ snap, t, busy }: { snap: BridgeSnapshot; t: UiStrings; busy: string | null }) {
+  const compact = read(compactAtom)
+  const locked = busy !== null
+  const confirmClear = read(clearConfirmAtom)
+  const instructionsSupported = snap.model?.compactInstructions === true
+  return (
+    <Collapsible title={t.contextCardTitle} defaultOpen={false}>
+      <Stack gap="sm">
+        <Text size="xs" muted>
+          {t.contextHint}
+        </Text>
+        <Stack gap="xs">
+          <Textarea
+            label={t.compactLabel}
+            value={compact}
+            placeholder={t.compactPlaceholder}
+            rows={2}
+            disabled={locked || !instructionsSupported}
+            onChange={(value) => set(compactAtom, value)}
+          />
+          {!instructionsSupported && (
+            <Text size="xs" muted>
+              {t.compactUnsupportedHint}
+            </Text>
+          )}
+          <Row>
+            <Button variant="outline" disabled={locked} onPress={() => compactContext()}>
+              {t.compactButton}
+            </Button>
+          </Row>
+        </Stack>
+        <Stack gap="xs">
+          <Text size="xs" tone="warning">
+            {t.clearWarning}
+          </Text>
+          <Row gap="xs" wrap>
+            {confirmClear ? (
+              <>
+                <Button tone="danger" variant="solid" disabled={locked} onPress={() => clearContext()}>
+                  {t.clearConfirmButton}
+                </Button>
+                <Button
+                  variant="ghost"
+                  disabled={locked}
+                  onPress={() => set(clearConfirmAtom, false)}
+                >
+                  {t.cancelButton}
+                </Button>
+              </>
+            ) : (
+              <Button
+                tone="danger"
+                variant="outline"
+                disabled={locked}
+                onPress={() => {
+                  set(clearConfirmAtom, true)
+                  set(logoutConfirmAtom, false)
+                }}
+              >
+                {t.clearButton}
+              </Button>
+            )}
+          </Row>
+        </Stack>
+      </Stack>
+    </Collapsible>
   )
 }
 
@@ -302,51 +1011,19 @@ export default function Panel() {
   const snap = read(snapshotAtom)
   const busy = read(busyAtom)
   const notice = read(noticeAtom)
-  const message = read(messageAtom)
-  const model = read(modelAtom)
-  const compactFocus = read(compactAtom)
+  const badge = snap ? badgeView(lang, snap) : null
 
-  const langToggle = (
-    <Row gap="xs" align="center">
-      <Button
-        size="sm"
-        variant={lang === 'zh-CN' ? 'solid' : 'ghost'}
-        tone="neutral"
-        tooltip={t.langZhTooltip}
-        onPress={() => void chooseLanguage('zh-CN')}
-      >
-        {t.langZh}
-      </Button>
-      <Button
-        size="sm"
-        variant={lang === 'en' ? 'solid' : 'ghost'}
-        tone="neutral"
-        tooltip={t.langEnTooltip}
-        onPress={() => void chooseLanguage('en')}
-      >
-        {t.langEn}
-      </Button>
-    </Row>
-  )
+  const noticeArea = notice ? (
+    <Callout tone={notice.tone} title={noticeTitle(lang, notice.tone)}>
+      <Text size="sm">{noticeText(lang, notice, snap)}</Text>
+    </Callout>
+  ) : null
 
   if (snap === null) {
     return (
       <Stack gap="sm">
-        <Row justify="between" align="center" gap="xs" wrap>
-          <Heading>{t.title}</Heading>
-          <Row gap="xs" align="center">
-            {langToggle}
-            {!notice && <Spinner label={t.loading} labelHidden />}
-          </Row>
-        </Row>
-        <Text muted size="xs">
-          {t.subtitle}
-        </Text>
-        {notice ? (
-          <Callout tone={notice.tone} title={noticeTitle(lang, notice.tone)}>
-            <Text size="sm">{noticeText(lang, notice)}</Text>
-          </Callout>
-        ) : (
+        <Header lang={lang} t={t} badge={badge} busy={busy} />
+        {noticeArea ?? (
           <Text muted size="sm">
             {t.loadingStatus}
           </Text>
@@ -355,280 +1032,22 @@ export default function Panel() {
     )
   }
 
-  const online = snap.online
-  const status = snap.status
-  const statusOk = !!status && status.ok
-  const diag = snap.diagnostics
-  const canAct = online && !busy
-  const canSession = canAct && statusOk
-  const sessions = statusOk && status?.sessions ? status.sessions : []
-  const pendingCount = diag.pending.length
-  const offlineReason = snap.offlineReason ?? { code: 'unknown' as const }
-  const showBindings = (diag.available && diag.bindings.length > 0) || sessions.length > 1
-  const healthOk = diag.available && diag.problems.length === 0
-
-  const statusCells = statusOk && status
-    ? [
-        statusCell(t.daemonLabel, t.daemonOnline, { tone: 'success' }),
-        statusCell(t.botNameLabel, status.botName || '—'),
-        statusCell(t.accountLabel, status.accountId || '—'),
-        statusCell(t.ownerLabel, status.ownerMasked || t.ownerNotBound),
-        statusCell(
-          t.modelLabel,
-          status.modelLabel && status.activeModel
-            ? `${status.modelLabel} · ${status.activeModel}`
-            : status.modelLabel || status.activeModel || '—'
-        ),
-        statusCell(
-          t.sessionLabel,
-          status.sessionShort
-            ? `${status.sessionShort}${status.sessionState ? ` · ${sessionStateText(lang, status.sessionState)}` : ''}`
-            : t.sessionNone
-        ),
-        statusCell(t.contextLabel, status.hasContext ? t.contextPresent : t.contextNone, {
-          tone: status.hasContext ? 'success' : 'neutral',
-          info: { label: t.contextInfoLabel, tooltip: t.contextHint }
-        }),
-        statusCell(t.dataDirLabel, snap.dataDirLabel, { muted: true })
-      ]
-    : [
-        statusCell(
-          t.daemonLabel,
-          online ? t.daemonOnlineStatusFailed : t.daemonOffline,
-          { tone: online ? 'warning' : 'danger' }
-        ),
-        statusCell(t.dataDirLabel, snap.dataDirLabel, { muted: true })
-      ]
+  const loggedIn = snap.login.state === 'logged_in'
 
   return (
     <Stack gap="sm">
-      <Stack gap="xs">
-        <Row justify="between" align="center" gap="xs" wrap>
-          <Row gap="sm" align="center">
-            <Heading>{t.title}</Heading>
-            <Badge tone={online ? (diag.problems.length > 0 ? 'warning' : 'success') : 'danger'}>
-              {online ? t.online : t.offline}
-            </Badge>
-          </Row>
-          <Row gap="xs" align="center">
-            {langToggle}
-            <IconButton
-              icon="refresh"
-              label={t.refreshLabel}
-              tooltip={t.refreshTooltip}
-              variant="ghost"
-              size="sm"
-              disabled={busy}
-              onPress={() => void refreshAll()}
-            />
-          </Row>
-        </Row>
-        <Text muted size="xs">
-          {t.subtitle}
-        </Text>
-        <Text muted size="xs">
-          {t.updatedPrefix} {clockTime(snap.fetchedAt)} · {t.metaGlobal}
-        </Text>
-      </Stack>
-
-      {notice && (
-        <Callout tone={notice.tone} title={noticeTitle(lang, notice.tone)}>
-          <Text size="sm">{noticeText(lang, notice)}</Text>
-        </Callout>
+      <Header lang={lang} t={t} badge={badge} busy={busy} />
+      {noticeArea}
+      <RuntimeCallout snap={snap} t={t} />
+      <ConnectionCallout snap={snap} t={t} />
+      <LoginCard snap={snap} t={t} busy={busy} />
+      {loggedIn && (
+        <>
+          <BotCard snap={snap} lang={lang} t={t} busy={busy} />
+          <SendCard lang={lang} t={t} busy={busy} />
+          <ContextCard snap={snap} t={t} busy={busy} />
+        </>
       )}
-
-      <Stack gap="xs">
-        <Heading level={3}>{t.statusTitle}</Heading>
-        {!online && (
-          <Callout tone="danger" title={offlineTitle(lang, offlineReason)} icon="warning">
-            <Text size="sm">{offlineText(lang, offlineReason)}</Text>
-          </Callout>
-        )}
-        {online && status && !status.ok && (
-          <Callout tone="warning" title={t.statusErrorTitle} icon="warning">
-            <Text size="sm">{status.error || t.statusErrorFallback}</Text>
-          </Callout>
-        )}
-        <Box padding="sm" border radius="md" background="card">
-          <Grid columns={2} gap="sm">
-            {statusCells}
-          </Grid>
-        </Box>
-      </Stack>
-
-      <Stack gap="xs">
-        <Row justify="between" align="center" gap="sm" wrap>
-          <Row gap="xs" align="center">
-            <Heading level={3}>{t.healthTitle}</Heading>
-            {healthOk && (
-              <>
-                <Badge tone="success">{t.healthOkTitle}</Badge>
-                <IconButton
-                  icon="info"
-                  size="xs"
-                  variant="ghost"
-                  label={t.healthInfoLabel}
-                  tooltip={t.healthOkDetail}
-                />
-              </>
-            )}
-          </Row>
-          <Text muted size="xs">
-            {t.healthSource}
-          </Text>
-        </Row>
-        {!diag.available && (
-          <Callout tone="warning" title={t.healthUnavailableTitle} icon="info">
-            <Text size="sm">{diagnosticsErrorText(lang, diag.error)}</Text>
-          </Callout>
-        )}
-        {diag.available &&
-          diag.problems.map((problem, index) => {
-            const text = problemText(lang, problem)
-            return (
-              <Callout key={`problem-${index}`} tone={problem.tone} title={text.title} icon="warning">
-                <Text size="sm">{text.detail}</Text>
-              </Callout>
-            )
-          })}
-        {showBindings && (
-          <Collapsible title={t.bindingsTitle} defaultOpen={false}>
-            <Stack gap="xs">
-              {diag.available && diag.bindings.length > 0 && (
-                <KeyValue
-                  items={diag.bindings.map((binding) => ({
-                    label: binding.model,
-                    value: binding.request ? `${binding.short} · ${binding.request}` : binding.short,
-                    code: true
-                  }))}
-                />
-              )}
-              {sessions.length > 1 && (
-                <Text muted size="xs">
-                  {t.boundSessionsPrefix}
-                  {sessions
-                    .map((row) => `${row.model}→${row.short}${row.current ? t.currentTag : ''}`)
-                    .join(t.listSeparator)}
-                </Text>
-              )}
-            </Stack>
-          </Collapsible>
-        )}
-      </Stack>
-
-      <Stack gap="sm">
-        <Heading level={3}>{t.actionsTitle}</Heading>
-
-        <Row gap="xs" align="end">
-          <Box grow>
-            <Input
-              label={t.messageLabel}
-              value={message}
-              placeholder={t.messagePlaceholder}
-              disabled={!canAct}
-              onChange={(value) => set(messageAtom, value)}
-              onSubmit={() => void sendMessage()}
-            />
-          </Box>
-          <Button
-            icon="next"
-            disabled={!canAct || message.trim().length === 0}
-            onPress={() => void sendMessage()}
-          >
-            {t.sendButton}
-          </Button>
-        </Row>
-
-        <Stack gap="xs">
-          <Row gap="xs" align="center" wrap>
-            <Button
-              variant="solid"
-              icon="add"
-              tooltip={t.newSessionTooltip}
-              disabled={!canSession}
-              onPress={() => void newSession()}
-            >
-              {t.newSessionButton}
-            </Button>
-            {pendingCount > 0 && <Badge tone="danger">{t.pendingBadge(pendingCount)}</Badge>}
-          </Row>
-          <Text muted size="xs">
-            {t.sessionHelp}
-          </Text>
-        </Stack>
-
-        <Separator />
-
-        <Stack gap="xs">
-          <Row gap="xs" align="end">
-            <Box grow>
-              <Input
-                label={t.modelLabelInput}
-                value={model}
-                placeholder={t.modelPlaceholder}
-                disabled={!canSession}
-                onChange={(value) => set(modelAtom, value)}
-                onSubmit={() => void switchModel()}
-              />
-            </Box>
-            <Button
-              variant="outline"
-              icon="branch"
-              tooltip={t.switchModelTooltip}
-              disabled={!canSession || model.trim().length === 0}
-              onPress={() => void switchModel()}
-            >
-              {t.switchModelButton}
-            </Button>
-          </Row>
-          <Text muted size="xs">
-            {t.modelHint}
-          </Text>
-        </Stack>
-
-        <Collapsible title={t.moreTitle} defaultOpen={false}>
-          <Stack gap="sm">
-            <Stack gap="xs">
-              <Row gap="xs" wrap align="center">
-                <Button
-                  variant="outline"
-                  icon="layers"
-                  tooltip={t.compactTooltip}
-                  disabled={!canSession}
-                  onPress={() => void compact()}
-                >
-                  {t.compactButton}
-                </Button>
-              </Row>
-              <Input
-                label={t.compactLabel}
-                value={compactFocus}
-                placeholder={t.compactPlaceholder}
-                disabled={!canSession}
-                onChange={(value) => set(compactAtom, value)}
-              />
-            </Stack>
-            <Row gap="xs" wrap align="center">
-              <Button
-                variant="outline"
-                tone="danger"
-                icon="delete"
-                tooltip={t.clearTooltip}
-                disabled={!canSession}
-                onPress={() => void clear()}
-              >
-                {t.clearButton}
-              </Button>
-            </Row>
-          </Stack>
-        </Collapsible>
-
-        {!online && (
-          <Text muted size="xs">
-            {t.actionsOfflineHint}
-          </Text>
-        )}
-      </Stack>
     </Stack>
   )
 }

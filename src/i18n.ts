@@ -1,17 +1,18 @@
 // All user-facing copy in one pure module shared by the panel and the worker. The worker returns
-// stable kinds and codes (see src/protocol.ts); these helpers turn them into plain sentences in
-// the language the panel is showing, so switching language re-renders immediately and never
-// depends on the worker restarting.
+// stable kinds (src/protocol.ts) and an English `message` for logs/tests; the panel renders the
+// localized sentences below so switching language re-renders immediately.
 import type {
-  DiagnosticProblem,
-  DiagnosticsErrorInfo,
+  ActionResultKind,
+  ActionResultV2,
+  BridgeActivityView,
+  BridgeBotView,
+  BridgeConnectionSnapshot,
+  BridgeHomeChatView,
+  BridgeSnapshotV2,
   LanguageSetting,
-  OfflineInfo,
-  PendingOperationInfo,
-  UiLanguage,
-  WeChatActionResult,
-  WeChatDiagnostics,
-  WeChatSnapshot
+  NoticeTone,
+  SnapshotNotice,
+  UiLanguage
 } from './protocol'
 
 export function normalizeLanguageSetting(value: unknown): LanguageSetting {
@@ -38,626 +39,605 @@ export function resolveUiLanguage(setting: LanguageSetting, hostLocale?: string)
 
 export interface UiStrings {
   title: string
-  subtitle: string
-  /** Shown next to the updated time: the bridge is machine-wide, not per branch or workspace. */
-  metaGlobal: string
-  online: string
-  offline: string
-  refreshLabel: string
-  refreshTooltip: string
-  loading: string
-  loadingStatus: string
+  badgeLoggedIn: string
+  badgeLoggedOut: string
+  badgeExpired: string
+  badgeReconnecting: string
   langZh: string
   langEn: string
   langZhTooltip: string
   langEnTooltip: string
-  updatedPrefix: string
+  refreshLabel: string
+  refreshTooltip: string
+  loading: string
+  loadingStatus: string
+  unknownError: string
   noticeDone: string
   noticeWarning: string
   noticeFailed: string
-  statusTitle: string
-  daemonLabel: string
-  daemonOnline: string
-  daemonOnlineStatusFailed: string
-  daemonOffline: string
-  botNameLabel: string
-  accountLabel: string
-  ownerLabel: string
-  ownerNotBound: string
-  modelLabel: string
-  sessionLabel: string
-  sessionNone: string
-  contextLabel: string
-  contextPresent: string
-  contextNone: string
-  contextHint: string
-  contextInfoLabel: string
-  dataDirLabel: string
-  offlineFallbackTitle: string
-  statusErrorTitle: string
-  statusErrorFallback: string
-  healthTitle: string
-  healthSource: string
-  healthOkTitle: string
-  healthOkDetail: string
-  healthInfoLabel: string
-  healthUnavailableTitle: string
-  bindingsTitle: string
-  boundSessionsPrefix: string
-  currentTag: string
-  listSeparator: string
-  actionsTitle: string
-  messageLabel: string
-  messagePlaceholder: string
-  sendButton: string
-  sendEmpty: string
-  newSessionButton: string
-  newSessionTooltip: string
-  pendingBadge: (count: number) => string
-  sessionHelp: string
-  modelLabelInput: string
-  modelPlaceholder: string
-  modelHint: string
-  modelEmpty: string
-  switchModelButton: string
-  switchModelTooltip: string
-  moreTitle: string
-  compactButton: string
-  compactTooltip: string
-  compactLabel: string
-  compactPlaceholder: string
-  clearButton: string
-  clearTooltip: string
-  actionsOfflineHint: string
   refreshFailedPrefix: string
   actionFailedPrefix: string
   timeoutMessage: string
   languageFailedPrefix: string
-  unknownError: string
+  cancelButton: string
+
+  loginCardTitle: string
+  loginLoggedOutTitle: string
+  loginLoggedOutText: string
+  loginButton: string
+  loginExpiredTitle: string
+  loginExpiredText: string
+  loginReloginButton: string
+  loginErrorTitle: string
+  loginLoggingInTitle: string
+  loginLoggingInText: string
+  qrWaitTitle: string
+  qrWaitText: string
+  qrRefreshedTitle: (count: number, max: number) => string
+  qrRefreshedText: string
+  qrScannedTitle: string
+  qrScannedText: string
+  qrExpiredTitle: string
+  qrExpiredText: string
+  qrLabel: string
+  qrOpenButton: string
+  qrRegenerateButton: string
+  qrCancelButton: string
+  qrLinkLabel: string
+  qrUnavailable: string
+  accountLabel: string
+  ownerLabel: string
+  loggedInAtLabel: string
+  logoutButton: string
+  logoutConfirmButton: string
+  logoutWarning: string
+
+  connBackoffTitle: string
+  connFailures: (count: number) => string
+  nextRetry: (time: string) => string
+  connOfflineTitle: string
+  connOfflineText: string
+  connLastErrorPrefix: string
+  runtimeUnavailableTitle: string
+  runtimeUnavailableText: string
+
+  botCardTitle: string
+  botSelectLabel: string
+  botSelectPlaceholder: string
+  botPausedSuffix: string
+  botSelectHint: string
+  botPausedTag: string
+  botMissingTitle: string
+  botMissingText: string
+  botNone: string
+  homeChatLabel: string
+  homeChatNone: string
+  homeChatMissingTitle: string
+  homeChatMissingText: string
+  homeChatClosedTitle: string
+  homeChatClosedText: string
+  homeChatTitleLabel: string
+  homeChatIdLabel: string
+  homeChatStateLabel: string
+  homeChatStateOk: string
+  homeChatStateClosed: string
+  homeChatStateMissing: string
+  homeChatStateUnknown: string
+  botNameLabel: string
+  sharedHomeChatNote: string
+  modelLabel: string
+  modelPlaceholder: string
+  effortLabel: string
+  effortPlaceholder: string
+  applyButton: string
+  modelNone: string
+  activityLabel: string
+  activityIdle: string
+  activityWorking: string
+  activityAwaiting: string
+  activityQueued: (count: number) => string
+  activityWorkingQueued: (count: number) => string
+  activityQueuedLabel: string
+  activityYes: string
+  activityNo: string
+
+  sendCardTitle: string
+  messageLabel: string
+  messagePlaceholder: string
+  sendButton: string
+  sendEmpty: string
+
+  contextCardTitle: string
+  contextHint: string
+  compactLabel: string
+  compactPlaceholder: string
+  compactButton: string
+  compactUnsupportedHint: string
+  clearButton: string
+  clearConfirmButton: string
+  clearWarning: string
+
+  statusOnline: string
+  statusLoggedOut: string
+  statusExpired: string
+  statusReconnecting: string
+  statusNotSignedInTooltip: string
+  statusSigningInTooltip: string
+  statusLoginErrorPrefix: string
+  statusOnlineTooltip: string
+  statusReconnectingTooltip: string
+  statusBotLabel: string
+  statusModelLabel: string
+  statusNoBot: string
 }
 
 const ZH: UiStrings = {
-  title: 'WeChat Bridge',
-  subtitle: '把微信消息接到 Orca 的后台服务（orca-im-bridge）',
-  metaGlobal: '全局生效，与当前分支无关',
-  online: '在线',
-  offline: '离线',
-  refreshLabel: '刷新状态',
-  refreshTooltip: '重新读取微信桥状态和健康诊断',
-  loading: '正在加载状态',
-  loadingStatus: '正在读取微信桥状态…',
+  title: '微信连接器',
+  badgeLoggedIn: '已登录',
+  badgeLoggedOut: '未登录',
+  badgeExpired: '登录已过期',
+  badgeReconnecting: '连接中断（重连中）',
   langZh: '中文',
   langEn: 'EN',
-  langZhTooltip: '切换到中文界面',
-  langEnTooltip: '切换到英文界面',
-  updatedPrefix: '更新于',
-  noticeDone: '完成',
+  langZhTooltip: '切换为中文',
+  langEnTooltip: 'Switch to English',
+  refreshLabel: '刷新',
+  refreshTooltip: '刷新状态',
+  loading: '加载中…',
+  loadingStatus: '正在读取状态…',
+  unknownError: '未知错误',
+  noticeDone: '操作完成',
   noticeWarning: '提示',
-  noticeFailed: '失败',
-  statusTitle: '运行状态',
-  daemonLabel: '微信桥服务',
-  daemonOnline: '在线',
-  daemonOnlineStatusFailed: '在线（状态查询失败）',
-  daemonOffline: '离线',
-  botNameLabel: '机器人',
-  accountLabel: '微信账号',
-  ownerLabel: '绑定主人',
-  ownerNotBound: '未绑定',
-  modelLabel: '当前模型',
-  sessionLabel: '当前对话',
-  sessionNone: '还没有对话',
-  contextLabel: '上下文令牌',
-  contextPresent: '已有',
-  contextNone: '没有',
-  contextHint: '上下文令牌是微信桥把回复发回微信时用的凭证，一般由微信桥自动管理；没有它时可能发不出回复。',
-  contextInfoLabel: '上下文令牌说明',
-  dataDirLabel: '数据目录',
-  offlineFallbackTitle: '微信桥服务离线',
-  statusErrorTitle: '微信桥返回了错误',
-  statusErrorFallback: '查询状态失败。',
-  healthTitle: '健康诊断',
-  healthSource: '读取 state/sessions.json',
-  healthOkTitle: '一切正常',
-  healthOkDetail: '没有卡住的消息、没有被暂停的模型，也没有等待重新检查的模型对话。',
-  healthInfoLabel: '健康诊断说明',
-  healthUnavailableTitle: '读不到对话状态',
-  bindingsTitle: '模型与对话的对应关系',
-  boundSessionsPrefix: '已绑定的对话：',
-  currentTag: '（当前）',
-  listSeparator: '、',
-  actionsTitle: '操作',
-  messageLabel: '消息内容（Markdown）',
-  messagePlaceholder: '会以管家身份发到绑定主人的微信…',
-  sendButton: '发送',
-  sendEmpty: '请先输入要发送的消息。',
-  newSessionButton: '换新会话',
-  newSessionTooltip: '相当于在微信里发 /new：清掉卡住的待确认，并开一段新对话',
-  pendingBadge: (count) => `有 ${count} 条待确认`,
-  sessionHelp: '相当于在微信里发 /new：清掉卡住的待确认，并开一段新对话。',
-  modelLabelInput: '切换模型',
-  modelPlaceholder: 'default、claude、codex、gemini 或 agent:model[:effort]',
-  modelHint: '例如 claude:claude-opus-4-5:high（agent:model[:effort]）',
-  modelEmpty: '请先填写要切换的模型（预设名，或 agent:model[:effort]）。',
-  switchModelButton: '切换模型',
-  switchModelTooltip: '切换到填写的模型（同微信里的 /model <模型>）',
-  moreTitle: '更多操作：压缩 / 清空上下文',
-  compactButton: '压缩上下文 /compact',
-  compactTooltip: '把当前对话压缩成摘要，腾出上下文空间（同微信里的 /compact）',
-  compactLabel: '压缩时要保留的重点（可不填）',
-  compactPlaceholder: '例如：保留最近的模型切换和待办',
-  clearButton: '清空上下文 /clear',
-  clearTooltip: '清空当前对话的上下文，重新开始（同微信里的 /clear）',
-  actionsOfflineHint: '微信桥服务离线时不能操作；恢复后点右上角刷新。',
+  noticeFailed: '操作失败',
   refreshFailedPrefix: '刷新失败：',
   actionFailedPrefix: '操作失败：',
-  timeoutMessage: '等待微信桥响应超时；操作可能仍在桥那边执行，请稍后刷新查看结果。',
+  timeoutMessage: '操作超时，请稍后重试。',
   languageFailedPrefix: '切换语言失败：',
-  unknownError: '未知错误'
+  cancelButton: '取消',
+
+  loginCardTitle: '微信登录',
+  loginLoggedOutTitle: '尚未登录微信',
+  loginLoggedOutText: '点击下方按钮获取登录二维码，然后用手机微信扫码并确认。',
+  loginButton: '登录微信',
+  loginExpiredTitle: '登录已过期',
+  loginExpiredText: '微信登录已过期（-14），请重新登录。',
+  loginReloginButton: '重新登录',
+  loginErrorTitle: '登录失败',
+  loginLoggingInTitle: '正在获取登录二维码…',
+  loginLoggingInText: '正在向微信请求登录二维码。',
+  qrWaitTitle: '等待扫码',
+  qrWaitText: '请用手机微信扫描下方二维码，并在手机上确认登录。',
+  qrRefreshedTitle: (count, max) => `二维码已过期，已自动刷新 (${count}/${max})`,
+  qrRefreshedText: '请用手机微信扫描新的二维码。',
+  qrScannedTitle: '已扫码',
+  qrScannedText: '请在手机微信上确认登录。',
+  qrExpiredTitle: '二维码已过期',
+  qrExpiredText: '已自动刷新多次仍已过期，请点击「重新生成二维码」。',
+  qrLabel: '登录二维码',
+  qrOpenButton: '在系统查看器中打开二维码',
+  qrRegenerateButton: '重新生成二维码',
+  qrCancelButton: '取消登录',
+  qrLinkLabel: '登录链接（请勿转发）',
+  qrUnavailable: '无法显示二维码：',
+  accountLabel: '账号',
+  ownerLabel: '主人',
+  loggedInAtLabel: '登录时间',
+  logoutButton: '退出登录',
+  logoutConfirmButton: '确认退出登录',
+  logoutWarning: '退出会停止接收微信消息并清除本机保存的登录凭据。',
+
+  connBackoffTitle: '连接中断，正在重连…',
+  connFailures: (count) => `已连续失败 ${count} 次`,
+  nextRetry: (time) => `下次重试：${time}`,
+  connOfflineTitle: '连接中断',
+  connOfflineText: '与微信的连接已中断，请检查网络后点击右上角刷新。',
+  connLastErrorPrefix: '错误：',
+  runtimeUnavailableTitle: '无法连接 Orca',
+  runtimeUnavailableText: '无法连接 Orca（请确认 Orca 正在运行），然后点击右上角刷新。',
+
+  botCardTitle: 'Bot 与 Home Chat',
+  botSelectLabel: 'Bot',
+  botSelectPlaceholder: '请选择已有 Bot',
+  botPausedSuffix: '（已暂停）',
+  botSelectHint: '只选择已有 Bot，不会新建 Bot 或会话。',
+  botPausedTag: '已暂停',
+  botMissingTitle: '所选 Bot 已不在本机',
+  botMissingText: '所选 Bot 可能已被删除。请在上方重新选择一个已有 Bot。',
+  botNone: '本机没有可用的 Bot。请先在 Orca 中配置本机 Bot。',
+  homeChatLabel: '当前 Home Chat',
+  homeChatNone: '还没有可用的 Home Chat：请先在 Orca 中为所选 Bot 打开 Home Chat（连接器不会新建会话）。',
+  homeChatMissingTitle: 'Home Chat 不存在',
+  homeChatMissingText: '该 Bot 的 Home Chat 不存在：请先在 Orca 中为它打开 Home Chat；连接器不会新建会话。',
+  homeChatClosedTitle: 'Home Chat 已关闭',
+  homeChatClosedText: 'Home Chat 当前处于关闭状态；发送微信消息或切换 Bot 时会尝试自动打开。',
+  homeChatTitleLabel: '标题',
+  homeChatIdLabel: '短 id',
+  homeChatStateLabel: '状态',
+  homeChatStateOk: '已打开',
+  homeChatStateClosed: '已关闭',
+  homeChatStateMissing: '缺失',
+  homeChatStateUnknown: '未知',
+  botNameLabel: 'Bot',
+  sharedHomeChatNote: '微信与桌面共享这个 Home Chat。',
+  modelLabel: '模型',
+  modelPlaceholder: '选择模型',
+  effortLabel: '推理强度',
+  effortPlaceholder: '选择强度',
+  applyButton: '应用',
+  modelNone: '当前没有可切换的模型信息。',
+  activityLabel: '活动状态',
+  activityIdle: '空闲',
+  activityWorking: '执行中',
+  activityAwaiting: '等待你在电脑上确认',
+  activityQueued: (count) => `排队中（${count}）`,
+  activityWorkingQueued: (count) => `执行中 · 排队中（${count}）`,
+  activityQueuedLabel: '排队',
+  activityYes: '是',
+  activityNo: '否',
+
+  sendCardTitle: '给微信发消息',
+  messageLabel: '消息内容',
+  messagePlaceholder: '输入要发送到微信的文本',
+  sendButton: '发送',
+  sendEmpty: '消息不能为空。',
+
+  contextCardTitle: '上下文操作',
+  contextHint: '操作会作用于微信与桌面共享的 Home Chat。',
+  compactLabel: '压缩说明（可选）',
+  compactPlaceholder: '例如：保留部署约定和待办事项',
+  compactButton: '压缩上下文（/compact）',
+  compactUnsupportedHint: '当前 Agent 不支持附带压缩说明，将直接执行 /compact。',
+  clearButton: '清空上下文（/clear）',
+  clearConfirmButton: '确认清空',
+  clearWarning: '会清空与桌面共享的 Home Chat 上下文。',
+
+  statusOnline: '在线',
+  statusLoggedOut: '未登录',
+  statusExpired: '登录过期',
+  statusReconnecting: '重连中',
+  statusNotSignedInTooltip: '微信连接器 · 未登录。打开面板扫码登录微信。',
+  statusSigningInTooltip: '微信连接器 · 正在登录微信。',
+  statusLoginErrorPrefix: '微信连接器 · 登录失败：',
+  statusOnlineTooltip: '微信连接器 · 在线',
+  statusReconnectingTooltip: '微信连接器 · 正在重新连接微信',
+  statusBotLabel: 'Bot',
+  statusModelLabel: '模型',
+  statusNoBot: '尚未选择 Bot'
 }
 
 const EN: UiStrings = {
   title: 'WeChat Bridge',
-  subtitle: 'Connects WeChat messages to Orca through the local orca-im-bridge service',
-  metaGlobal: 'Global, independent of the current branch',
-  online: 'Online',
-  offline: 'Offline',
-  refreshLabel: 'Refresh status',
-  refreshTooltip: 'Re-read status and health check',
-  loading: 'Loading status',
-  loadingStatus: 'Reading WeChat bridge status…',
+  badgeLoggedIn: 'Signed in',
+  badgeLoggedOut: 'Not signed in',
+  badgeExpired: 'Sign-in expired',
+  badgeReconnecting: 'Disconnected (reconnecting)',
   langZh: '中文',
   langEn: 'EN',
   langZhTooltip: 'Switch to Chinese',
   langEnTooltip: 'Switch to English',
-  updatedPrefix: 'Updated',
+  refreshLabel: 'Refresh',
+  refreshTooltip: 'Refresh status',
+  loading: 'Loading…',
+  loadingStatus: 'Loading status…',
+  unknownError: 'Unknown error',
   noticeDone: 'Done',
   noticeWarning: 'Notice',
-  noticeFailed: 'Failed',
-  statusTitle: 'Running status',
-  daemonLabel: 'Bridge service',
-  daemonOnline: 'Online',
-  daemonOnlineStatusFailed: 'Online (status check failed)',
-  daemonOffline: 'Offline',
-  botNameLabel: 'Bot',
-  accountLabel: 'WeChat account',
-  ownerLabel: 'Bound owner',
-  ownerNotBound: 'Not bound',
-  modelLabel: 'Current model',
-  sessionLabel: 'Current chat',
-  sessionNone: 'No chat yet',
-  contextLabel: 'Context token',
-  contextPresent: 'Present',
-  contextNone: 'None',
-  contextHint: 'The context token is what the bridge uses to reply on WeChat and is managed automatically; without it replies may not go through.',
-  contextInfoLabel: 'About the context token',
-  dataDirLabel: 'Data folder',
-  offlineFallbackTitle: 'Bridge service offline',
-  statusErrorTitle: 'The bridge returned an error',
-  statusErrorFallback: 'The status check failed.',
-  healthTitle: 'Health check',
-  healthSource: 'Reads state/sessions.json',
-  healthOkTitle: 'All good',
-  healthOkDetail: 'No stuck messages, no paused model and no model chat waiting for a re-check.',
-  healthInfoLabel: 'About the health check',
-  healthUnavailableTitle: "Can't read conversation state",
-  bindingsTitle: 'Models and their conversations',
-  boundSessionsPrefix: 'Bound chats: ',
-  currentTag: ' (current)',
-  listSeparator: ', ',
-  actionsTitle: 'Actions',
-  messageLabel: 'Message (Markdown)',
-  messagePlaceholder: "Sent to the bound owner's WeChat as the bot…",
-  sendButton: 'Send',
-  sendEmpty: 'Type a message to send first.',
-  newSessionButton: 'New chat',
-  newSessionTooltip: 'Same as sending /new in WeChat: clears a stuck unconfirmed message and starts a new conversation',
-  pendingBadge: (count) => (count === 1 ? '1 unconfirmed' : `${count} unconfirmed`),
-  sessionHelp: 'Same as sending /new in WeChat: clears a stuck unconfirmed message and starts a new conversation.',
-  modelLabelInput: 'Switch model',
-  modelPlaceholder: 'default, claude, codex, gemini or agent:model[:effort]',
-  modelHint: 'e.g. claude:claude-opus-4-5:high (agent:model[:effort])',
-  modelEmpty: 'Enter a model to switch to (a preset name, or agent:model[:effort]).',
-  switchModelButton: 'Switch model',
-  switchModelTooltip: 'Switch to the model you entered (same as /model <model> in WeChat)',
-  moreTitle: 'More actions: compact / clear context',
-  compactButton: 'Compact context /compact',
-  compactTooltip: 'Summarise the current conversation to free up context (same as /compact in WeChat)',
-  compactLabel: 'What to keep when compacting (optional)',
-  compactPlaceholder: 'e.g. keep recent model switches and TODOs',
-  clearButton: 'Clear context /clear',
-  clearTooltip: 'Clear the current conversation context and start over (same as /clear in WeChat)',
-  actionsOfflineHint: 'Actions are unavailable while the bridge service is offline; refresh in the top-right corner once it is back.',
+  noticeFailed: 'Action failed',
   refreshFailedPrefix: 'Refresh failed: ',
   actionFailedPrefix: 'Action failed: ',
-  timeoutMessage:
-    'Timed out waiting for the WeChat bridge; the action may still be running on the bridge side. Refresh in a moment to check.',
-  languageFailedPrefix: 'Could not switch language: ',
-  unknownError: 'unknown error'
+  timeoutMessage: 'The action timed out. Please try again.',
+  languageFailedPrefix: 'Could not change language: ',
+  cancelButton: 'Cancel',
+
+  loginCardTitle: 'WeChat sign-in',
+  loginLoggedOutTitle: 'WeChat is not signed in',
+  loginLoggedOutText: 'Click the button below to get a login QR code, then scan it with WeChat on your phone and confirm.',
+  loginButton: 'Sign in with WeChat',
+  loginExpiredTitle: 'Sign-in expired',
+  loginExpiredText: 'Your WeChat session expired (-14). Please sign in again.',
+  loginReloginButton: 'Sign in again',
+  loginErrorTitle: 'Sign-in failed',
+  loginLoggingInTitle: 'Getting a QR code…',
+  loginLoggingInText: 'Requesting a login QR code from WeChat.',
+  qrWaitTitle: 'Waiting for scan',
+  qrWaitText: 'Scan the QR code below with WeChat on your phone and confirm the sign-in.',
+  qrRefreshedTitle: (count, max) => `QR expired; refreshed automatically (${count}/${max})`,
+  qrRefreshedText: 'Scan the new QR code with WeChat on your phone.',
+  qrScannedTitle: 'QR scanned',
+  qrScannedText: 'Confirm the sign-in on WeChat on your phone.',
+  qrExpiredTitle: 'QR code expired',
+  qrExpiredText: 'The QR code is still expired after automatic refreshes. Click "Regenerate QR code".',
+  qrLabel: 'Login QR code',
+  qrOpenButton: 'Open QR code in system viewer',
+  qrRegenerateButton: 'Regenerate QR code',
+  qrCancelButton: 'Cancel sign-in',
+  qrLinkLabel: 'Login link (do not share)',
+  qrUnavailable: 'Cannot show the QR code: ',
+  accountLabel: 'Account',
+  ownerLabel: 'Owner',
+  loggedInAtLabel: 'Signed in',
+  logoutButton: 'Sign out',
+  logoutConfirmButton: 'Confirm sign-out',
+  logoutWarning: 'Signing out stops WeChat polling and removes the stored credentials on this computer.',
+
+  connBackoffTitle: 'Disconnected, reconnecting…',
+  connFailures: (count) => `${count} consecutive failure${count === 1 ? '' : 's'}`,
+  nextRetry: (time) => `Next retry: ${time}`,
+  connOfflineTitle: 'Disconnected',
+  connOfflineText: 'The WeChat connection dropped. Check your network and refresh in the top-right corner.',
+  connLastErrorPrefix: 'Error: ',
+  runtimeUnavailableTitle: 'Cannot reach Orca',
+  runtimeUnavailableText: 'Cannot reach Orca (make sure Orca is running), then refresh in the top-right corner.',
+
+  botCardTitle: 'Bot & Home Chat',
+  botSelectLabel: 'Bot',
+  botSelectPlaceholder: 'Choose an existing Bot',
+  botPausedSuffix: ' (paused)',
+  botSelectHint: 'Only existing Bots are listed; no Bot or chat is created.',
+  botPausedTag: 'paused',
+  botMissingTitle: 'Selected Bot is missing',
+  botMissingText: 'The selected Bot may have been deleted. Pick another existing Bot above.',
+  botNone: 'No local Bots found. Configure a local Bot in Orca first.',
+  homeChatLabel: 'Current Home Chat',
+  homeChatNone: 'No Home Chat yet: open the Home Chat for the selected Bot in Orca first (the bridge never creates a chat).',
+  homeChatMissingTitle: 'Home Chat missing',
+  homeChatMissingText: 'This Bot has no Home Chat: open it in Orca first; the bridge never creates one.',
+  homeChatClosedTitle: 'Home Chat is closed',
+  homeChatClosedText: 'The Home Chat is closed; it will be reopened automatically when a WeChat message arrives or the Bot changes.',
+  homeChatTitleLabel: 'Title',
+  homeChatIdLabel: 'Short id',
+  homeChatStateLabel: 'State',
+  homeChatStateOk: 'Open',
+  homeChatStateClosed: 'Closed',
+  homeChatStateMissing: 'Missing',
+  homeChatStateUnknown: 'Unknown',
+  botNameLabel: 'Bot',
+  sharedHomeChatNote: 'WeChat and the desktop share this Home Chat.',
+  modelLabel: 'Model',
+  modelPlaceholder: 'Choose a model',
+  effortLabel: 'Effort',
+  effortPlaceholder: 'Choose effort',
+  applyButton: 'Apply',
+  modelNone: 'No switchable model information is available.',
+  activityLabel: 'Activity',
+  activityIdle: 'Idle',
+  activityWorking: 'Working',
+  activityAwaiting: 'Waiting for you on the desktop',
+  activityQueued: (count) => `Queued (${count})`,
+  activityWorkingQueued: (count) => `Working · queued (${count})`,
+  activityQueuedLabel: 'Queued',
+  activityYes: 'Yes',
+  activityNo: 'No',
+
+  sendCardTitle: 'Message WeChat',
+  messageLabel: 'Message',
+  messagePlaceholder: 'Type a message to send to WeChat',
+  sendButton: 'Send',
+  sendEmpty: 'Message cannot be empty.',
+
+  contextCardTitle: 'Context actions',
+  contextHint: 'These actions affect the Home Chat shared by WeChat and the desktop.',
+  compactLabel: 'Compaction instructions (optional)',
+  compactPlaceholder: 'For example: keep deployment conventions and TODOs',
+  compactButton: 'Compact context (/compact)',
+  compactUnsupportedHint: 'The current agent does not accept compaction instructions; /compact runs without them.',
+  clearButton: 'Clear context (/clear)',
+  clearConfirmButton: 'Confirm clear',
+  clearWarning: 'This clears the Home Chat context shared with the desktop.',
+
+  statusOnline: 'Online',
+  statusLoggedOut: 'Not signed in',
+  statusExpired: 'Login expired',
+  statusReconnecting: 'Reconnecting',
+  statusNotSignedInTooltip: 'WeChat Bridge · Not signed in. Open the panel to sign in with WeChat.',
+  statusSigningInTooltip: 'WeChat Bridge · Signing in with WeChat.',
+  statusLoginErrorPrefix: 'WeChat Bridge · Sign-in failed: ',
+  statusOnlineTooltip: 'WeChat Bridge · Online',
+  statusReconnectingTooltip: 'WeChat Bridge · Reconnecting to WeChat',
+  statusBotLabel: 'Bot',
+  statusModelLabel: 'Model',
+  statusNoBot: 'No Bot selected'
 }
 
-const STRINGS: Record<UiLanguage, UiStrings> = { 'zh-CN': ZH, en: EN }
-
-const SESSION_STATE: Record<UiLanguage, Record<string, string>> = {
-  'zh-CN': {
-    working: '进行中',
-    done: '已完成',
-    idle: '空闲',
-    missing: '找不到对话',
-    waiting: '等待中',
-    blocked: '等待处理',
-    unknown: '未知',
-    none: '还没有对话'
-  },
-  en: {
-    working: 'Working',
-    done: 'Done',
-    idle: 'Idle',
-    missing: 'Chat missing',
-    waiting: 'Waiting',
-    blocked: 'Blocked',
-    unknown: 'Unknown',
-    none: 'No chat yet'
-  }
-}
+const TABLES: Record<UiLanguage, UiStrings> = { 'zh-CN': ZH, en: EN }
 
 export function uiStrings(lang: UiLanguage): UiStrings {
-  return STRINGS[lang]
+  return TABLES[lang]
 }
 
-/** Maps the daemon's `session_state` to a plain word; unknown values are shown as-is. */
-export function sessionStateText(lang: UiLanguage, raw: string): string {
-  const key = raw.trim().toLowerCase()
-  return SESSION_STATE[lang][key] ?? raw
-}
-
-/** Short title of the offline callout: what went wrong, without the technical wording. */
-export function offlineTitle(lang: UiLanguage, info: OfflineInfo | undefined): string {
-  const code = info?.code ?? 'unknown'
-  if (lang === 'zh-CN') {
-    switch (code) {
-      case 'endpoint_missing':
-        return '没检测到本机微信桥'
-      case 'endpoint_unreadable':
-        return '读不到微信桥的连接信息'
-      case 'endpoint_invalid_json':
-        return '微信桥的连接信息损坏'
-      case 'endpoint_invalid':
-        return '微信桥的连接信息不对'
-      case 'connection_refused':
-      case 'connect_error':
-        return '连不上微信桥服务'
-      case 'connection_reset':
-      case 'connection_closed':
-        return '微信桥断开了连接'
-      case 'connect_timeout':
-      case 'timeout':
-        return '微信桥没有回应'
-      case 'request_too_large':
-        return '要发送的内容太长'
-      case 'response_too_large':
-      case 'response_invalid_json':
-      case 'response_not_object':
-        return '微信桥返回的内容异常'
-      case 'refresh_failed':
-        return '刷新状态失败'
-      default:
-        return ZH.offlineFallbackTitle
-    }
-  }
-  switch (code) {
-    case 'endpoint_missing':
-      return 'Weixin bridge not found'
-    case 'endpoint_unreadable':
-      return "Can't read the bridge connection file"
-    case 'endpoint_invalid_json':
-      return 'Bridge connection file is damaged'
-    case 'endpoint_invalid':
-      return 'Bridge connection file is not valid'
-    case 'connection_refused':
-    case 'connect_error':
-      return "Can't reach the WeChat bridge"
-    case 'connection_reset':
-    case 'connection_closed':
-      return 'The bridge dropped the connection'
-    case 'connect_timeout':
-    case 'timeout':
-      return 'The bridge did not respond'
-    case 'request_too_large':
-      return 'The content is too large'
-    case 'response_too_large':
-    case 'response_invalid_json':
-    case 'response_not_object':
-      return 'The bridge returned an unexpected answer'
-    case 'refresh_failed':
-      return 'Could not refresh the status'
-    default:
-      return EN.offlineFallbackTitle
-  }
-}
-
-/**
- * Why the bridge could not be reached: one plain sentence plus one next step. Raw system detail
- * (an errno code) is kept in parentheses only where it helps.
- */
-export function offlineText(lang: UiLanguage, info: OfflineInfo | undefined): string {
-  const code = info?.code ?? 'unknown'
-  const d = info?.detail
-  if (lang === 'zh-CN') {
-    switch (code) {
-      case 'endpoint_missing':
-        return '请先安装并登录 orca-im-bridge（微信桥服务），装好后再点右上角刷新。'
-      case 'endpoint_unreadable':
-        return `读取 state/bridge.endpoint.json 失败（${d || '读取失败'}）：请检查数据目录权限，然后点右上角刷新。`
-      case 'endpoint_invalid_json':
-        return '连接信息文件坏了：请重新登录 orca-im-bridge 生成新的连接信息，然后点右上角刷新。'
-      case 'endpoint_invalid':
-        return '连接信息不对：请重新登录 orca-im-bridge 生成新的连接信息，然后点右上角刷新。'
-      case 'connection_refused':
-        return '微信桥服务可能没有在运行（比如计划任务停了）。请在终端运行 wx-ctl status 查看，恢复后点右上角刷新。'
-      case 'connection_reset':
-      case 'connection_closed':
-        return '请等几秒再点右上角刷新；如果一直这样，在终端运行 wx-ctl status 检查服务。'
-      case 'connect_timeout':
-      case 'timeout':
-        return '服务可能正忙（例如在校验模型），请等几秒再点右上角刷新。'
-      case 'connect_error':
-        return `连不上本机的微信桥服务（${d || '未知错误'}）：请确认 orca-im-bridge 正在运行，然后点右上角刷新。`
-      case 'request_too_large':
-        return '内容超过 256 KiB 上限，请缩短后重试。'
-      case 'response_too_large':
-        return '返回的内容超过 256 KiB 上限：请点右上角刷新重试。'
-      case 'response_invalid_json':
-      case 'response_not_object':
-        return '返回的内容看不懂：请点右上角刷新重试；如果一直这样，重启 orca-im-bridge 服务。'
-      case 'refresh_failed':
-        return '可能没有连上微信桥服务：请点右上角刷新重试。'
-      default:
-        return `连不上本机的微信桥服务（orca-im-bridge）${d ? `（${d}）` : ''}：请确认或重启 orca-im-bridge，然后点右上角刷新。`
-    }
-  }
-  switch (code) {
-    case 'endpoint_missing':
-      return 'Install and sign in to orca-im-bridge (the WeChat bridge service) first, then refresh in the top-right corner.'
-    case 'endpoint_unreadable':
-      return `Could not read state/bridge.endpoint.json (${d || 'read failed'}): check the data folder permissions, then refresh in the top-right corner.`
-    case 'endpoint_invalid_json':
-      return 'The connection file is damaged: sign in to orca-im-bridge again to create a new one, then refresh in the top-right corner.'
-    case 'endpoint_invalid':
-      return 'The connection file is not valid: sign in to orca-im-bridge again to create a new one, then refresh in the top-right corner.'
-    case 'connection_refused':
-      return 'The bridge service may not be running (for example its scheduled task stopped). Run wx-ctl status in a terminal, then refresh in the top-right corner.'
-    case 'connection_reset':
-    case 'connection_closed':
-      return 'Wait a few seconds and refresh in the top-right corner; if it keeps happening, run wx-ctl status to check the service.'
-    case 'connect_timeout':
-    case 'timeout':
-      return 'The service may be busy (for example verifying the model); wait a few seconds and refresh in the top-right corner.'
-    case 'connect_error':
-      return `Could not connect to the local bridge service (${d || 'unknown error'}): make sure orca-im-bridge is running, then refresh in the top-right corner.`
-    case 'request_too_large':
-      return 'The content exceeds the 256 KiB limit; shorten it and try again.'
-    case 'response_too_large':
-      return 'The answer exceeds the 256 KiB limit; refresh in the top-right corner to try again.'
-    case 'response_invalid_json':
-    case 'response_not_object':
-      return 'The answer could not be read: refresh in the top-right corner, and restart orca-im-bridge if it keeps happening.'
-    case 'refresh_failed':
-      return 'The bridge service may be unreachable; refresh in the top-right corner to try again.'
-    default:
-      return `Could not reach the local WeChat bridge service (orca-im-bridge)${d ? ` (${d})` : ''}: make sure orca-im-bridge is running, then refresh in the top-right corner.`
-  }
-}
-
-/** Why state/sessions.json cannot be diagnosed, in plain words. */
-export function diagnosticsErrorText(lang: UiLanguage, error: DiagnosticsErrorInfo | undefined): string {
-  const d = error?.detail
-  if (lang === 'zh-CN') {
-    switch (error?.code) {
-      case 'sessions_missing':
-        return '没找到 state/sessions.json：微信桥可能还没初始化过对话'
-      case 'sessions_unreadable':
-        return `读取 state/sessions.json 失败（${d || '读取失败'}）`
-      case 'sessions_invalid_json':
-        return 'state/sessions.json 内容损坏（不是合法的 JSON）'
-      case 'no_peers':
-        return 'state/sessions.json 里没有 peers 字段，无法判断状态'
-      case 'no_owner':
-        return '还没有绑定主人（peers 为空），暂时没有可检查的对话'
-      default:
-        return d || '读不到对话状态文件，健康诊断暂时不可用。'
-    }
-  }
-  switch (error?.code) {
-    case 'sessions_missing':
-      return 'state/sessions.json not found: the bridge may not have initialized a conversation yet'
-    case 'sessions_unreadable':
-      return `Could not read state/sessions.json (${d || 'read failed'})`
-    case 'sessions_invalid_json':
-      return 'state/sessions.json is not valid JSON'
-    case 'no_peers':
-      return 'state/sessions.json has no peers field'
-    case 'no_owner':
-      return 'state/sessions.json has no bound owner yet (peers is empty)'
-    default:
-      return d || 'Cannot read the conversation state file, so the health check is unavailable.'
-  }
-}
-
-function pendingWho(lang: UiLanguage, items: PendingOperationInfo[]): string {
-  if (lang === 'zh-CN') {
-    return items
-      .map(
-        (item) =>
-          `${item.model ? `${item.model} ` : ''}对话 ${item.short}${item.worktree ? `（${item.worktree}）` : ''}`
-      )
-      .join('、')
-  }
-  return items
-    .map(
-      (item) => `${item.model ? `${item.model} ` : ''}chat ${item.short}${item.worktree ? ` (${item.worktree})` : ''}`
-    )
-    .join(', ')
-}
-
-/** Title and one-sentence explanation of a health problem. */
-export function problemText(lang: UiLanguage, problem: DiagnosticProblem): { title: string; detail: string } {
-  if (lang === 'zh-CN') {
-    switch (problem.kind) {
-      case 'pending': {
-        const who = pendingWho(lang, problem.items)
-        return {
-          title: `有 ${problem.count} 条上一轮消息没确认（可能卡住了）`,
-          detail: `微信桥记录了一次回复，但没等到 Orca 确认它已发出（${who}）。点下方「换新会话」即可清掉它并重新开始；如果是刚发的消息，等几秒再点右上角刷新。`
-        }
-      }
-      case 'model_paused':
-        return {
-          title: '模型被暂停了（model_paused）',
-          detail:
-            '当前模型的校验没通过或发生冲突，微信转发已暂停。请在微信里发送 /model 重新选择模型，或发送 /new 开一段新对话再试。'
-        }
-      case 'model_retry': {
-        const subject =
-          problem.model && problem.short
-            ? `模型 ${problem.model} 的对话 ${problem.short}`
-            : problem.model
-              ? `模型 ${problem.model}`
-              : problem.short
-                ? `对话 ${problem.short}`
-                : '模型对话'
-        return {
-          title: '模型对话需要重新检查（model_retry）',
-          detail: `${subject} 上次校验没通过，微信桥会自动重试：在微信里发送 /status 或重发一条消息即可触发检查。`
-        }
-      }
-    }
-  }
-  switch (problem.kind) {
-    case 'pending': {
-      const who = pendingWho(lang, problem.items)
-      return {
-        title:
-          problem.count === 1
-            ? '1 message from last turn is unconfirmed (possibly stuck)'
-            : `${problem.count} messages from last turn are unconfirmed (possibly stuck)`,
-        detail: `The bridge recorded a reply but never got Orca's confirmation that it was delivered (${who}). Click "New chat" below to clear it and start over; if you just sent a message, wait a few seconds and refresh in the top-right corner.`
-      }
-    }
-    case 'model_paused':
-      return {
-        title: 'Model paused (model_paused)',
-        detail:
-          'The current model failed its check or conflicted with another one, so WeChat forwarding is paused. Send /model in WeChat to pick a model again, or send /new to start a new chat and try again.'
-      }
-    case 'model_retry': {
-      const subject =
-        problem.model && problem.short
-          ? `Model ${problem.model} chat ${problem.short}`
-          : problem.model
-            ? `Model ${problem.model}`
-            : problem.short
-              ? `Chat ${problem.short}`
-              : 'This model chat'
-      return {
-        title: 'Model chat needs a re-check (model_retry)',
-        detail: `${subject} failed its last check and the bridge will retry automatically: send /status in WeChat or resend a message to trigger a check.`
-      }
-    }
-  }
-}
-
-/** Short one-line diagnosis used in the status bar tooltip. */
-export function diagnosticsSummary(lang: UiLanguage, diagnostics: WeChatDiagnostics): string {
-  if (!diagnostics.available) return diagnosticsErrorText(lang, diagnostics.error)
-  if (diagnostics.problems.length === 0) {
-    return lang === 'zh-CN' ? ZH.healthOkTitle : EN.healthOkTitle
-  }
-  return diagnostics.problems
-    .map((problem) => problemText(lang, problem).title)
-    .join(lang === 'zh-CN' ? '；' : '; ')
-}
-
-function escapeText(value: unknown): string {
-  return typeof value === 'string' ? value : ''
-}
-
-/** The notice text for an action result, in the given language. */
-export function actionResultText(lang: UiLanguage, result: WeChatActionResult): string {
-  const zh = lang === 'zh-CN'
-  const error = result.error && result.error.length > 0 ? result.error : undefined
-  const bridgeNotOk = zh ? '微信桥没有返回成功' : 'the bridge did not return ok'
-  const offline = (): string => offlineText(lang, result.offline)
-  const label = escapeText(result.label)
-  const short = escapeText(result.short)
-  switch (result.kind) {
-    case 'send-ok': {
-      const count = typeof result.count === 'number' ? result.count : 0
-      if (zh) {
-        return count > 0 ? `已发送到绑定主人的微信（${count} 条消息）。` : '已发送到绑定主人的微信。'
-      }
-      return count > 0
-        ? `Sent to the owner's WeChat (${count} message${count === 1 ? '' : 's'}).`
-        : "Sent to the owner's WeChat."
-    }
-    case 'send-empty':
-      return zh ? ZH.sendEmpty : 'Message cannot be empty.'
-    case 'send-too-long': {
-      const max = typeof result.max === 'number' ? result.max : 0
-      return zh
-        ? `消息太长了（最多 ${max} 个字符）。`
-        : `Message is too long (at most ${max} characters).`
-    }
-    case 'send-failed-offline':
-      return zh ? `发送失败：${offline()}` : `Send failed: ${offline()}`
-    case 'send-failed':
-      return zh ? `发送失败：${error ?? bridgeNotOk}` : `Send failed: ${error ?? bridgeNotOk}`
-    case 'new-session-ok': {
-      if (zh) {
-        return `已开启新对话：${label}${short ? `（对话 ${short}${result.created ? '，新建' : ''}）` : ''}。上一轮卡住的待确认也清掉了。`
-      }
-      return `Started a new chat: ${label}${short ? ` (chat ${short}${result.created ? ', created' : ''})` : ''}. Any stuck unconfirmed message from the old chat is cleared too.`
-    }
-    case 'new-session-failed-offline':
-      return zh ? `换新会话失败：${offline()}` : `New chat failed: ${offline()}`
-    case 'new-session-no-model':
-      return zh
-        ? '换新会话失败：查不到当前模型（active_model）。'
-        : 'New chat failed: cannot determine the current model (active_model).'
-    case 'new-session-failed':
-      return zh ? `换新会话失败：${error ?? bridgeNotOk}` : `New chat failed: ${error ?? bridgeNotOk}`
-    case 'switch-model-ok': {
-      if (zh) {
-        return `已切换到模型 ${label}${short ? `（对话 ${short}${result.created ? '，新建' : ''}）` : ''}。`
-      }
-      return `Switched to model ${label}${short ? ` (chat ${short}${result.created ? ', created' : ''})` : ''}.`
-    }
-    case 'switch-model-empty':
-      return zh ? ZH.modelEmpty : 'Enter a model to switch to (a preset name, or agent:model[:effort]).'
-    case 'switch-model-failed-offline':
-      return zh ? `切换模型失败：${offline()}` : `Switch model failed: ${offline()}`
-    case 'switch-model-failed':
-      return zh ? `切换模型失败：${error ?? bridgeNotOk}` : `Switch model failed: ${error ?? bridgeNotOk}`
-    case 'compact-ok':
-      return result.detail && result.detail.length > 0 ? result.detail : zh ? '已执行 /compact。' : 'Ran /compact.'
-    case 'compact-failed-offline':
-      return zh ? `压缩上下文失败：${offline()}` : `/compact failed: ${offline()}`
-    case 'compact-failed':
-      return zh ? `压缩上下文失败：${error ?? bridgeNotOk}` : `/compact failed: ${error ?? bridgeNotOk}`
-    case 'clear-ok':
-      return result.detail && result.detail.length > 0 ? result.detail : zh ? '已执行 /clear。' : 'Ran /clear.'
-    case 'clear-failed-offline':
-      return zh ? `清空上下文失败：${offline()}` : `/clear failed: ${offline()}`
-    case 'clear-failed':
-      return zh ? `清空上下文失败：${error ?? bridgeNotOk}` : `/clear failed: ${error ?? bridgeNotOk}`
-    default:
-      return result.message
-  }
-}
-
-export function noticeTitle(lang: UiLanguage, tone: 'success' | 'danger' | 'warning'): string {
+export function noticeTitle(lang: UiLanguage, tone: NoticeTone): string {
   const t = uiStrings(lang)
   return tone === 'success' ? t.noticeDone : tone === 'warning' ? t.noticeWarning : t.noticeFailed
 }
+
+// --- Snapshot views ----------------------------------------------------------
+
+/** True when the iLink polling connection is down (backoff or a stopped poll loop with an error). */
+export function isReconnecting(connection: BridgeConnectionSnapshot): boolean {
+  if (connection.state === 'backoff') return true
+  if (connection.state === 'offline' && (connection.failures > 0 || !!connection.lastError)) return true
+  return false
+}
+
+export interface BadgeView {
+  text: string
+  tone: 'neutral' | 'success' | 'warning' | 'danger'
+}
+
+/** Header status badge derived from the snapshot. */
+export function badgeView(lang: UiLanguage, snapshot: BridgeSnapshotV2): BadgeView {
+  const t = uiStrings(lang)
+  if (snapshot.login.state === 'expired' || snapshot.connection.state === 'expired') {
+    return { text: t.badgeExpired, tone: 'danger' }
+  }
+  if (snapshot.login.state === 'logged_in') {
+    if (isReconnecting(snapshot.connection)) {
+      return { text: t.badgeReconnecting, tone: 'warning' }
+    }
+    return { text: t.badgeLoggedIn, tone: 'success' }
+  }
+  if (snapshot.login.state === 'logged_out') {
+    return { text: t.badgeLoggedOut, tone: 'neutral' }
+  }
+  return { text: t.badgeLoggedOut, tone: 'warning' }
+}
+
+export interface ActivityView {
+  text: string
+  tone: 'neutral' | 'accent' | 'success' | 'warning'
+}
+
+/** Human activity label: awaiting confirmation > working > queued > idle. */
+export function activityView(lang: UiLanguage, activity: BridgeActivityView | undefined): ActivityView {
+  const t = uiStrings(lang)
+  if (!activity) return { text: t.activityIdle, tone: 'success' }
+  if (activity.awaitingUser) return { text: t.activityAwaiting, tone: 'warning' }
+  if (activity.working && activity.queued > 0) {
+    return { text: t.activityWorkingQueued(activity.queued), tone: 'accent' }
+  }
+  if (activity.working) return { text: t.activityWorking, tone: 'accent' }
+  if (activity.queued > 0) return { text: t.activityQueued(activity.queued), tone: 'neutral' }
+  return { text: t.activityIdle, tone: 'success' }
+}
+
+export function homeChatStateView(
+  lang: UiLanguage,
+  state: BridgeHomeChatView['state']
+): { text: string; tone: 'neutral' | 'success' | 'warning' | 'danger' } {
+  const t = uiStrings(lang)
+  switch (state) {
+    case 'ok':
+      return { text: t.homeChatStateOk, tone: 'success' }
+    case 'closed':
+      return { text: t.homeChatStateClosed, tone: 'warning' }
+    case 'missing':
+      return { text: t.homeChatStateMissing, tone: 'danger' }
+    default:
+      return { text: t.homeChatStateUnknown, tone: 'neutral' }
+  }
+}
+
+/** Select option label: `Name · agent` plus a paused marker. */
+export function botOptionLabel(lang: UiLanguage, bot: Pick<BridgeBotView, 'name' | 'agent' | 'paused'>): string {
+  const t = uiStrings(lang)
+  return `${bot.name} · ${bot.agent}${bot.paused ? t.botPausedSuffix : ''}`
+}
+
+// --- Action results ----------------------------------------------------------
+
+const RUNNING_KINDS: ReadonlySet<ActionResultKind> = new Set(['compact-running', 'clear-running', 'running'])
+
+export function actionResultTone(result: Pick<ActionResultV2, 'ok' | 'kind'>): NoticeTone {
+  if (result.ok) return 'success'
+  if (RUNNING_KINDS.has(result.kind) || result.kind === 'busy' || result.kind === 'unsupported') {
+    return 'warning'
+  }
+  return 'danger'
+}
+
+function errorTail(zh: boolean, error: string | undefined): string {
+  const text = (error ?? '').trim()
+  if (!text) return ''
+  return `${zh ? '：' : ': '}${text}`
+}
+
+/** The notice text for an action result (or a background result pushed in a snapshot). */
+export function actionResultText(
+  lang: UiLanguage,
+  result: Pick<ActionResultV2, 'ok' | 'kind' | 'error' | 'detail' | 'snapshot'> & Partial<Pick<SnapshotNotice, 'at' | 'message'>>
+): string {
+  const zh = lang === 'zh-CN'
+  const t = uiStrings(lang)
+  const snapshot = result.snapshot
+  const kind: ActionResultKind = result.kind ?? 'failed'
+  const error = result.error
+  switch (kind) {
+    case 'send-ok':
+      return zh ? '已发送到微信。' : 'Sent to WeChat.'
+    case 'send-empty':
+      return zh ? t.sendEmpty : 'Message cannot be empty.'
+    case 'send-not-logged-in':
+      return zh ? '微信尚未登录，无法发送。' : 'WeChat is not signed in; cannot send.'
+    case 'send-failed':
+      return `${zh ? '发送到微信失败' : 'Sending to WeChat failed'}${errorTail(zh, error)}`
+    case 'select-bot-ok': {
+      const bot = snapshot.selectedBot
+      if (!bot) return zh ? '已切换 Bot。' : 'Switched Bot.'
+      const agent = bot.agent ? (zh ? `（${bot.agent}）` : ` (${bot.agent})`) : ''
+      const home = snapshot.homeChat?.title
+        ? zh
+          ? ` · Home Chat「${snapshot.homeChat.title}」`
+          : ` · Home Chat "${snapshot.homeChat.title}"`
+        : ''
+      return zh ? `已切换到 ${bot.name}${agent}${home}。` : `Switched to ${bot.name}${agent}${home}.`
+    }
+    case 'set-model-ok': {
+      const model = snapshot.model
+      if (!model) return zh ? '已应用模型设置。' : 'Applied model settings.'
+      const effort = model.effort ? ` · effort ${model.effort}` : ''
+      return zh ? `已切换模型为 ${model.label}${effort}。` : `Switched model to ${model.label}${effort}.`
+    }
+    case 'clear-ok':
+      return zh ? '已清空与桌面共享的 Home Chat 上下文。' : 'Cleared the Home Chat context shared with the desktop.'
+    case 'clear-running':
+      return zh
+        ? '清空已在后台继续执行，完成后会提示。'
+        : 'Clearing continues in the background; you will be notified when it finishes.'
+    case 'compact-ok':
+      return zh
+        ? '已压缩与桌面共享的 Home Chat 上下文。'
+        : 'Compacted the Home Chat context shared with the desktop.'
+    case 'compact-skipped':
+      return zh
+        ? 'Orca 跳过了压缩：当前会话无需压缩。'
+        : 'Orca skipped compaction: this chat does not need it.'
+    case 'compact-failed':
+      return `${zh ? '压缩上下文失败' : 'Compaction failed'}${errorTail(zh, error)}`
+    case 'compact-running':
+      return zh
+        ? '压缩已在后台继续执行，完成后会提示。'
+        : 'Compaction continues in the background; you will be notified when it finishes.'
+    case 'running':
+      return zh
+        ? '压缩已提交，但未在等待时间内确认完成，请在 Orca 查看结果。'
+        : 'Compaction was submitted but did not finish within the wait; check the result in Orca.'
+    case 'open-qr-ok':
+      return zh ? '已在系统查看器中打开二维码。' : 'Opened the QR code in the system viewer.'
+    case 'open-qr-failed':
+      return `${zh ? '无法打开二维码' : 'Could not open the QR code'}${errorTail(zh, error)}`
+    case 'open-qr-no-qr':
+      return zh ? '当前没有可打开的登录二维码。' : 'There is no login QR code to open.'
+    case 'logout-ok':
+      return zh ? '已退出登录。' : 'Signed out.'
+    case 'busy':
+      return `${zh ? '当前正忙，请稍后再试' : 'Something is still running; try again shortly'}${errorTail(zh, error)}`
+    case 'unsupported':
+      return `${zh ? '当前 Agent 不支持该操作' : 'The current agent does not support this action'}${errorTail(zh, error)}`
+    case 'missing':
+      return `${zh ? '找不到所需的对象' : 'The required item was not found'}${errorTail(zh, error)}`
+    case 'refused':
+      return `${zh ? 'Orca 拒绝了该操作' : 'Orca refused the action'}${errorTail(zh, error)}`
+    case 'no_bot':
+      return `${zh ? '还没有选择 Bot，请先选择已有 Bot' : 'No Bot selected; choose an existing Bot first'}${errorTail(zh, error)}`
+    case 'bot_missing':
+      return `${zh ? '所选 Bot 已不在本机，请重新选择' : 'The selected Bot is no longer available; choose another'}${errorTail(zh, error)}`
+    case 'no_home':
+      return `${zh ? '该 Bot 没有 Home Chat，请先在 Orca 中打开 Home Chat' : 'This Bot has no Home Chat; open it in Orca first'}${errorTail(zh, error)}`
+    case 'home_closed':
+      return `${zh ? 'Home Chat 已关闭，无法自动打开；请先在 Orca 中打开' : 'The Home Chat is closed and could not be reopened; open it in Orca first'}${errorTail(zh, error)}`
+    case 'home_chat':
+      return `${zh ? '无法解析 Home Chat' : 'Could not resolve the Home Chat'}${errorTail(zh, error)}`
+    case 'runtime_unavailable':
+      return `${zh ? '无法连接 Orca（请确认 Orca 正在运行）' : 'Cannot reach Orca (make sure Orca is running)'}${errorTail(zh, error)}`
+    case 'fence':
+      return `${zh ? '无法确认 Orca 会话版本，请打开该会话后重试' : 'Could not confirm the Orca session version; open the chat and retry'}${errorTail(zh, error)}`
+    case 'failed':
+    default:
+      return `${zh ? '操作失败' : 'Action failed'}${errorTail(zh, error)}`
+  }
+}
+
+// --- Status bar --------------------------------------------------------------
 
 export interface StatusBarView {
   text: string
@@ -665,49 +645,70 @@ export interface StatusBarView {
   tooltip: string
 }
 
-/** What the `wechat-status` status bar item shows, in the effective UI language. */
-export function statusBarView(lang: UiLanguage, snapshot: WeChatSnapshot): StatusBarView {
+function statusBarDetails(lang: UiLanguage, snapshot: BridgeSnapshotV2): string {
   const zh = lang === 'zh-CN'
-  const onlineText = zh ? '微信桥 · 在线' : 'WeChat Bridge online'
-  const offlineTextValue = zh ? '微信桥 · 离线' : 'WeChat Bridge offline'
-  if (!snapshot.online) {
-    const reason = offlineText(lang, snapshot.offlineReason)
+  const t = uiStrings(lang)
+  const parts: string[] = []
+  if (snapshot.selectedBot) {
+    const bot = snapshot.selectedBot
+    parts.push(
+      `${t.statusBotLabel}${zh ? '：' : ': '}${bot.name}${bot.agent ? (zh ? `（${bot.agent}）` : ` (${bot.agent})`) : ''}`
+    )
+  } else {
+    parts.push(t.statusNoBot)
+  }
+  if (snapshot.model) {
+    const effort = snapshot.model.effort ? (zh ? `（${snapshot.model.effort}）` : ` (${snapshot.model.effort})`) : ''
+    parts.push(`${t.statusModelLabel}${zh ? '：' : ': '}${snapshot.model.label}${effort}`)
+  }
+  return parts.join(zh ? ' · ' : ' · ')
+}
+
+/** What the `wechat-status` status bar item shows, in the effective UI language. */
+export function statusBarView(lang: UiLanguage, snapshot: BridgeSnapshotV2): StatusBarView {
+  const zh = lang === 'zh-CN'
+  const t = uiStrings(lang)
+  const prefix = zh ? '微信桥' : 'WeChat Bridge'
+  const separator = ' · '
+  if (snapshot.login.state === 'expired' || snapshot.connection.state === 'expired') {
     return {
-      text: offlineTextValue,
+      text: `${prefix}${separator}${t.statusExpired}`,
       tone: 'danger',
-      tooltip: zh ? `微信桥离线：${reason}` : `Bridge offline: ${reason}`
-    }
-  }
-  if (snapshot.status && !snapshot.status.ok) {
-    const reason = snapshot.status.error || (zh ? ZH.statusErrorFallback : EN.statusErrorFallback)
-    return {
-      text: onlineText,
-      tone: 'warning',
-      tooltip: zh ? `微信桥在线，但查询状态出错：${reason}` : `Bridge online, but the status check failed: ${reason}`
-    }
-  }
-  if (snapshot.diagnostics.problems.length > 0) {
-    return {
-      text: onlineText,
-      tone: 'warning',
       tooltip: zh
-        ? `在线；${diagnosticsSummary('zh-CN', snapshot.diagnostics)}`
-        : `Online; ${diagnosticsSummary('en', snapshot.diagnostics)}`
+        ? '微信桥 · 登录已过期，请打开面板重新登录微信。'
+        : 'WeChat Bridge · Sign-in expired. Open the panel to sign in again.'
     }
   }
-  if (!snapshot.diagnostics.available) {
-    const reason = diagnosticsErrorText(lang, snapshot.diagnostics.error)
+  if (snapshot.login.state !== 'logged_in') {
+    const signingIn =
+      snapshot.login.state === 'logging_in' ||
+      snapshot.login.state === 'qr_wait' ||
+      snapshot.login.state === 'qr_scanned' ||
+      snapshot.login.state === 'qr_expired'
+    if (snapshot.login.state === 'error' && snapshot.login.error) {
+      return {
+        text: `${prefix}${separator}${t.statusLoggedOut}`,
+        tone: 'warning',
+        tooltip: `${t.statusLoginErrorPrefix}${snapshot.login.error}`
+      }
+    }
     return {
-      text: onlineText,
-      tone: 'success',
-      tooltip: zh ? `在线；读不到对话状态：${reason}` : `Online; can't read conversation state: ${reason}`
+      text: `${prefix}${separator}${t.statusLoggedOut}`,
+      tone: signingIn ? 'warning' : 'neutral',
+      tooltip: signingIn ? t.statusSigningInTooltip : t.statusNotSignedInTooltip
+    }
+  }
+  const details = statusBarDetails(lang, snapshot)
+  if (isReconnecting(snapshot.connection)) {
+    return {
+      text: `${prefix}${separator}${t.statusReconnecting}`,
+      tone: 'warning',
+      tooltip: `${t.statusReconnectingTooltip}${zh ? ' · ' : ' · '}${details}`
     }
   }
   return {
-    text: onlineText,
+    text: `${prefix}${separator}${t.statusOnline}`,
     tone: 'success',
-    tooltip: zh
-      ? `在线；${diagnosticsSummary('zh-CN', snapshot.diagnostics)}`
-      : `Online; ${diagnosticsSummary('en', snapshot.diagnostics)}`
+    tooltip: `${t.statusOnlineTooltip}${zh ? ' · ' : ' · '}${details}`
   }
 }

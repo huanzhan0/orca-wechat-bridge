@@ -1,190 +1,193 @@
-// The panel <-> worker contract, declared once: src/panel.tsx and src/worker.ts both read it.
-// Nothing here carries the bridge IPC token, raw config.json fields, the full owner id or the
-// full Orca session id: only shortened/masked values reach the panel.
-// Text for the person is not baked into the snapshot: the worker sends stable kinds and codes
-// and src/i18n.ts renders them in the panel's current language, so switching language in the
-// panel takes effect immediately.
-export {}
+// Panel <-> worker protocol v2 (design §8.2). The worker returns stable `kind`s plus an English
+// `message` for logs/tests; the panel renders localized copy from src/i18n.ts. Raw host/Orca
+// error text is carried separately in `error` and shown as-is without translation.
+//
+// Snapshots never contain tokens, full owner ids, full account ids or login credentials. The QR
+// content is present only while the login flow is active (in memory / the snapshot push) and is
+// cleared when login completes, is cancelled or expires; it is never written to state.json.
 
-/** UI languages the panel ships. */
+export type LanguageSetting = 'auto' | 'zh-CN' | 'en'
 export type UiLanguage = 'zh-CN' | 'en'
+export type NoticeTone = 'success' | 'warning' | 'danger'
 
-/** Values of the plugin's `language` setting; `auto` follows Orca's UI language. */
-export type LanguageSetting = 'auto' | UiLanguage
+export type LoginPhase =
+  | 'logged_out'
+  | 'qr_wait'
+  | 'qr_scanned'
+  | 'qr_expired'
+  | 'logging_in'
+  | 'logged_in'
+  | 'expired'
+  | 'error'
 
-/** One model -> Orca session entry reported by the bridge `status` action. */
-export interface WeChatSessionRow {
-  model: string
-  short: string
-  current: boolean
+export interface BridgeQrView {
+  /** `qrcode_img_content` from iLink: short-lived login credential, never persisted. */
+  content: string
+  refreshCount: number
+  maxRefresh: number
 }
 
-/** The safe subset of the bridge `status` answer shown in the panel. */
-export interface WeChatStatusInfo {
-  ok: boolean
-  /** Raw error text from the daemon, shown as-is (never translated). */
-  error?: string
-  botName?: string
-  accountId?: string
-  /** Masked owner id (last 4 characters only). */
+export interface BridgeLoginSnapshot {
+  state: LoginPhase
+  qr?: BridgeQrView
+  /** Masked account id (prefix + domain), never the full id. */
+  accountMasked?: string
+  /** Last four characters of the owner id only (`…xxxx`). */
   ownerMasked?: string
-  activeModel?: string
-  modelLabel?: string
-  sessionShort?: string
-  sessionState?: string
-  hasContext?: boolean
-  sessions?: WeChatSessionRow[]
+  loggedInAt?: string
+  error?: string
 }
 
-export interface PendingOperationInfo {
-  short: string
-  model?: string
-  worktree?: string
+export type BridgeConnectionState = 'offline' | 'connecting' | 'online' | 'backoff' | 'expired'
+
+export interface BridgeConnectionSnapshot {
+  state: BridgeConnectionState
+  failures: number
+  nextRetryAt?: number
+  lastError?: string
 }
 
-export interface ModelBindingInfo {
-  model: string
-  short: string
-  request?: string
+export interface BridgeBotView {
+  id: string
+  name: string
+  agent: string
+  paused?: boolean
+  hasHomeChat: boolean
 }
 
-/** Why the worker's own read-only handshake could not reach the daemon. */
-export type OfflineCode =
-  | 'endpoint_missing'
-  | 'endpoint_unreadable'
-  | 'endpoint_invalid_json'
-  | 'endpoint_invalid'
-  | 'connection_refused'
-  | 'connection_reset'
-  | 'connect_timeout'
-  | 'connect_error'
-  | 'request_too_large'
-  | 'response_too_large'
-  | 'response_invalid_json'
-  | 'response_not_object'
-  | 'connection_closed'
-  | 'timeout'
-  | 'refresh_failed'
-  | 'unknown'
-
-export interface OfflineInfo {
-  code: OfflineCode
-  /** Raw system detail (error code, errno text) shown as-is when the code needs it. */
-  detail?: string
+export interface BridgeHomeChatView {
+  chatIdShort: string
+  title: string
+  state: 'ok' | 'closed' | 'missing' | 'unknown'
 }
 
-/** Why `state/sessions.json` cannot be diagnosed. */
-export type DiagnosticsErrorCode =
-  | 'sessions_missing'
-  | 'sessions_unreadable'
-  | 'sessions_invalid_json'
-  | 'no_peers'
-  | 'no_owner'
-  | 'unknown'
-
-export interface DiagnosticsErrorInfo {
-  code: DiagnosticsErrorCode
-  detail?: string
+export interface BridgeModelOption {
+  id: string
+  label: string
+  efforts: string[]
+  defaultEffort?: string
 }
 
-/** One health problem; src/i18n.ts turns each kind into a title and a plain explanation. */
-export type DiagnosticProblem =
-  | { kind: 'pending'; tone: 'danger'; count: number; items: PendingOperationInfo[] }
-  | { kind: 'model_paused'; tone: 'warning' }
-  | { kind: 'model_retry'; tone: 'warning'; model?: string; short?: string }
-
-/** Read-only diagnosis derived from `state/sessions.json`. */
-export interface WeChatDiagnostics {
-  available: boolean
-  error?: DiagnosticsErrorInfo
-  activeModel?: string
-  pending: PendingOperationInfo[]
-  paused: boolean
-  retry?: { key?: string; short?: string }
-  bindings: ModelBindingInfo[]
-  problems: DiagnosticProblem[]
+export interface BridgeModelView {
+  id: string
+  label: string
+  effort?: string
+  models: BridgeModelOption[]
+  /** True when the agent accepts optional `/compact` instructions. */
+  compactInstructions?: boolean
 }
 
-/** Everything the panel needs for the status card and the health section. */
-export interface WeChatSnapshot {
-  /** Milliseconds since the epoch when the worker read the bridge. */
+export interface BridgeActivityView {
+  working: boolean
+  queued: number
+  awaitingUser: boolean
+}
+
+export type BridgeBusyAction = 'login' | 'send' | 'setModel' | 'compact' | 'clear' | null
+
+export interface BridgeSnapshotV2 {
   fetchedAt: number
-  /** True when the local IPC handshake with the daemon answered. */
-  online: boolean
-  offlineReason?: OfflineInfo
-  status?: WeChatStatusInfo
-  diagnostics: WeChatDiagnostics
-  dataDir: string
-  /** `dataDir` for display: an `%LOCALAPPDATA%` prefix is shortened. */
-  dataDirLabel: string
+  login: BridgeLoginSnapshot
+  connection: BridgeConnectionSnapshot
+  runtime: { ok: boolean; error?: string }
+  bots: BridgeBotView[]
+  selectedBot?: { id: string; name: string; agent: string }
+  homeChat?: BridgeHomeChatView
+  model?: BridgeModelView
+  activity?: BridgeActivityView
+  busyAction: BridgeBusyAction
+  dataDirLabel?: string
 }
 
-/** What an action did, as a stable kind; the panel renders the sentence in its language. */
 export type ActionResultKind =
+  | 'failed'
+  | 'unsupported'
+  | 'busy'
+  | 'missing'
+  | 'refused'
+  | 'no_bot'
+  | 'bot_missing'
+  | 'no_home'
+  | 'home_closed'
+  | 'home_chat'
+  | 'runtime_unavailable'
+  | 'fence'
   | 'send-ok'
   | 'send-empty'
-  | 'send-too-long'
+  | 'send-not-logged-in'
   | 'send-failed'
-  | 'send-failed-offline'
-  | 'new-session-ok'
-  | 'new-session-failed'
-  | 'new-session-failed-offline'
-  | 'new-session-no-model'
-  | 'switch-model-ok'
-  | 'switch-model-empty'
-  | 'switch-model-failed'
-  | 'switch-model-failed-offline'
-  | 'compact-ok'
-  | 'compact-failed'
-  | 'compact-failed-offline'
+  | 'select-bot-ok'
+  | 'set-model-ok'
   | 'clear-ok'
-  | 'clear-failed'
-  | 'clear-failed-offline'
+  | 'compact-ok'
+  | 'compact-skipped'
+  | 'compact-failed'
+  | 'running'
+  | 'compact-running'
+  | 'clear-running'
+  | 'open-qr-ok'
+  | 'open-qr-failed'
+  | 'open-qr-no-qr'
+  | 'logout-ok'
 
-export interface WeChatActionResult {
+/** Result of a panel action, always carrying the latest snapshot. */
+export interface ActionResultV2 {
   ok: boolean
   kind: ActionResultKind
-  /** Raw daemon error text, shown as-is. Absent when the daemon returned no error message. */
-  error?: string
-  /** Set when the failure was a local transport problem instead of a daemon refusal. */
-  offline?: OfflineInfo
-  label?: string
-  short?: string
-  created?: boolean
-  count?: number
-  max?: number
-  /** The daemon's own success message (compact/clear), shown as-is when present. */
-  detail?: string
-  /** Always-English sentence for logs and tests; the panel renders `kind` in the UI language. */
+  /** Always-English sentence for logs and tests; the panel localizes `kind`. */
   message: string
-  snapshot: WeChatSnapshot
+  /** Raw host/Orca error text, shown as-is by the panel. Absent when there was no error. */
+  error?: string
+  /** Optional extra raw context (for example a coordinator success sentence). */
+  detail?: string
+  snapshot: BridgeSnapshot
+}
+
+/** A background action result carried to the panel through snapshot pushes. */
+export interface SnapshotNotice {
+  at: number
+  ok: boolean
+  kind: ActionResultKind
+  message: string
+  error?: string
+  detail?: string
+}
+
+/** Snapshot as posted by the worker; extends the coordinator snapshot with the last notice. */
+export interface BridgeSnapshot extends BridgeSnapshotV2 {
+  lastResult?: SnapshotNotice
 }
 
 declare module 'orca' {
   interface PluginRequests {
-    /** Last snapshot without re-reading the bridge. */
-    'wechat.state': { output: { snapshot: WeChatSnapshot } }
-    /**
-     * Re-reads the bridge status and state/sessions.json. `uiLang` is the language the panel
-     * resolved, so the status bar can follow it while the `language` setting is `auto`.
-     */
+    /** Last snapshot without re-probing Orca or iLink. */
+    'wechat.state': { output: { snapshot: BridgeSnapshot } }
+    /** Re-reads login / Bot / model / activity state. `uiLang` drives the status bar under `auto`. */
     'wechat.refresh': {
       input: { uiLang?: UiLanguage } | undefined
-      output: { snapshot: WeChatSnapshot }
+      output: { snapshot: BridgeSnapshot }
     }
-    /** Sends Markdown text to the bound owner's WeChat (IPC `send`). */
-    'wechat.send': { input: { text: string }; output: WeChatActionResult }
-    /** `/new`: switch_model on the active model with force_new=true; clears stuck pending. */
-    'wechat.newSession': { output: WeChatActionResult }
-    /** switch_model { model, force_new: false }; `model` is a preset name or agent:model[:effort]. */
-    'wechat.switchModel': { input: { model: string }; output: WeChatActionResult }
-    /** `/compact` on the current Orca chat, with optional focus instructions. */
-    'wechat.compact': { input: { instructions?: string }; output: WeChatActionResult }
-    /** `/clear` on the current Orca chat. */
-    'wechat.clear': { output: WeChatActionResult }
+    /** Starts QR login in the background (or regenerates a QR); the snapshot updates via pushes. */
+    'wechat.login.start': { output: { snapshot: BridgeSnapshot } }
+    /** Cancels the active QR login flow. */
+    'wechat.login.cancel': { output: { snapshot: BridgeSnapshot } }
+    /** Writes login-qr.png into the data directory and opens it with the system viewer. */
+    'wechat.login.openQr': { output: ActionResultV2 }
+    /** Stops polling, clears queued work and removes stored credentials. */
+    'wechat.logout': { output: { snapshot: BridgeSnapshot; result?: ActionResultV2 } }
+    /** Selects an existing local Bot and resolves its Home Chat. */
+    'wechat.selectBot': { input: { botId: string }; output: ActionResultV2 }
+    /** Switches the Home Chat model (and optional effort) via `agentSession.setOption`. */
+    'wechat.setModel': { input: { model: string; effort?: string }; output: ActionResultV2 }
+    /** Sends a plain text message to the bound owner's WeChat (does not wait for a Bot reply). */
+    'wechat.send': { input: { text: string }; output: ActionResultV2 }
+    /** Runs `/compact` in the background; returns `compact-running` when it outlives the wait. */
+    'wechat.compact': { input: { instructions?: string } | undefined; output: ActionResultV2 }
+    /** Runs `/clear` on the shared Home Chat in the background. */
+    'wechat.clear': { output: ActionResultV2 }
   }
   interface PluginPanelEvents {
-    /** Posted by the worker whenever the snapshot changes. */
-    'wechat.state': { snapshot: WeChatSnapshot }
+    /** Posted by the worker (throttled, on change) whenever the snapshot changes. */
+    'wechat.state': { snapshot: BridgeSnapshot }
   }
 }

@@ -112,6 +112,8 @@ export interface BridgeModelView {
   label: string
   effort?: string
   models: Array<{ id: string; label: string; efforts: string[]; defaultEffort?: string }>
+  /** True when the agent accepts optional `/compact` instructions (`options.compactInstructions`). */
+  compactInstructions?: boolean
 }
 
 export interface BridgeActivityView {
@@ -871,7 +873,8 @@ export class BridgeCoordinator {
         label: model.label,
         efforts: model.efforts.map((effort) => effort.value),
         ...(model.defaultEffort ? { defaultEffort: model.defaultEffort } : {})
-      }))
+      })),
+      ...(options.compactInstructions ? { compactInstructions: true } : {})
     }
     const changed = JSON.stringify(next) !== JSON.stringify(this.modelView)
     this.modelView = next
