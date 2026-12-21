@@ -801,3 +801,64 @@ test('push updates: connection badge, runtime unreachable and Bot/Home Chat anom
   assert.deepEqual(viewWithSwitch.refusals, [])
   await viewWithSwitch.unmount()
 })
+
+test('Bot rows render mascot Image when avatarAsset is valid and fall back to initial otherwise', async () => {
+  const view = await mount(panel, {
+    host: hostFor(
+      loggedInSnapshot({
+        bots: [
+          {
+            id: 'bot-mascot',
+            name: '管家',
+            agent: 'claude',
+            hasHomeChat: true,
+            avatarAsset: 'assets/mascots/K2.webp',
+            chats: [{ id: 'chat-1', title: 'Home', home: true }]
+          },
+          {
+            id: 'bot-upload',
+            name: '写作助手',
+            agent: 'codex',
+            hasHomeChat: true,
+            chats: [{ id: 'chat-2', title: 'Home', home: true }]
+          },
+          {
+            id: 'bot-bad',
+            name: '测试员',
+            agent: 'antigravity',
+            hasHomeChat: true,
+            avatarAsset: 'assets/mascots/../K2.webp',
+            chats: [{ id: 'chat-3', title: 'Home', home: true }]
+          },
+          {
+            id: 'bot-url',
+            name: '外链',
+            agent: 'claude',
+            hasHomeChat: true,
+            avatarAsset: 'https://example.com/a.webp',
+            chats: [{ id: 'chat-4', title: 'Home', home: true }]
+          }
+        ],
+        selectedBot: { id: 'bot-mascot', name: '管家', agent: 'claude' },
+        homeChat: { chatId: 'chat-1', chatIdShort: 'chat-1', title: 'Home', state: 'ok', home: true }
+      })
+    )
+  })
+  const images = view.findAll({ type: 'Image' })
+  assert.equal(images.length, 1)
+  assert.equal(images[0]?.props.src, 'assets/mascots/K2.webp')
+  assert.equal(images[0]?.props.alt, '')
+  assert.equal(images[0]?.props.size, 'full')
+  assert.equal(images[0]?.props.fit, 'cover')
+  assert.equal(images[0]?.props.rounded, true)
+
+  // Bots without a valid mascot asset fall back to their rounded monochrome initial badge.
+  assert.ok(view.find({ type: 'Text', text: '写' }))
+  assert.ok(view.find({ type: 'Text', text: '测' }))
+  assert.ok(view.find({ type: 'Text', text: '外' }))
+  assert.equal(view.find({ type: 'Text', text: '管' }), null)
+
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+  await view.unmount()
+})

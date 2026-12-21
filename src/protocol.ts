@@ -68,6 +68,8 @@ export interface BridgeBotView {
   agent: string
   paused?: boolean
   hasHomeChat: boolean
+  /** Plugin-relative bundled mascot WebP path (`assets/mascots/<ID>.webp`), matched by Bot UUID. */
+  avatarAsset?: string
   /** Unclosed chats belonging to this Bot (Home Chat first). */
   chats?: BridgeBotChatView[]
 }

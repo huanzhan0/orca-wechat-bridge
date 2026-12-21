@@ -39,6 +39,7 @@ const loggedInBase: Partial<BridgeSnapshotV2> = {
       name: '管家',
       agent: 'claude',
       hasHomeChat: true,
+      avatarAsset: 'assets/mascots/K2.webp',
       chats: [
         { id: 'chat-demo-home', title: 'Home', home: true, lastActivityAt: NOW - 3_600_000 },
         { id: 'chat-demo-xiaohei', title: '小黑', home: false, lastActivityAt: NOW - 420_000 },
@@ -52,6 +53,7 @@ const loggedInBase: Partial<BridgeSnapshotV2> = {
       agent: 'antigravity',
       paused: true,
       hasHomeChat: true,
+      avatarAsset: 'assets/mascots/R3.webp',
       chats: [{ id: 'chat-demo-2-home', title: 'Home', home: true, lastActivityAt: NOW - 432_000_000 }]
     }
   ],

@@ -18,6 +18,7 @@ import type {
   QrLoginOptions
 } from './ilink'
 import { extractAssistantText } from './ilink-format'
+import { readBotAvatarAssets } from './bot-avatars'
 import { LegacyImportError, defaultLegacyDataDir, loadLegacyLogin, probeLegacyLogin } from './legacy-import'
 import type { LegacyLogin } from './legacy-import'
 import { AttachmentError, attachmentShortReason } from './attachments'
@@ -114,6 +115,8 @@ export interface BridgeBotView {
   agent: string
   paused?: boolean
   hasHomeChat: boolean
+  /** Plugin-relative bundled mascot WebP path (`assets/mascots/<ID>.webp`), matched by Bot UUID. */
+  avatarAsset?: string
   chats?: BridgeBotChatView[]
 }
 
@@ -552,6 +555,8 @@ export interface BridgeCoordinatorOptions {
   legacyDir?: string
   /** Base URL validator for legacy import; defaults to the strict iLink host check. */
   legacyValidateBaseUrl?: (value: string) => string
+  /** Override for Orca's local bots directory (`~/.orca/bots`) when resolving mascot avatars. */
+  botAvatarsDir?: string
 }
 
 interface IncomingEvent {
@@ -682,6 +687,7 @@ export class BridgeCoordinator {
   private readonly logLimit: number
   private readonly legacyDirOption?: string
   private readonly legacyValidateBaseUrl?: (value: string) => string
+  private readonly botAvatarsDir?: string
   private legacyImportAvailable = false
   private legacyBridgeRunning = false
   private importingLegacy = false
@@ -705,6 +711,7 @@ export class BridgeCoordinator {
   private runtimeError?: string
   private localBots: LocalBot[] = []
   private chatsByBot = new Map<string, BridgeBotChatView[]>()
+  private avatarAssetsByBot = new Map<string, string>()
   private selectedBotAgent = ''
   private homeChatView?: BridgeHomeChatView
   private modelView?: BridgeModelView
@@ -769,6 +776,7 @@ export class BridgeCoordinator {
     this.logLimit = options.logLimit ?? 200
     this.legacyDirOption = options.legacyDir
     this.legacyValidateBaseUrl = options.legacyValidateBaseUrl
+    this.botAvatarsDir = options.botAvatarsDir
     this.dedup = new InboundDeduplicator({ now: this.now })
     this.ilink.setContextTokenListener((userId, token) => {
       void userId
@@ -837,12 +845,14 @@ export class BridgeCoordinator {
       runtime: { ok: this.runtimeOk, ...(this.runtimeError ? { error: this.runtimeError } : {}) },
       bots: this.localBots.map((bot) => {
         const chats = this.chatsByBot.get(bot.id)
+        const avatarAsset = this.avatarAssetsByBot.get(bot.id)
         return {
           id: bot.id,
           name: bot.name,
           agent: bot.agent,
           ...(bot.paused ? { paused: true } : {}),
           hasHomeChat: bot.hasHomeChat,
+          ...(avatarAsset ? { avatarAsset } : {}),
           ...(chats ? { chats: chats.map((chat) => ({ ...chat })) } : {})
         }
       }),
@@ -1081,12 +1091,17 @@ export class BridgeCoordinator {
 
   // --- runtime info --------------------------------------------------------
 
+  private async refreshAvatarAssets(): Promise<void> {
+    this.avatarAssetsByBot = await readBotAvatarAssets(this.botAvatarsDir)
+  }
+
   private async loadLocalBotsOrThrow(): Promise<LocalBot[]> {
     try {
       const bots = await this.runtime.listLocalBots()
       this.localBots = bots
       this.runtimeOk = true
       this.runtimeError = undefined
+      await this.refreshAvatarAssets()
       return bots
     } catch (error) {
       this.runtimeOk = false
@@ -1154,12 +1169,16 @@ export class BridgeCoordinator {
       this.runtimeError = formatRuntimeError(error)
       this.localBots = []
       this.chatsByBot.clear()
+      this.avatarAssetsByBot.clear()
       this.homeChatView = undefined
       this.modelView = undefined
       this.selectedBotAgent = ''
       return
     }
-    const allByBot = await this.refreshAllBotChats(this.localBots)
+    const [allByBot] = await Promise.all([
+      this.refreshAllBotChats(this.localBots),
+      this.refreshAvatarAssets()
+    ])
     const selected = this.state.selectedBot
     if (!selected) {
       this.homeChatView = undefined

@@ -273,4 +273,5 @@ docs/
 - `src/qr.ts` 的 QR 编码器是按 **ISO/IEC 18004** 标准原创实现的 TypeScript 版本；其标准 Reed-Solomon 分块表与 mask 罚分规则与 MIT 许可的 **`qrcode-generator`**（Kazuhiko Arase）及 **`node-qrcode`**（Soldair）实现一致，未内嵌第三方代码。PNG 兜底仅使用 Node 的 `node:zlib` 与原创 CRC32。
 - Orca 为独立产品；微信 / Weixin 是腾讯的商标。本插件是第三方非官方连接器。
 - **第三方声明（MIT License）**：`orca-im-bridge` © less55093-collab（<https://github.com/less55093-collab/orca-im-bridge>）；`qrcode-generator` © Kazuhiko Arase（<https://github.com/kazuhikoarase/qrcode-generator>）；`node-qrcode` © 其作者与贡献者（<https://github.com/soldair/node-qrcode>）。以上项目仅作为协议 / 标准参考与验证基准，本仓库未内嵌其源代码。
+- **内置吉祥物头像（MIT License）**：`assets/mascots/*.webp`（20 张 512×512 主图）来自 [stablyai/orca](https://github.com/stablyai/orca)（`src/shared/bot-mascots/`），© 2026 Lovecast Inc.，完整 MIT 许可文本见 [`assets/mascots/LICENSE`](../assets/mascots/LICENSE)。
 - [MIT License](../LICENSE) © 2026 zrishen

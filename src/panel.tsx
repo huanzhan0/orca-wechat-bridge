@@ -15,6 +15,7 @@ import {
   env,
   Heading,
   IconButton,
+  Image,
   List,
   ListItem,
   plugin,
@@ -663,6 +664,12 @@ function ConnectionCallout({ snap, t }: { snap: BridgeSnapshot; t: UiStrings }) 
   return null
 }
 
+const MASCOT_ASSET_PATTERN = /^assets\/mascots\/[A-Z][0-9]+\.webp$/
+
+function safeAvatarAsset(value: unknown): string | undefined {
+  return typeof value === 'string' && MASCOT_ASSET_PATTERN.test(value) ? value : undefined
+}
+
 function botInitial(name: string): string {
   const trimmed = (name ?? '').trim()
   if (!trimmed) return 'B'
@@ -726,6 +733,7 @@ function BotCard({
               home !== undefined &&
               boundNonHome &&
               (home.state === 'closed' || home.state === 'missing')
+            const avatarAsset = safeAvatarAsset(bot.avatarAsset)
 
             return (
               <Stack key={bot.id} gap="none">
@@ -741,20 +749,34 @@ function BotCard({
                         <Text size="xs" muted>
                           {isExpanded ? '▾' : '▸'}
                         </Text>
-                        <Box
-                          width={22}
-                          height={22}
-                          radius="md"
-                          background="muted"
-                          border
-                          align="center"
-                          justify="center"
-                          shrink={false}
-                        >
-                          <Text size="xs" weight="semibold">
-                            {botInitial(bot.name)}
-                          </Text>
-                        </Box>
+                        {avatarAsset ? (
+                          <Box
+                            width={28}
+                            height={28}
+                            radius="md"
+                            background="muted"
+                            align="center"
+                            justify="center"
+                            shrink={false}
+                          >
+                            <Image src={avatarAsset} alt="" size="full" fit="cover" rounded />
+                          </Box>
+                        ) : (
+                          <Box
+                            width={28}
+                            height={28}
+                            radius="md"
+                            background="muted"
+                            border
+                            align="center"
+                            justify="center"
+                            shrink={false}
+                          >
+                            <Text size="xs" weight="semibold">
+                              {botInitial(bot.name)}
+                            </Text>
+                          </Box>
+                        )}
                         <Text size="sm" weight="medium" truncate>
                           {bot.name}
                         </Text>
