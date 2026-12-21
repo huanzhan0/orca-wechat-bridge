@@ -45,6 +45,7 @@ export interface WorkerBridge {
   setModel(modelId: string, effort?: string): Promise<BridgeActionResult>
   compactContext(instructions?: string): Promise<BridgeActionResult>
   clearContext(): Promise<BridgeActionResult>
+  importLegacy(): Promise<BridgeActionResult>
 }
 
 export interface WorkerBridgeFactoryOptions {
@@ -159,7 +160,11 @@ const KNOWN_ACTION_KINDS: ReadonlySet<ActionResultKind> = new Set<ActionResultKi
   'open-qr-ok',
   'open-qr-failed',
   'open-qr-no-qr',
-  'logout-ok'
+  'logout-ok',
+  'legacy-import-ok',
+  'legacy-import-missing',
+  'legacy-import-invalid',
+  'legacy-import-failed'
 ])
 
 function normalizeKind(kind: string): ActionResultKind {
@@ -690,6 +695,23 @@ function registerHandlers(state: WorkerRuntimeState, orca: OrcaWorkerApi): void 
     } catch (error) {
       const result = failureAction(state, error)
       return jsonSafe({ snapshot: result.snapshot, result })
+    }
+  })
+
+  orca.panels.handle('wechat.importLegacy', async () => {
+    await state.ready
+    const bridge = state.bridge
+    if (!bridge) return failureAction(state, state.initError ?? 'Bridge is not ready')
+    try {
+      const raw = await bridge.importLegacy()
+      try {
+        handleBridgeSnapshot(state, bridge.getSnapshot())
+      } catch {
+        // The result snapshot below still reflects the last emitted state.
+      }
+      return fromCoordinator(state, raw)
+    } catch (error) {
+      return failureAction(state, error)
     }
   })
 

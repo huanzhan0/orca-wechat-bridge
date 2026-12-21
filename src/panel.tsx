@@ -280,6 +280,12 @@ function loginCancel(): void {
   })()
 }
 
+function importLegacy(): void {
+  void runActionResult('import-legacy', () =>
+    plugin.request('wechat.importLegacy', undefined, { timeoutMs: 65_000 })
+  )
+}
+
 function openQr(): void {
   void runActionResult('open-qr', () => plugin.request('wechat.login.openQr', undefined, { timeoutMs: 60_000 }))
 }
@@ -603,6 +609,9 @@ function LoginCard({
     calloutText = t.qrExpiredText
   }
 
+  const showGuide = login.state === 'logged_out' || login.state === 'expired'
+  const showLegacyImport = showGuide && login.legacyImportAvailable === true
+
   return (
     <Card title={t.loginCardTitle}>
       <Stack gap="sm">
@@ -618,6 +627,13 @@ function LoginCard({
             <Text size="sm">{calloutText}</Text>
           )}
         </Callout>
+        {showGuide && (
+          <Stack gap="xs">
+            <Text size="sm">{t.loginGuideStep1}</Text>
+            <Text size="sm">{t.loginGuideStep2}</Text>
+            <Text size="sm">{t.loginGuideStep3}</Text>
+          </Stack>
+        )}
         {login.state === 'logged_out' && (
           <Row>
             <Button variant="solid" tone="accent" disabled={locked} onPress={loginStart}>
@@ -631,6 +647,24 @@ function LoginCard({
               {t.loginReloginButton}
             </Button>
           </Row>
+        )}
+        {showLegacyImport && (
+          <Stack gap="xs">
+            <Row wrap>
+              <Button size="sm" variant="outline" disabled={locked} onPress={importLegacy}>
+                {t.legacyImportButton}
+              </Button>
+            </Row>
+            {login.legacyBridgeRunning ? (
+              <Text size="xs" tone="warning">
+                {t.legacyImportRunningWarning}
+              </Text>
+            ) : (
+              <Text size="xs" muted>
+                {t.legacyImportHint}
+              </Text>
+            )}
+          </Stack>
         )}
         {login.state === 'logging_in' && (
           <Row>

@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "wechat-panel",
   "name": "WeChat Bridge Panel",
-  "version": "0.5.0",
-  "description": "An Orca sidebar panel for the local orca-im-bridge WeChat (Weixin, 微信) daemon: see daemon status and health diagnostics, send a WeChat message, start a new session, switch models, and run /compact and /clear.",
+  "version": "1.0.0",
+  "description": "An Orca-native WeChat (Weixin, 微信) connector: scan a QR code to link your personal WeChat, route messages to the Home Chat of an existing Orca Bot you pick, switch models in place, run /compact and /clear, and send or receive files.",
   "author": {
     "name": "zrishen",
     "url": "https://github.com/zrishen"
@@ -11,7 +11,7 @@
   "repository": "https://github.com/zrishen/orca-wechat-bridge",
   "license": "MIT",
   "engines": {
-    "orca": ">=1.4.248"
+    "orca": ">=1.4.316"
   },
   "execution": "trusted-worker",
   "pluginApi": 1,

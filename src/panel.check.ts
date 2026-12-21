@@ -56,6 +56,10 @@ const snapshots = {
     login: { state: 'logged_out' },
     connection: { state: 'offline', failures: 0 }
   }),
+  loggedOutLegacy: snapshot({
+    login: { state: 'logged_out', legacyImportAvailable: true },
+    connection: { state: 'offline', failures: 0 }
+  }),
   qrWait: snapshot({
     login: { state: 'qr_wait', qr: { content: DEMO_QR, refreshCount: 0, maxRefresh: 3 } },
     connection: { state: 'offline', failures: 0 }
@@ -99,6 +103,7 @@ function scenario(snap: BridgeSnapshot, language: 'zh-CN' | 'en') {
 
 export default defineCheck({
   'logged-out': scenario(snapshots.loggedOut, 'zh-CN'),
+  'logged-out-legacy': scenario(snapshots.loggedOutLegacy, 'zh-CN'),
   'qr-wait': scenario(snapshots.qrWait, 'zh-CN'),
   'online-idle': scenario(snapshots.onlineIdle, 'zh-CN'),
   'desktop-busy': scenario(snapshots.desktopBusy, 'zh-CN'),

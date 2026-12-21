@@ -1,6 +1,6 @@
 import { assert, test } from 'orca/testing'
 import { createHash } from 'node:crypto'
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import {
@@ -2128,5 +2128,257 @@ test('stop() aborts an in-flight inbound media download promptly', async () => {
     assert.ok(Date.now() - started < 1500)
   } finally {
     await h.close()
+  }
+})
+
+// ---------------------------------------------------------------------------
+// Legacy login import (orca-im-bridge -> Orca-native bridge)
+// ---------------------------------------------------------------------------
+
+const LEGACY_IMPORT_OWNER = 'legacy-demo-owner-55443322'
+const LEGACY_IMPORT_ACCOUNT = 'legacy-demo-bot-4321@im.bot'
+const LEGACY_IMPORT_TOKEN = 'legacy-demo-token-secret-11112222'
+const LEGACY_IMPORT_CURSOR = 'legacy-cursor-1'
+const LEGACY_IMPORT_CONTEXT = 'legacy-context-token-1'
+
+async function writeLegacyImportFixture(
+  dir: string,
+  baseUrl: string,
+  options: { endpoint?: boolean } = {}
+): Promise<void> {
+  const accountsDir = join(dir, 'state', 'weixin', 'accounts')
+  await mkdir(accountsDir, { recursive: true })
+  await writeFile(
+    join(dir, 'config.json'),
+    JSON.stringify({
+      account_id: LEGACY_IMPORT_ACCOUNT,
+      owner_user_id: LEGACY_IMPORT_OWNER,
+      allow_from: [LEGACY_IMPORT_OWNER],
+      base_url: baseUrl,
+      bot_name: '旧版管家'
+    })
+  )
+  await writeFile(
+    join(accountsDir, `${LEGACY_IMPORT_ACCOUNT}.json`),
+    JSON.stringify({
+      token: LEGACY_IMPORT_TOKEN,
+      base_url: baseUrl,
+      user_id: LEGACY_IMPORT_OWNER,
+      saved_at: '2026-01-02T03:04:05Z'
+    })
+  )
+  await writeFile(
+    join(accountsDir, `${LEGACY_IMPORT_ACCOUNT}.sync.json`),
+    JSON.stringify({ get_updates_buf: LEGACY_IMPORT_CURSOR })
+  )
+  await writeFile(
+    join(accountsDir, `${LEGACY_IMPORT_ACCOUNT}.context-tokens.json`),
+    JSON.stringify({ [LEGACY_IMPORT_OWNER]: LEGACY_IMPORT_CONTEXT })
+  )
+  // Files that must never be copied: the old lock, logs and QR image.
+  await writeFile(join(accountsDir, `${LEGACY_IMPORT_ACCOUNT}.poll.lock`), '{"pid":1}')
+  await mkdir(join(dir, 'logs'), { recursive: true })
+  await writeFile(join(dir, 'logs', 'bridge.log'), 'legacy log line')
+  await writeFile(join(dir, 'state', 'login-qr.png'), 'legacy qr placeholder')
+  if (options.endpoint) {
+    await writeFile(
+      join(dir, 'state', 'bridge.endpoint.json'),
+      JSON.stringify({ host: '127.0.0.1', port: 1, token: 'legacy-demo-ipc-token' })
+    )
+  }
+}
+
+async function snapshotDirTree(dir: string): Promise<Record<string, string>> {
+  const result: Record<string, string> = {}
+  const walk = async (relative: string): Promise<void> => {
+    const entries = await readdir(join(dir, relative), { withFileTypes: true })
+    entries.sort((a, b) => a.name.localeCompare(b.name))
+    for (const entry of entries) {
+      const rel = relative ? `${relative}/${entry.name}` : entry.name
+      if (entry.isDirectory()) await walk(rel)
+      else result[rel] = (await readFile(join(dir, rel))).toString('base64')
+    }
+  }
+  await walk('')
+  return result
+}
+
+test('importLegacy copies a legacy login, preserves cursor and context tokens, and starts polling read-only', async () => {
+  const legacyDir = await mkdtemp(join(tmpdir(), 'orca-legacy-coord-'))
+  let h: Harness | undefined
+  try {
+    h = await createHarness({
+      seed: false,
+      skipStart: true,
+      coordinatorOptions: {
+        legacyDir,
+        legacyValidateBaseUrl: (value) => value
+      }
+    })
+    await writeLegacyImportFixture(legacyDir, h.server.baseUrl, { endpoint: true })
+    const legacyBefore = await snapshotDirTree(legacyDir)
+
+    await h.coordinator.start()
+    const before = h.coordinator.getSnapshot()
+    assert.equal(before.login.state, 'logged_out')
+    assert.equal(before.login.legacyImportAvailable, true)
+    assert.equal(before.login.legacyBridgeRunning, true)
+    const beforeSerialized = JSON.stringify(before)
+    assert.ok(!beforeSerialized.includes(LEGACY_IMPORT_TOKEN))
+    assert.ok(!beforeSerialized.includes(LEGACY_IMPORT_OWNER))
+    assert.ok(!beforeSerialized.includes(LEGACY_IMPORT_ACCOUNT))
+    assert.ok(!beforeSerialized.includes('orca-legacy-coord-'))
+
+    const imported = await h.coordinator.importLegacy()
+    assert.equal(imported.ok, true)
+    assert.equal(imported.kind, 'legacy-import-ok')
+    assert.match(imported.message, /已从旧版/)
+
+    await waitFor(() => h!.getUpdatesBodies.length >= 1, { label: 'legacy poll started', timeoutMs: 3000 })
+    assert.equal(h.getUpdatesBodies[0].get_updates_buf, LEGACY_IMPORT_CURSOR)
+    const snap = h.coordinator.getSnapshot()
+    assert.equal(snap.login.state, 'logged_in')
+    assert.equal(snap.login.legacyImportAvailable, undefined)
+    assert.equal(snap.login.legacyBridgeRunning, undefined)
+    assert.equal(snap.login.accountMasked, 'lega…@im.bot')
+    assert.equal(snap.login.ownerMasked, '…3322')
+
+    const state = await h.store.loadState()
+    assert.equal(state.loginState, 'logged_in')
+    assert.equal(state.accountId, LEGACY_IMPORT_ACCOUNT)
+    assert.equal(state.ownerUserId, LEGACY_IMPORT_OWNER)
+    assert.equal(state.baseUrl, h.server.baseUrl)
+    assert.equal(state.lastLoginAt, '2026-01-02T03:04:05Z')
+    assert.deepEqual(await h.store.loadAccount(LEGACY_IMPORT_ACCOUNT), {
+      token: LEGACY_IMPORT_TOKEN,
+      base_url: h.server.baseUrl,
+      user_id: LEGACY_IMPORT_OWNER,
+      saved_at: '2026-01-02T03:04:05Z'
+    })
+    assert.equal(await h.store.loadSyncBuf(LEGACY_IMPORT_ACCOUNT), LEGACY_IMPORT_CURSOR)
+    assert.deepEqual(await h.store.loadContextTokens(LEGACY_IMPORT_ACCOUNT), {
+      [LEGACY_IMPORT_OWNER]: LEGACY_IMPORT_CONTEXT
+    })
+
+    // Only the new store's files exist: no legacy lock, log or QR image was copied.
+    const newTree = await snapshotDirTree(h.dir)
+    assert.ok(!Object.keys(newTree).some((name) => /poll\.lock|bridge\.log|login-qr\.png/.test(name)))
+
+    // The legacy directory is byte-for-byte untouched.
+    assert.deepEqual(await snapshotDirTree(legacyDir), legacyBefore)
+
+    // Neither snapshots nor logs ever carry the token / full owner / full account / legacy path.
+    const publicData = JSON.stringify({ logs: h.logs, snapshots: h.snapshots, snapshot: h.coordinator.getSnapshot() })
+    for (const secret of [
+      LEGACY_IMPORT_TOKEN,
+      LEGACY_IMPORT_OWNER,
+      LEGACY_IMPORT_ACCOUNT,
+      LEGACY_IMPORT_CONTEXT
+    ]) {
+      assert.ok(!publicData.includes(secret), `public data leaked ${secret.slice(0, 8)}…`)
+    }
+    assert.ok(!publicData.includes('legacy-demo-ipc-token'))
+
+    // Importing while already signed in is refused readably.
+    const again = await h.coordinator.importLegacy()
+    assert.equal(again.ok, false)
+    assert.equal(again.kind, 'legacy-import-failed')
+    assert.match(again.message, /已登录/)
+    assert.deepEqual(await snapshotDirTree(legacyDir), legacyBefore)
+
+    await h.coordinator.stop()
+  } finally {
+    if (h) await h.close()
+    await rm(legacyDir, { recursive: true, force: true })
+  }
+})
+
+test('importLegacy reports missing or invalid legacy data without modifying the old directory', async () => {
+  const legacyDir = await mkdtemp(join(tmpdir(), 'orca-legacy-bad-'))
+  let h: Harness | undefined
+  try {
+    h = await createHarness({
+      seed: false,
+      skipStart: true,
+      coordinatorOptions: {
+        legacyDir,
+        legacyValidateBaseUrl: (value) => value
+      }
+    })
+    await h.coordinator.start()
+    assert.equal(h.coordinator.getSnapshot().login.legacyImportAvailable, undefined)
+    const missing = await h.coordinator.importLegacy()
+    assert.equal(missing.ok, false)
+    assert.equal(missing.kind, 'legacy-import-missing')
+    assert.match(missing.message, /config\.json/)
+
+    // Structurally invalid config (missing allow_from): rejected before anything is copied.
+    await writeLegacyImportFixture(legacyDir, h.server.baseUrl)
+    await writeFile(
+      join(legacyDir, 'config.json'),
+      JSON.stringify({
+        account_id: LEGACY_IMPORT_ACCOUNT,
+        owner_user_id: LEGACY_IMPORT_OWNER,
+        base_url: h.server.baseUrl
+      })
+    )
+    const legacyBefore = await snapshotDirTree(legacyDir)
+    const invalid = await h.coordinator.importLegacy()
+    assert.equal(invalid.ok, false)
+    assert.equal(invalid.kind, 'legacy-import-invalid')
+    assert.match(invalid.message, /allow_from/)
+    assert.ok(!invalid.message.includes(LEGACY_IMPORT_TOKEN))
+    assert.ok(!invalid.message.includes(LEGACY_IMPORT_OWNER))
+    assert.ok(!invalid.message.includes(LEGACY_IMPORT_ACCOUNT))
+    assert.equal(h.coordinator.getSnapshot().login.state, 'logged_out')
+    const state = await h.store.loadState()
+    assert.equal(state.loginState, 'logged_out')
+    assert.equal(await h.store.loadAccount(LEGACY_IMPORT_ACCOUNT).catch(() => null), null)
+    assert.deepEqual(await snapshotDirTree(legacyDir), legacyBefore)
+    await h.coordinator.stop()
+  } finally {
+    if (h) await h.close()
+    await rm(legacyDir, { recursive: true, force: true })
+  }
+})
+
+test('importLegacy surfaces an expired legacy token as login expired on the first poll', async () => {
+  const legacyDir = await mkdtemp(join(tmpdir(), 'orca-legacy-expired-'))
+  let h: Harness | undefined
+  try {
+    h = await createHarness({
+      seed: false,
+      skipStart: true,
+      coordinatorOptions: {
+        legacyDir,
+        legacyValidateBaseUrl: (value) => value
+      }
+    })
+    await writeLegacyImportFixture(legacyDir, h.server.baseUrl)
+    const legacyBefore = await snapshotDirTree(legacyDir)
+    await h.coordinator.start()
+    h.setUpdatesBehavior(() => ({ body: { ret: -14, errcode: 0, errmsg: 'session expired' } }))
+
+    const imported = await h.coordinator.importLegacy()
+    assert.equal(imported.ok, true)
+    assert.equal(imported.kind, 'legacy-import-ok')
+    await waitFor(
+      async () =>
+        (await h!.store.loadState()).loginState === 'expired' &&
+        h!.coordinator.getSnapshot().login.state === 'expired',
+      {
+        label: 'expired after legacy import',
+        timeoutMs: 3000
+      }
+    )
+    assert.equal(h.coordinator.getSnapshot().connection.state, 'expired')
+    assert.equal(h.coordinator.getSnapshot().login.legacyImportAvailable, true)
+    assert.equal((await h.store.loadState()).loginState, 'expired')
+    // The old data is kept intact and the legacy login becomes available again as a (stale) option.
+    assert.deepEqual(await snapshotDirTree(legacyDir), legacyBefore)
+    await h.coordinator.stop()
+  } finally {
+    if (h) await h.close()
+    await rm(legacyDir, { recursive: true, force: true })
   }
 })

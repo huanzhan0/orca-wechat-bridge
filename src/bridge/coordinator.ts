@@ -1,5 +1,6 @@
 // Bridge coordinator: login lifecycle, inbound debounce/queue, WeChat commands, Bot -> Home Chat
 // routing, turn tracking via Orca runtime RPC and snapshot emission for the panel.
+import { resolve as resolvePath } from 'node:path'
 import {
   ILINK_BASE_URL,
   InboundDeduplicator,
@@ -17,6 +18,8 @@ import type {
   QrLoginOptions
 } from './ilink'
 import { extractAssistantText } from './ilink-format'
+import { LegacyImportError, defaultLegacyDataDir, loadLegacyLogin, probeLegacyLogin } from './legacy-import'
+import type { LegacyLogin } from './legacy-import'
 import { AttachmentError, attachmentShortReason } from './attachments'
 import {
   DEFAULT_MAX_INBOUND_MEDIA_FILES,
@@ -84,6 +87,10 @@ export interface BridgeLoginSnapshot {
   ownerMasked?: string
   loggedInAt?: string
   error?: string
+  /** True while signed out / expired when a readable legacy orca-im-bridge login exists. */
+  legacyImportAvailable?: boolean
+  /** True alongside `legacyImportAvailable` when the legacy endpoint file is present. */
+  legacyBridgeRunning?: boolean
 }
 
 export interface BridgeConnectionSnapshot {
@@ -379,6 +386,10 @@ export interface BridgeCoordinatorOptions {
   attachmentMaxBytes?: number
   poll?: Partial<Omit<PollLoopOptions, 'signal'>>
   logLimit?: number
+  /** Legacy orca-im-bridge data directory (defaults to ORCA_IM_BRIDGE_LEGACY_DIR or the platform default). */
+  legacyDir?: string
+  /** Base URL validator for legacy import; defaults to the strict iLink host check. */
+  legacyValidateBaseUrl?: (value: string) => string
 }
 
 interface IncomingEvent {
@@ -498,6 +509,11 @@ export class BridgeCoordinator {
   private readonly attachmentMaxBytes: number
   private readonly pollOptions: Partial<Omit<PollLoopOptions, 'signal'>>
   private readonly logLimit: number
+  private readonly legacyDirOption?: string
+  private readonly legacyValidateBaseUrl?: (value: string) => string
+  private legacyImportAvailable = false
+  private legacyBridgeRunning = false
+  private importingLegacy = false
 
   private state: BridgeStateFile = defaultState()
   private started = false
@@ -566,6 +582,8 @@ export class BridgeCoordinator {
     this.attachmentMaxBytes = options.attachmentMaxBytes ?? MAX_UPLOAD_BYTES
     this.pollOptions = options.poll ?? {}
     this.logLimit = options.logLimit ?? 200
+    this.legacyDirOption = options.legacyDir
+    this.legacyValidateBaseUrl = options.legacyValidateBaseUrl
     this.dedup = new InboundDeduplicator({ now: this.now })
     this.ilink.setContextTokenListener((userId, token) => {
       void userId
@@ -614,13 +632,18 @@ export class BridgeCoordinator {
           agent: this.localBots.find((bot) => bot.id === selected.id)?.agent ?? this.selectedBotAgent ?? ''
         }
       : undefined
+    const legacyAvailable =
+      (this.loginState === 'logged_out' || this.loginState === 'expired') &&
+      this.legacyImportAvailable
     const login: BridgeLoginSnapshot = {
       state: this.loginState,
       ...(this.qr ? { qr: { ...this.qr } } : {}),
       ...(this.state.accountId ? { accountMasked: maskAccountId(this.state.accountId) ?? '' } : {}),
       ...(this.state.ownerUserId ? { ownerMasked: maskOwnerId(this.state.ownerUserId) ?? '' } : {}),
       ...(this.state.lastLoginAt ? { loggedInAt: this.state.lastLoginAt } : {}),
-      ...(this.loginError ? { error: this.loginError } : {})
+      ...(this.loginError ? { error: this.loginError } : {}),
+      ...(legacyAvailable ? { legacyImportAvailable: true } : {}),
+      ...(legacyAvailable && this.legacyBridgeRunning ? { legacyBridgeRunning: true } : {})
     }
     return {
       fetchedAt: this.now(),
@@ -666,6 +689,7 @@ export class BridgeCoordinator {
     }
     this.pendingTurn = this.state.pendingTurn ?? null
     await this.restoreCredentials()
+    await this.refreshLegacyProbe()
     await this.refreshRuntimeInfo()
     this.emitSnapshot()
     if (this.loginState === 'logged_in' && this.state.accountId) {
@@ -753,6 +777,41 @@ export class BridgeCoordinator {
       this.loginState = 'logged_in'
       this.state.loginState = 'logged_in'
       this.connection = { state: 'offline', failures: 0 }
+    }
+  }
+
+  private legacyDir(): string {
+    return this.legacyDirOption ?? defaultLegacyDataDir()
+  }
+
+  private sameDirectory(a: string, b: string): boolean {
+    let left = resolvePath(a)
+    let right = resolvePath(b)
+    if (process.platform === 'win32') {
+      left = left.toLowerCase()
+      right = right.toLowerCase()
+    }
+    return left === right
+  }
+
+  private legacyLoadOptions(): { validateBaseUrl?: (value: string) => string } {
+    return this.legacyValidateBaseUrl ? { validateBaseUrl: this.legacyValidateBaseUrl } : {}
+  }
+
+  /** Re-checks (read-only) whether a legacy login can be imported; never throws or logs secrets. */
+  private async refreshLegacyProbe(): Promise<void> {
+    if (this.stopped || this.loginState === 'logged_in') {
+      this.legacyImportAvailable = false
+      this.legacyBridgeRunning = false
+      return
+    }
+    try {
+      const probe = await probeLegacyLogin(this.legacyDir(), this.legacyLoadOptions())
+      this.legacyImportAvailable = probe.available
+      this.legacyBridgeRunning = probe.available && probe.bridgeRunning
+    } catch {
+      this.legacyImportAvailable = false
+      this.legacyBridgeRunning = false
     }
   }
 
@@ -1113,6 +1172,8 @@ export class BridgeCoordinator {
     this.loginState = 'logged_in'
     this.loginError = undefined
     this.qr = undefined
+    this.legacyImportAvailable = false
+    this.legacyBridgeRunning = false
     this.connection = { state: 'connecting', failures: 0 }
     this.dedup = new InboundDeduplicator({ now: this.now })
     await this.saveStateSafe()
@@ -1121,6 +1182,107 @@ export class BridgeCoordinator {
     await this.refreshRuntimeInfo()
     this.startPolling()
     this.emitSnapshot()
+  }
+
+  /**
+   * Imports a legacy orca-im-bridge login (design §7.2 method A): copies the account record,
+   * cursor and context tokens into the new data directory, then starts polling. The legacy
+   * directory is only read. The caller/panel must warn that the old scheduled task has to be
+   * stopped first: two long-pollers sharing one session lose messages.
+   */
+  async importLegacy(): Promise<BridgeActionResult> {
+    if (this.loginState === 'logged_in') {
+      return { ok: false, kind: 'legacy-import-failed', message: '微信已登录，无需从旧版导入登录态。' }
+    }
+    if (this.importingLegacy) {
+      return { ok: false, kind: 'busy', message: '正在从旧版导入登录态，请稍候。' }
+    }
+    this.importingLegacy = true
+    try {
+      const legacyDir = this.legacyDir()
+      if (this.sameDirectory(legacyDir, this.store.dataDir)) {
+        return {
+          ok: false,
+          kind: 'legacy-import-failed',
+          message: '旧版数据目录不能与新桥数据目录相同；请改用新的数据目录或重新扫码登录。'
+        }
+      }
+      let legacy: LegacyLogin
+      try {
+        legacy = await loadLegacyLogin(legacyDir, this.legacyLoadOptions())
+      } catch (error) {
+        if (error instanceof LegacyImportError) {
+          const kind =
+            error.kind === 'missing'
+              ? 'legacy-import-missing'
+              : error.kind === 'invalid'
+                ? 'legacy-import-invalid'
+                : 'legacy-import-failed'
+          return { ok: false, kind, message: error.message }
+        }
+        return { ok: false, kind: 'legacy-import-failed', message: `读取旧版登录态失败：${formatBridgeError(error)}` }
+      }
+
+      // Stop an in-progress QR login or an old poll loop before switching to the imported account.
+      if (this.loginAbort || this.loginTask) this.cancelLogin()
+      if (this.pollAbort) {
+        try {
+          this.pollAbort.abort()
+        } catch {
+          // ignore
+        }
+      }
+
+      const savedAt = legacy.savedAt ?? this.store.savedAtNow()
+      try {
+        await this.store.saveAccount(legacy.accountId, {
+          token: legacy.token,
+          base_url: legacy.baseUrl,
+          user_id: legacy.ownerUserId,
+          saved_at: savedAt
+        })
+        await this.store.saveSyncBuf(legacy.accountId, legacy.syncBuf)
+        await this.store.saveContextTokens(legacy.accountId, legacy.contextTokens)
+      } catch (error) {
+        return { ok: false, kind: 'legacy-import-failed', message: `保存导入的登录态失败：${formatBridgeError(error)}` }
+      }
+
+      try {
+        this.ilink.configure({
+          accountId: legacy.accountId,
+          token: legacy.token,
+          ownerUserId: legacy.ownerUserId,
+          baseUrl: legacy.baseUrl
+        })
+      } catch (error) {
+        return { ok: false, kind: 'legacy-import-failed', message: `导入的登录凭据无效：${formatBridgeError(error)}` }
+      }
+      this.ilink.replaceContextTokens(legacy.contextTokens)
+
+      this.state.accountId = legacy.accountId
+      this.state.ownerUserId = legacy.ownerUserId
+      this.state.baseUrl = this.ilink.configuredBaseUrl
+      this.state.loginState = 'logged_in'
+      this.state.lastLoginAt = savedAt
+      this.state.pendingTurn = null
+      this.pendingTurn = null
+      this.loginState = 'logged_in'
+      this.loginError = undefined
+      this.qr = undefined
+      this.legacyImportAvailable = false
+      this.legacyBridgeRunning = false
+      this.connection = { state: 'connecting', failures: 0 }
+      this.dedup = new InboundDeduplicator({ now: this.now })
+      await this.saveStateSafe()
+      this.log('info', `imported legacy login as ${maskAccountId(legacy.accountId) ?? '****'}`)
+      this.emitSnapshot()
+      await this.refreshRuntimeInfo()
+      this.startPolling()
+      this.emitSnapshot()
+      return { ok: true, kind: 'legacy-import-ok', message: '已从旧版 orca-im-bridge 导入登录态并开始轮询。' }
+    } finally {
+      this.importingLegacy = false
+    }
   }
 
   async logout(): Promise<void> {
@@ -1169,6 +1331,7 @@ export class BridgeCoordinator {
     this.connection = { state: 'offline', failures: 0 }
     this.activity = undefined
     this.lastActivityKey = ''
+    await this.refreshLegacyProbe()
     await this.saveStateSafe()
     this.emitSnapshot()
   }
@@ -1248,6 +1411,7 @@ export class BridgeCoordinator {
     this.state.loginState = 'expired'
     this.connection = { state: 'expired', failures: 0, lastError: 'session expired' }
     this.log('warn', 'iLink session expired; re-login required')
+    await this.refreshLegacyProbe()
     await this.saveStateSafe()
     this.emitSnapshot()
   }
@@ -2687,6 +2851,7 @@ export class BridgeCoordinator {
   }
 
   async refresh(): Promise<BridgeSnapshotV2> {
+    await this.refreshLegacyProbe()
     await this.refreshRuntimeInfo()
     this.emitSnapshot()
     return this.getSnapshot()

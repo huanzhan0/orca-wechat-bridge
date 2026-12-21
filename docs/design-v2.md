@@ -1,6 +1,6 @@
 # orca-wechat-bridge v2 设计文档：Orca 原生微信连接器
 
-> 状态：设计 + 可行性调研（本次只写文档，不改插件正式代码、不动正在运行的旧桥 / 计划任务、不推 main）
+> 状态：已实现（插件 1.0.0，Implemented in 1.0.0；v1–v4 实施备注见 §9；最初为设计 + 可行性调研）
 > 日期：2026-12-21
 > 分支：`zrishen/wechat-bridge-v2`（基于 v0.4.0 `992256c`；`main` 上已有 v0.5.0 `9b35504`（移除日志区），实施前先合并 / rebase `main`）
 > 目标版本：插件 v1.0.0（文档中按里程碑 v1 / v2 / v3 / v4 拆分）
@@ -967,6 +967,34 @@ export interface BridgeSnapshotV2 {
 
 - 可选「从旧版导入登录态」助手（§7.2 A）；面板退出登录 / 清除凭据；首次使用引导。
 - 割接文档（§7.3）与回滚步骤；确认旧任务可停 / 可删、旧桥卸载步骤；README（中英）+ `docs/README.zh-CN.md` 更新；manifest 描述改为 Orca 原生连接器；版本 1.0.0；`orca plugin validate/test/check`；发布与（如适用）catalog 条目。
+
+> **v4 实施备注（发布准备已落地，版本 1.0.0；未 push / 未打 tag、未安装或更新本机插件、未动旧桥数据/计划任务、未跑真实 iLink 登录或真实消息）**
+> - 旧版登录态导入助手（§7.2 方式 A）：
+>   - 新增 `src/bridge/legacy-import.ts`：`defaultLegacyDataDir`（`ORCA_IM_BRIDGE_LEGACY_DIR` 覆盖；Windows `%LOCALAPPDATA%\orca-im-bridge\bot\weixin`，其它平台 `~/.orca-im/weixin`）、`loadLegacyLogin`、`probeLegacyLogin`。全程只读：只 `lstat` / `readFile`；拒绝符号链接/非普通文件，仅接受 UTF-8 JSON（去除 BOM）；任何错误信息都不含 token / owner / account / 文件内容片段。
+>   - 读取并校验：`config.json`（`account_id` 合法文件名、`owner_user_id`、`allow_from` 必须是包含主人的字符串数组、`base_url` 可选），`state/weixin/accounts/<account_id>.json`（`token` 非空且无首尾空白、`user_id` 必须与 `owner_user_id` 一致、`base_url` 可选、`saved_at` 可选），`.sync.json`（`get_updates_buf` 字符串，缺失视为空），`.context-tokens.json`（字符串键值，缺失视为空）；不读取/不复制 `.poll.lock`、日志、`login-qr.png`。仅探测 `state/bridge.endpoint.json` 是否存在以给出「旧桥可能仍在运行」的附加警告（不执行 `schtasks`、不停止任务）。
+>   - base_url 校验：默认用与协议一致的 `validateIlinkHost`（https、默认 443、无 path/query/userinfo、`*.weixin.qq.com`）；config 缺失时按默认 host `https://ilinkai.weixin.qq.com`；账号 base_url 必须等于旧 config 的 https base 或协议默认 host，否则拒绝（非 https / 非 iLink 主机 / 与 config 不一致均给出可读错误）。测试可通过 coordinator 选项 `legacyValidateBaseUrl` 注入 loopback 校验器，单元测试走默认严格校验。
+>   - `BridgeCoordinator.importLegacy()`：已登录时拒绝（`legacy-import-failed`），并发导入返回 `busy`；取消进行中的扫码登录/旧轮询；用 `BridgeStateStore` 把账号凭据、游标、上下文令牌写入新数据目录（不复制 lock/日志/QR）；更新 `state.json` 的 `accountId`/`ownerUserId`/`baseUrl`/`loginState='logged_in'`/`lastLoginAt`（沿用旧 `saved_at`，缺失用当前时间）并清空 `pendingTurn`；调用 `ilink.configure`、恢复 context tokens、刷新 runtime 信息并 `startPolling()`（从旧游标继续，不重放旧消息）。旧目录字节级不变（测试校验导入前后目录树一致）。
+>   - 安全护栏：导入成功结果的本地化文案（中英）与 worker 英文 `message` 都包含强制提醒「同一微信登录态不能同时被旧桥和新桥轮询；请确认旧版计划任务 `com.orca.bot.im-bridge.weixin` 已停止/禁用，否则消息会丢失」；登录卡片在导入按钮下方也先提示先停旧任务，检测到 `state/bridge.endpoint.json` 时改为更强警告。README 割接步骤先停旧任务再导入。
+>   - token 过期：离线无法验证旧 token；导入成功后第一次 `getupdates` 若返回 `-14`，`markSessionExpired()` 会立刻把状态置为「登录已过期」并提示重新扫码（coordinator 测试覆盖）。旧登录态仍保留在旧目录，过期状态下重新探测 `legacyImportAvailable` 仍为 true（按钮可再次出现，但旧 token 仍需重扫）。
+> - 面板与协议：
+>   - `BridgeLoginSnapshot` 增加可选 `legacyImportAvailable?: boolean` 与 `legacyBridgeRunning?: boolean`（仅布尔；仅在未登录/过期且旧数据有效时非空，不包含任何路径或秘密）；`BridgeSnapshotV2` 其余字段不变。
+>   - 新增面板请求 `wechat.importLegacy`（输出 `ActionResultV2`）；新增结果 kind：`legacy-import-ok`、`legacy-import-missing`、`legacy-import-invalid`、`legacy-import-failed`（worker `KNOWN_ACTION_KINDS`、`actionResultText`、`actionResultTone` 中英均已覆盖）。
+>   - 登录卡片首次使用引导：在 `logged_out` / `expired` 时显示三行步骤（点「登录微信」扫码确认 → 登录后在下方选已有 Orca Bot → 微信消息进入该 Bot 的 Home Chat）；仅在 `logged_out` / `expired` 且 `legacyImportAvailable === true` 时显示「从旧版 orca-im-bridge 导入登录态（免扫码）」按钮、说明/强警告；扫码流程、错误态与已登录态不显示。点击走 `runActionResult`，成功后切换到已登录卡片并用 Notice 展示带轮询提醒的结果；失败保留入口并原样显示原始错误。
+> - manifest / package / 文档：
+>   - `orca-plugin.json`：version `1.0.0`；description 改为 Orca 原生连接器定位（保留 WeChat / Weixin / 微信 关键词，含扫码登录、Home Chat、原地切换模型、`/compact`、`/clear`、文件收发）；`engines.orca` 改为 `>=1.4.316`（本机实测版本）；id `wechat-panel`、状态栏 id `wechat-status`、面板标题、仓库地址与设置项 `language` / `dataDir` 保持不变。
+>   - `package.json` / `package-lock.json`：version `1.0.0`；`package.json` description 同步为原生连接器定位。
+>   - `README.md` 与 `docs/README.zh-CN.md` 全面重写：原生架构与「无 Python / 计划任务 / 外部 daemon」、功能列表与截图、环境要求、安装/打开、首次使用、设置、微信命令表（含 `/new` / `/reset` 已移除说明）、文件与媒体、权限与隐私/数据目录、从 `orca-im-bridge` 迁移（原因、割接步骤、旧登录态导入、观察期、清理、回滚）、开发测试与源码目录、已知限制、致谢与许可（iLink 行为参考 `orca-im-bridge` MIT；QR 编码器按 ISO/IEC 18004 原创实现、标准表与 MIT `qrcode-generator` / `node-qrcode` 一致、未内嵌第三方代码；第三方非官方与腾讯/微信无关）。全部为演示占位 id，不含真实令牌/账号/主人 id/机器敏感路径。
+>   - `docs/screenshot.png`：登录引导只影响 `logged_out` / `expired` 卡片，已登录界面未变，沿用 v3 的 `online-idle` 中文 demo 截图（未重新安装本机插件）。
+> - 测试与检查：新增 `src/bridge/legacy-import.test.ts`（默认路径 / env 覆盖、有效旧数据读取且旧目录不变、缺失可选文件、缺失目录/凭据、缺失字段/路径穿越/owner 不一致/非 https 或非 iLink base/前后不一致/坏 JSON/坏游标/坏令牌/非普通文件、错误不泄露秘密、probe 可用性与 endpoint 探测）；`coordinator.test.ts` 新增 3 个导入集成测试（只读复制 + 游标/context tokens/state、启动轮询、不复制 lock/日志/QR、旧目录字节不变、公开数据无秘密、重复导入拒绝；缺失/非法数据可读失败且不写入；旧 token 过期在首次轮询标记登录过期）；`worker.test.ts` 覆盖 `wechat.importLegacy` 转发、英文提醒、失败归一化与异常不 reject，真实 coordinator 冒烟传入不存在的 `legacyDir`；`panel.test.tsx` 覆盖引导、按钮显隐（未登录/过期显示，扫码/已登录不显示）、强警告、导入请求与结果、失败原文、中英文；`i18n.test.ts` 覆盖新文案键与结果 kind；`panel.check.ts` 新增 `logged-out-legacy` 场景，共 7 个场景。总计 **12 个测试文件、168/168 通过**；`npx tsc -p .`、`orca plugin validate .`、`orca plugin check .`（0 issue / 0 warning）均通过。
+> - 与设计的偏差 / 补充：
+>   1. 快照可用性字段为 `legacyImportAvailable` + 可选 `legacyBridgeRunning`（后者仅用于更强警告）；`legacyImportAvailable` 只在非已登录状态计算，`logged_in` 时恒为 false/省略。
+>   2. 旧版 `config.json` 的 `allow_from` 必须存在、为字符串数组且包含 `owner_user_id`；账号凭据 `user_id` 必须与 `owner_user_id` 一致；账号 `base_url` 必须等于旧 config 的 https base 或协议默认 host。缺少 `.sync.json` / `.context-tokens.json` / `saved_at` 时分别按空游标、空令牌表、当前时间处理，不视为失败。
+>   3. 导入成功但旧 token 已过期的情况无法在导入调用内同步发现（不触网），由首次长轮询返回 `-14` 后进入「登录已过期」；文档与测试均明确这一点。
+>   4. 旧桥仍在运行的探测只做 `state/bridge.endpoint.json` 存在性检查（不调用 `schtasks`、不自动停止任务），并在导入按钮旁与导入结果强提醒；真机割接必须先手动停止/禁用旧任务。
+>   5. 导入在已有 `state.json` 时会保留其中的 `selectedBot` / `homeChat` 缓存，只更新登录相关字段并清空 `pendingTurn`；不复制任何旧 `state/` 外的桥文件。
+>   6. 版本 / 描述 / engines / README 已按 v4 更新；未执行真实发布（push、tarball、catalog 条目）与真机迁移验收。
+>
+> **v4 之后的真机待办（受本次约束未执行）**：真实旧登录态导入/过期验证、真机扫码与 `/help` 等命令、文本/文件双向、模型切换与 `/compact` `/clear` 写操作验收、割接与回滚演练、在目标系统（Windows 实机；如需要再验证 macOS/Linux 查看器）上的完整验收，以及 push / tag / 发布。
 
 ### 测试策略
 

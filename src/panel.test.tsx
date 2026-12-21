@@ -143,7 +143,11 @@ test('logged out: shows the login entry and never requests a QR automatically', 
   assert.ok(view.find({ type: 'Badge', text: '未登录' }))
   assert.ok(view.find({ type: 'Callout', label: '尚未登录微信' }))
   assert.ok(view.find({ text: '点击下方按钮获取登录二维码，然后用手机微信扫码并确认。' }))
+  assert.ok(view.find({ text: '1. 点击「登录微信」，用手机微信扫码并在手机上确认。' }))
+  assert.ok(view.find({ text: '2. 登录后，在下方选择一个已有的 Orca Bot。' }))
+  assert.ok(view.find({ text: '3. 之后发给这个微信的消息会进入该 Bot 的 Home Chat。' }))
   assert.ok(view.find({ type: 'Button', text: '登录微信' }))
+  assert.equal(view.find({ type: 'Button', text: /从旧版 orca-im-bridge 导入登录态/ }), null)
   assert.deepEqual(view.errors, [])
   assert.equal(startedLogin, false)
   // The login card is the only content while signed out.
@@ -154,6 +158,130 @@ test('logged out: shows the login entry and never requests a QR automatically', 
   assert.equal(startedLogin, true)
   assert.ok(view.find({ type: 'Callout', label: '正在获取登录二维码…' }))
 
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+  await view.unmount()
+})
+
+test('logged out with legacy data: import button, running warning, request, result and language', async () => {
+  const legacySnap = baseSnapshot({ login: { state: 'logged_out', legacyImportAvailable: true } })
+  const importedSnap = loggedInSnapshot()
+  const calls: string[] = []
+  const host = hostFor(legacySnap, {
+    extras: {
+      'wechat.importLegacy': () => {
+        calls.push('importLegacy')
+        return action(importedSnap, { kind: 'legacy-import-ok' })
+      }
+    }
+  })
+  const view = await mount(panel, { host })
+  const legacyButton = '从旧版 orca-im-bridge 导入登录态（免扫码）'
+  assert.ok(view.find({ type: 'Button', text: legacyButton }))
+  assert.ok(view.find({ text: /只读复制旧版登录数据/ }))
+  assert.ok(view.find({ text: /请先停止\/禁用旧版计划任务 com\.orca\.bot\.im-bridge\.weixin/ }))
+
+  await view.press({ type: 'Button', text: legacyButton })
+  assert.deepEqual(calls, ['importLegacy'])
+  assert.ok(view.find({ text: /已从旧版 orca-im-bridge 导入登录态并开始接收消息/ }))
+  assert.ok(view.find({ text: /同一微信登录态不能同时被旧桥和新桥轮询/ }))
+  assert.ok(view.find({ text: /com\.orca\.bot\.im-bridge\.weixin 已停止\/禁用，否则消息会丢失/ }))
+  assert.ok(view.find({ type: 'Button', text: '退出登录' }))
+  assert.equal(view.find({ type: 'Button', text: legacyButton }), null)
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+  await view.unmount()
+
+  // Endpoint file present: the stronger warning is shown before importing.
+  const runningSnap = baseSnapshot({
+    login: { state: 'logged_out', legacyImportAvailable: true, legacyBridgeRunning: true }
+  })
+  const running = await mount(panel, { host: hostFor(runningSnap) })
+  assert.ok(running.find({ text: /检测到旧版桥的连接文件/ }))
+  assert.ok(running.find({ text: /请先停止\/禁用旧版计划任务 com\.orca\.bot\.im-bridge\.weixin 再导入/ }))
+  assert.ok(running.find({ type: 'Button', text: legacyButton }))
+  await running.unmount()
+
+  // Expired sign-in also offers the import entry; the QR flow and signed-in state do not.
+  const expiredSnap = baseSnapshot({
+    login: { state: 'expired', legacyImportAvailable: true },
+    connection: { state: 'expired', failures: 0, lastError: 'session expired' }
+  })
+  const expired = await mount(panel, { host: hostFor(expiredSnap) })
+  assert.ok(expired.find({ type: 'Button', text: '重新登录' }))
+  assert.ok(expired.find({ type: 'Button', text: legacyButton }))
+  assert.ok(expired.find({ text: '1. 点击「登录微信」，用手机微信扫码并在手机上确认。' }))
+  await expired.unmount()
+
+  const qrSnap = baseSnapshot({
+    login: {
+      state: 'qr_wait',
+      legacyImportAvailable: true,
+      qr: { content: DEMO_QR, refreshCount: 0, maxRefresh: 3 }
+    }
+  })
+  const qrView = await mount(panel, { host: hostFor(qrSnap) })
+  assert.equal(qrView.find({ type: 'Button', text: legacyButton }), null)
+  assert.equal(qrView.find({ text: '1. 点击「登录微信」，用手机微信扫码并在手机上确认。' }), null)
+  await qrView.unmount()
+
+  const loggedInLegacy = loggedInSnapshot({
+    login: {
+      state: 'logged_in',
+      accountMasked: 'demo…@im.bot',
+      ownerMasked: '…1234',
+      loggedInAt: '2026-01-02T03:04:05.000Z',
+      legacyImportAvailable: true
+    }
+  })
+  const loggedInView = await mount(panel, { host: hostFor(loggedInLegacy) })
+  assert.equal(loggedInView.find({ type: 'Button', text: legacyButton }), null)
+  await loggedInView.unmount()
+
+  // English UI: guide, button, hint and the success notice with the polling warning.
+  const enCalls: string[] = []
+  const enHost = hostFor(legacySnap, {
+    language: 'en',
+    extras: {
+      'wechat.importLegacy': () => {
+        enCalls.push('importLegacy')
+        return action(importedSnap, { kind: 'legacy-import-ok', message: 'legacy-import-ok' })
+      }
+    }
+  })
+  const en = await mount(panel, { host: enHost, locale: 'en-US' })
+  assert.ok(en.find({ text: '1. Click "Sign in with WeChat" and scan the QR code with WeChat on your phone.' }))
+  assert.ok(en.find({ type: 'Button', text: 'Import sign-in from legacy orca-im-bridge (no scan)' }))
+  assert.ok(en.find({ text: /stop\/disable the legacy scheduled task com\.orca\.bot\.im-bridge\.weixin first/ }))
+  await en.press({ type: 'Button', text: 'Import sign-in from legacy orca-im-bridge (no scan)' })
+  assert.deepEqual(enCalls, ['importLegacy'])
+  assert.ok(en.find({ text: /Imported the sign-in from legacy orca-im-bridge and started polling/ }))
+  assert.ok(
+    en.find({
+      text: /make sure the legacy scheduled task com\.orca\.bot\.im-bridge\.weixin is stopped\/disabled, or messages will be lost/
+    })
+  )
+  assert.ok(en.find({ type: 'Button', text: 'Sign out' }))
+  assert.deepEqual(en.errors, [])
+  assert.deepEqual(en.refusals, [])
+  await en.unmount()
+})
+
+test('legacy import failure shows the localized notice with the raw error and keeps the entry', async () => {
+  const legacySnap = baseSnapshot({ login: { state: 'logged_out', legacyImportAvailable: true } })
+  const raw = '未找到旧版 orca-im-bridge 登录数据（缺少 config.json）。'
+  const host = hostFor(legacySnap, {
+    extras: {
+      'wechat.importLegacy': () =>
+        action(legacySnap, { ok: false, kind: 'legacy-import-missing', error: raw })
+    }
+  })
+  const view = await mount(panel, { host })
+  await view.press({ type: 'Button', text: '从旧版 orca-im-bridge 导入登录态（免扫码）' })
+  assert.ok(view.find({ text: /未找到可导入的旧版登录态/ }))
+  assert.ok(view.find({ text: /缺少 config\.json/ }))
+  assert.ok(view.find({ type: 'Button', text: '从旧版 orca-im-bridge 导入登录态（免扫码）' }))
+  assert.ok(view.find({ type: 'Badge', text: '未登录' }))
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])
   await view.unmount()

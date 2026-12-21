@@ -64,6 +64,12 @@ export interface UiStrings {
   loginCardTitle: string
   loginLoggedOutTitle: string
   loginLoggedOutText: string
+  loginGuideStep1: string
+  loginGuideStep2: string
+  loginGuideStep3: string
+  legacyImportButton: string
+  legacyImportHint: string
+  legacyImportRunningWarning: string
   loginButton: string
   loginExpiredTitle: string
   loginExpiredText: string
@@ -198,6 +204,12 @@ const ZH: UiStrings = {
   loginCardTitle: '微信登录',
   loginLoggedOutTitle: '尚未登录微信',
   loginLoggedOutText: '点击下方按钮获取登录二维码，然后用手机微信扫码并确认。',
+  loginGuideStep1: '1. 点击「登录微信」，用手机微信扫码并在手机上确认。',
+  loginGuideStep2: '2. 登录后，在下方选择一个已有的 Orca Bot。',
+  loginGuideStep3: '3. 之后发给这个微信的消息会进入该 Bot 的 Home Chat。',
+  legacyImportButton: '从旧版 orca-im-bridge 导入登录态（免扫码）',
+  legacyImportHint: '只读复制旧版登录数据，不改动旧版；导入前请先停止/禁用旧版计划任务 com.orca.bot.im-bridge.weixin，同一微信登录态不能同时被旧桥和新桥轮询，否则消息会丢失。',
+  legacyImportRunningWarning: '检测到旧版桥的连接文件，旧桥可能仍在运行。请先停止/禁用旧版计划任务 com.orca.bot.im-bridge.weixin 再导入；同一微信登录态不能同时被旧桥和新桥轮询，否则消息会丢失。',
   loginButton: '登录微信',
   loginExpiredTitle: '登录已过期',
   loginExpiredText: '微信登录已过期（-14），请重新登录。',
@@ -332,6 +344,12 @@ const EN: UiStrings = {
   loginCardTitle: 'WeChat sign-in',
   loginLoggedOutTitle: 'WeChat is not signed in',
   loginLoggedOutText: 'Click the button below to get a login QR code, then scan it with WeChat on your phone and confirm.',
+  loginGuideStep1: '1. Click "Sign in with WeChat" and scan the QR code with WeChat on your phone.',
+  loginGuideStep2: '2. After signing in, choose an existing Orca Bot below.',
+  loginGuideStep3: '3. Messages sent to this WeChat then go to that Bot\'s Home Chat.',
+  legacyImportButton: 'Import sign-in from legacy orca-im-bridge (no scan)',
+  legacyImportHint: 'Copies the legacy sign-in read-only without changing the old data; stop/disable the legacy scheduled task com.orca.bot.im-bridge.weixin first — the same WeChat session must not be polled by both bridges, or messages will be lost.',
+  legacyImportRunningWarning: 'A legacy bridge endpoint file was found, so the old bridge may still be running. Stop/disable the legacy scheduled task com.orca.bot.im-bridge.weixin before importing; the same WeChat session must not be polled by both bridges, or messages will be lost.',
   loginButton: 'Sign in with WeChat',
   loginExpiredTitle: 'Sign-in expired',
   loginExpiredText: 'Your WeChat session expired (-14). Please sign in again.',
@@ -609,6 +627,16 @@ export function actionResultText(
       return zh ? '当前没有可打开的登录二维码。' : 'There is no login QR code to open.'
     case 'logout-ok':
       return zh ? '已退出登录。' : 'Signed out.'
+    case 'legacy-import-ok':
+      return zh
+        ? '已从旧版 orca-im-bridge 导入登录态并开始接收消息。注意：同一微信登录态不能同时被旧桥和新桥轮询；请确认旧版计划任务 com.orca.bot.im-bridge.weixin 已停止/禁用，否则消息会丢失。'
+        : 'Imported the sign-in from legacy orca-im-bridge and started polling. Note: the same WeChat session must not be polled by both the legacy bridge and the new bridge; make sure the legacy scheduled task com.orca.bot.im-bridge.weixin is stopped/disabled, or messages will be lost.'
+    case 'legacy-import-missing':
+      return `${zh ? '未找到可导入的旧版登录态' : 'No legacy sign-in to import was found'}${errorTail(zh, error)}`
+    case 'legacy-import-invalid':
+      return `${zh ? '旧版登录态数据无效' : 'The legacy sign-in data is invalid'}${errorTail(zh, error)}`
+    case 'legacy-import-failed':
+      return `${zh ? '从旧版导入登录态失败' : 'Importing the legacy sign-in failed'}${errorTail(zh, error)}`
     case 'busy':
       return `${zh ? '当前正忙，请稍后再试' : 'Something is still running; try again shortly'}${errorTail(zh, error)}`
     case 'unsupported':

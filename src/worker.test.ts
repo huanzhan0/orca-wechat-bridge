@@ -112,6 +112,7 @@ interface FakeBridgeOptions {
   setModel?: (modelId: string, effort?: string) => Promise<BridgeActionResult>
   compactContext?: (instructions?: string) => Promise<BridgeActionResult>
   clearContext?: () => Promise<BridgeActionResult>
+  importLegacy?: () => Promise<BridgeActionResult>
 }
 
 interface FakeBridgeHarness {
@@ -195,6 +196,10 @@ function createFakeBridge(options: FakeBridgeOptions): FakeBridgeHarness {
     async clearContext() {
       calls.push({ method: 'clearContext', args: [] })
       return options.clearContext ? options.clearContext() : bridgeResult('clear-ok')
+    },
+    async importLegacy() {
+      calls.push({ method: 'importLegacy', args: [] })
+      return options.importLegacy ? options.importLegacy() : bridgeResult('legacy-import-ok')
     }
   }
 
@@ -343,8 +348,62 @@ test('all panel requests are forwarded and return JSON-safe snapshots / action r
   assert.equal(hasUndefined(loggedOut), false)
   assert.equal(fake.calls.some((call) => call.method === 'logout'), true)
 
+  const imported = await worker.request('wechat.importLegacy')
+  assert.equal(imported.ok, true)
+  assert.equal(imported.kind, 'legacy-import-ok')
+  assert.match(imported.message, /same WeChat session must not be polled/)
+  assert.match(imported.message, /com\.orca\.bot\.im-bridge\.weixin/)
+  assert.equal(imported.snapshot.login.state, 'logged_out')
+  assert.equal(hasUndefined(imported), false)
+  assert.equal(fake.calls.filter((call) => call.method === 'importLegacy').length, 1)
+
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()
+})
+
+test('importLegacy failures become readable results and exceptions never reject', async () => {
+  const fake = createFakeBridge({
+    initial: baseSnapshot({ login: { state: 'logged_out', legacyImportAvailable: true } }),
+    importLegacy: async () => ({
+      ok: false,
+      kind: 'legacy-import-invalid',
+      message: '旧版 config.json 的 base_url 无效（必须是 https 的 iLink 地址）。'
+    })
+  })
+  const host = mockHost({ settings: { language: 'zh-CN', dataDir: DATA_DIR } })
+  const worker = await mountInstance(
+    createWorker({ createBridge: fake.factory, postThrottleMs: 0 }),
+    host
+  )
+  const state = await worker.request('wechat.state')
+  assert.equal(state.snapshot.login.legacyImportAvailable, true)
+  assert.equal(JSON.stringify(state).includes('legacyDir'), false)
+
+  const invalid = await worker.request('wechat.importLegacy')
+  assert.equal(invalid.ok, false)
+  assert.equal(invalid.kind, 'legacy-import-invalid')
+  assert.match(invalid.error ?? '', /base_url 无效/)
+  assert.match(invalid.message, /legacy sign-in data is invalid/)
+  assert.match(invalid.message, /base_url 无效/)
+  assert.equal(hasUndefined(invalid), false)
+  await worker.deactivate()
+
+  const throwingFake = createFakeBridge({
+    initial: baseSnapshot({ login: { state: 'logged_out', legacyImportAvailable: true } }),
+    importLegacy: async () => {
+      throw new Error('legacy disk exploded')
+    }
+  })
+  const throwingHost = mockHost({ settings: { language: 'zh-CN', dataDir: DATA_DIR } })
+  const throwingWorker = await mountInstance(
+    createWorker({ createBridge: throwingFake.factory, postThrottleMs: 0 }),
+    throwingHost
+  )
+  const thrown = await throwingWorker.request('wechat.importLegacy')
+  assert.equal(thrown.ok, false)
+  assert.equal(thrown.kind, 'failed')
+  assert.equal(thrown.error, 'legacy disk exploded')
+  await throwingWorker.deactivate()
 })
 
 test('coordinator failures become readable ActionResultV2 values and never reject', async () => {
@@ -691,6 +750,7 @@ test('real coordinator: logged-in activate starts polling and snapshots/status b
       stateStore: new BridgeStateStore({ dir: options.dataDir, secure: false }),
       runtime,
       ilink,
+      legacyDir: join(options.dataDir, 'no-legacy-dir'),
       onSnapshot: options.onSnapshot,
       onLog: options.onLog
     })
@@ -772,6 +832,7 @@ test('real coordinator: logged-out activate stays idle without polling or creati
       stateStore: new BridgeStateStore({ dir: options.dataDir, secure: false }),
       runtime,
       ilink,
+      legacyDir: join(options.dataDir, 'no-legacy-dir'),
       onSnapshot: options.onSnapshot,
       onLog: options.onLog
     })

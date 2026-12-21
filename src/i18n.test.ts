@@ -95,6 +95,18 @@ test('zh-CN and en have exactly the same non-empty string keys', () => {
       assert.fail(`unexpected UiStrings value type for ${key}`)
     }
   }
+  // First-use guide and legacy import copy mention the steps and the single-poller warning.
+  assert.match(zh.loginGuideStep1, /登录微信/)
+  assert.match(zh.loginGuideStep3, /Home Chat/)
+  assert.match(zh.legacyImportHint, /只读复制旧版登录数据/)
+  assert.match(zh.legacyImportHint, /com\.orca\.bot\.im-bridge\.weixin/)
+  assert.match(zh.legacyImportHint, /消息会丢失/)
+  assert.match(zh.legacyImportRunningWarning, /旧版桥的连接文件/)
+  assert.match(en.loginGuideStep1, /Sign in with WeChat/)
+  assert.match(en.loginGuideStep3, /Home Chat/)
+  assert.match(en.legacyImportHint, /com\.orca\.bot\.im-bridge\.weixin/)
+  assert.match(en.legacyImportHint, /messages will be lost/)
+  assert.match(en.legacyImportRunningWarning, /legacy bridge endpoint file/)
 })
 
 test('header badge reflects login and connection states', () => {
@@ -191,6 +203,30 @@ test('action results localize every kind and keep raw errors as-is', () => {
   assert.match(actionResultText('en', result({ ok: false, kind: 'compact-skipped', snapshot: loggedIn() })), /skipped/i)
 
   // Raw host errors stay verbatim and are not translated.
+  // Legacy import: success carries the single-poller reminder; failures are localized and keep raw text.
+  const legacyZh = actionResultText('zh-CN', result({ kind: 'legacy-import-ok', snapshot: snap() }))
+  assert.match(legacyZh, /已从旧版 orca-im-bridge 导入登录态/)
+  assert.match(legacyZh, /同一微信登录态不能同时被旧桥和新桥轮询/)
+  assert.match(legacyZh, /请确认旧版计划任务 com\.orca\.bot\.im-bridge\.weixin 已停止\/禁用，否则消息会丢失/)
+  const legacyEn = actionResultText('en', result({ kind: 'legacy-import-ok', snapshot: snap() }))
+  assert.match(legacyEn, /Imported the sign-in from legacy orca-im-bridge/)
+  assert.match(legacyEn, /same WeChat session must not be polled by both the legacy bridge and the new bridge/)
+  assert.match(legacyEn, /com\.orca\.bot\.im-bridge\.weixin is stopped\/disabled, or messages will be lost/)
+  const missingLegacy = actionResultText(
+    'zh-CN',
+    result({ ok: false, kind: 'legacy-import-missing', snapshot: snap(), error: '缺少 config.json' })
+  )
+  assert.match(missingLegacy, /未找到可导入的旧版登录态/)
+  assert.match(missingLegacy, /缺少 config\.json/)
+  assert.match(
+    actionResultText('en', result({ ok: false, kind: 'legacy-import-invalid', snapshot: snap(), error: 'BAD' })),
+    /legacy sign-in data is invalid: BAD/
+  )
+  assert.match(
+    actionResultText('zh-CN', result({ ok: false, kind: 'legacy-import-failed', snapshot: snap(), error: 'RAW' })),
+    /从旧版导入登录态失败：RAW/
+  )
+
   const zh = actionResultText('zh-CN', result({ ok: false, kind: 'send-failed', error: 'iLink error: rate limited' }))
   assert.match(zh, /发送到微信失败/)
   assert.match(zh, /iLink error: rate limited/)
@@ -219,7 +255,11 @@ test('action results localize every kind and keep raw errors as-is', () => {
     'open-qr-ok',
     'open-qr-failed',
     'open-qr-no-qr',
-    'logout-ok'
+    'logout-ok',
+    'legacy-import-ok',
+    'legacy-import-missing',
+    'legacy-import-invalid',
+    'legacy-import-failed'
   ] as const
   for (const kind of kinds) {
     for (const lang of ['zh-CN', 'en'] as const) {
@@ -228,6 +268,8 @@ test('action results localize every kind and keep raw errors as-is', () => {
     }
   }
   assert.equal(actionResultTone({ ok: true, kind: 'send-ok' }), 'success')
+  assert.equal(actionResultTone({ ok: true, kind: 'legacy-import-ok' }), 'success')
+  assert.equal(actionResultTone({ ok: false, kind: 'legacy-import-invalid' }), 'danger')
   assert.equal(actionResultTone({ ok: false, kind: 'compact-running' }), 'warning')
   assert.equal(actionResultTone({ ok: false, kind: 'send-failed' }), 'danger')
   assert.equal(noticeTitle('zh-CN', 'success'), '操作完成')

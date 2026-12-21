@@ -36,6 +36,13 @@ export interface BridgeLoginSnapshot {
   ownerMasked?: string
   loggedInAt?: string
   error?: string
+  /**
+   * True while signed out / expired when a readable legacy orca-im-bridge login exists to import.
+   * Availability only: no paths, tokens or account ids are exposed.
+   */
+  legacyImportAvailable?: boolean
+  /** True with `legacyImportAvailable` when the legacy bridge endpoint file is present. */
+  legacyBridgeRunning?: boolean
 }
 
 export type BridgeConnectionState = 'offline' | 'connecting' | 'online' | 'backoff' | 'expired'
@@ -129,6 +136,10 @@ export type ActionResultKind =
   | 'open-qr-failed'
   | 'open-qr-no-qr'
   | 'logout-ok'
+  | 'legacy-import-ok'
+  | 'legacy-import-missing'
+  | 'legacy-import-invalid'
+  | 'legacy-import-failed'
 
 /** Result of a panel action, always carrying the latest snapshot. */
 export interface ActionResultV2 {
@@ -175,6 +186,11 @@ declare module 'orca' {
     'wechat.login.openQr': { output: ActionResultV2 }
     /** Stops polling, clears queued work and removes stored credentials. */
     'wechat.logout': { output: { snapshot: BridgeSnapshot; result?: ActionResultV2 } }
+    /**
+     * Copies a readable legacy orca-im-bridge login (config, account, cursor, context tokens)
+     * read-only into the new data directory and starts polling. Never modifies the legacy files.
+     */
+    'wechat.importLegacy': { output: ActionResultV2 }
     /** Selects an existing local Bot and resolves its Home Chat. */
     'wechat.selectBot': { input: { botId: string }; output: ActionResultV2 }
     /** Switches the Home Chat model (and optional effort) via `agentSession.setOption`. */
