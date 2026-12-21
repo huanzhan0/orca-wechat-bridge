@@ -7,8 +7,6 @@ import type { ActionResultKind, ActionResultV2, BridgeSnapshot, BridgeSnapshotV2
 const DATA_DIR = 'C:\\Users\\demo\\AppData\\Local\\orca-wechat-bridge'
 const DATA_DIR_LABEL = '%LOCALAPPDATA%\\orca-wechat-bridge'
 const DEMO_QR = 'https://example.com/wechat-login?token=demo-qr-not-a-real-credential'
-const MORE_TITLE_ZH = '更多操作'
-const MORE_TITLE_EN = 'More actions'
 
 function baseSnapshot(overrides: Partial<BridgeSnapshotV2> = {}): BridgeSnapshot {
   return {
@@ -416,7 +414,7 @@ test('sign-in error and login-expired states show raw errors and a re-login entr
   await en.unmount()
 })
 
-test('logged in: only connection status, bound Bot, More actions and low-key logout render', async () => {
+test('logged in: only connection status, bound chat tree, mirror switch and low-key logout render', async () => {
   const snapshot = loggedInSnapshot()
   const host = hostFor(snapshot)
   const view = await mount(panel, { host })
@@ -436,7 +434,7 @@ test('logged in: only connection status, bound Bot, More actions and low-key log
   assert.ok(view.find({ type: 'ListItem', text: /小go/ }))
 
   // Slim panel: no account/owner/time, Home Chat details, model controls, activity or send box.
-  for (const hidden of ['账号', '主人', '登录时间', '当前 Home Chat', '短 id', '模型', '推理强度', '应用', '活动状态', '同步桌面聊天到微信']) {
+  for (const hidden of ['账号', '主人', '登录时间', '当前 Home Chat', '短 id', '模型', '推理强度', '应用', '活动状态', '更多操作']) {
     assert.equal(view.find({ text: hidden }), null, `should not show ${hidden}`)
   }
   assert.equal(view.find({ text: /demo…@im\.bot|…1234@im\.wechat/ }), null)
@@ -449,13 +447,8 @@ test('logged in: only connection status, bound Bot, More actions and low-key log
   assert.equal(view.find({ type: 'Button', text: '退出登录' })?.disabled, false)
   assert.equal(view.find({ text: /退出会停止接收微信消息/ }), null)
 
-  // More actions is folded by default and contains only the mirror switch.
-  const more = view.find({ type: 'Collapsible', label: MORE_TITLE_ZH })
-  assert.ok(more)
-  assert.equal(view.find({ type: 'Switch', label: '同步桌面聊天到微信' }), null)
-  assert.equal(view.find({ type: 'Button', text: '压缩上下文（/compact）' }), null)
-  assert.equal(view.find({ type: 'Button', text: '清空上下文（/clear）' }), null)
-  await view.toggle(more)
+  // The mirror switch is directly visible with no Collapsible wrapper.
+  assert.equal(view.find({ type: 'Collapsible' }), null)
   assert.ok(view.find({ type: 'Switch', label: '同步桌面聊天到微信' }))
   assert.ok(view.find({ text: '只镜像当前聊天之后的新消息（最终文本）；不回放旧历史，旧内容可发送 /history 查看。' }))
   assert.equal(view.find({ type: 'Button', text: '压缩上下文（/compact）' }), null)
@@ -498,7 +491,8 @@ test('language toggle and refresh: updates the UI and persists settings.language
   assert.ok(view.find({ type: 'ListItem', text: /小黑/ }))
   assert.ok(view.find({ type: 'ListItem', text: /小go/ }))
   assert.equal(host.data().settings.language, 'en')
-  assert.ok(view.find({ type: 'Collapsible', label: MORE_TITLE_EN }))
+  assert.equal(view.find({ type: 'Collapsible' }), null)
+  assert.ok(view.find({ type: 'Switch', label: 'Sync desktop chat to WeChat' }))
   assert.ok(refreshCalls >= 2)
 
   const before = refreshCalls
@@ -564,7 +558,7 @@ test('tree click sends wechat.selectBot cleanly with no success Callout and no m
   await view.unmount()
 })
 
-test('desktop mirror toggle lives in More actions and sends wechat.setMirror', async () => {
+test('desktop mirror toggle is always visible and sends wechat.setMirror', async () => {
   const initial = loggedInSnapshot({ mirror: { enabled: true } })
   const offSnapshot = loggedInSnapshot({ mirror: { enabled: false } })
   const seen: unknown[] = []
@@ -577,7 +571,7 @@ test('desktop mirror toggle lives in More actions and sends wechat.setMirror', a
     }
   })
   const view = await mount(panel, { host })
-  await view.toggle(view.find({ type: 'Collapsible', label: MORE_TITLE_ZH })!)
+  assert.equal(view.find({ type: 'Collapsible' }), null)
   assert.ok(view.find({ type: 'Switch', label: '同步桌面聊天到微信' }))
   assert.ok(view.find({ text: '只镜像当前聊天之后的新消息（最终文本）；不回放旧历史，旧内容可发送 /history 查看。' }))
   await view.toggle({ label: '同步桌面聊天到微信' })
@@ -613,12 +607,7 @@ test('send-to-WeChat and context-action controls are removed from the panel', as
   assert.equal(view.find({ type: 'Textarea' }), null)
   assert.equal(view.find({ label: '消息内容' }), null)
   assert.equal(view.find({ type: 'Button', text: '发送' }), null)
-  const more = view.find({ type: 'Collapsible', label: MORE_TITLE_ZH })
-  assert.ok(more)
-  await view.toggle(more)
-  assert.equal(view.find({ label: '消息内容' }), null)
-  assert.equal(view.find({ type: 'Button', text: '发送' }), null)
-  assert.equal(view.find({ type: 'Textarea' }), null)
+  assert.equal(view.find({ type: 'Collapsible' }), null)
   assert.equal(view.find({ label: '压缩说明（可选）' }), null)
   assert.equal(view.find({ type: 'Button', text: '压缩上下文（/compact）' }), null)
   assert.equal(view.find({ type: 'Button', text: '清空上下文（/clear）' }), null)
@@ -647,7 +636,6 @@ test('timeouts and thrown request errors surface as readable notices', async () 
   await view.press({ type: 'ListItem', text: /小黑/ })
   assert.ok(view.find({ text: '操作超时，请稍后重试。' }))
 
-  await view.toggle(view.find({ type: 'Collapsible', label: MORE_TITLE_ZH })!)
   await view.toggle({ label: '同步桌面聊天到微信' })
   assert.ok(view.find({ text: '操作失败：boom' }))
 

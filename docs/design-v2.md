@@ -1064,6 +1064,7 @@ export interface BridgeSnapshotV2 {
 > - **复刻 Orca Bots 侧栏树形列表**：去掉两行 `Select` 下拉框，改为 `Box` 分组内直接渲染每个 Bot（单色圆角首字头像块 + 名称 + agent + `RelativeTime`）及其缩进的开放聊天子行（`List` + `ListItem`，默认全部展开、一键直达；`⌂` 主聊天、`◦` 分支聊天、相对时间、选中行使用 Orca 原生 `current` 圆角 `bg-accent` 高亮 + `›` 指示）。`BridgeBotChatView` 仅透传 `lastActivityAt`（不透传消息摘要 `lastSaid` / `lastAsked`，兼顾隐私与紧凑度）。已绑定非主聊天关闭/不可用时，在该 Bot 下显示警告色失效行与内联提示 + 一键「切回主聊天」。
 > - **暗色模式语言切换对比度修复**：将顶栏分段式 `中文 | EN` 外层 `Box` 的 `background="muted"` 改为 `background="none"`，避免 `Button variant="solid" tone="neutral"`（`bg-secondary`）在暗色主题下与 `bg-muted` 几乎融为一体。
 > - **SDK / RPC 限制记录**：`bots.roster` 无 `avatar`/`icon`/`emoji`/`color`/`lastActivityAt`/`preview` 字段，插件 `Image` 仅允许插件目录内静态资源；声明式 `IconName` 枚举无 `home` / `message-square` / `message-circle`，故采用单色圆角首字块与排版符号 `⌂` / `◦` / `›`。版本升至 `1.4.1`。
+> - **取消「更多操作」折叠**：去掉 `Collapsible` 与 `moreActionsTitle`，将「同步桌面聊天到微信」开关卡片（沿用圆角细边框 `Box`）直接常驻在树形「绑定的聊天」下方、分隔线与「退出登录」上方。
 
 ### 测试策略
 

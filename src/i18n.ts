@@ -129,8 +129,6 @@ export interface UiStrings {
   mirrorLabel: string
   mirrorHint: string
 
-  moreActionsTitle: string
-
   statusOnline: string
   statusLoggedOut: string
   statusSigningIn: string
@@ -240,8 +238,6 @@ const ZH: UiStrings = {
   mirrorLabel: '同步桌面聊天到微信',
   mirrorHint: '只镜像当前聊天之后的新消息（最终文本）；不回放旧历史，旧内容可发送 /history 查看。',
 
-  moreActionsTitle: '更多操作',
-
   statusOnline: '微信在线',
   statusLoggedOut: '微信未登录',
   statusSigningIn: '微信登录中',
@@ -350,8 +346,6 @@ const EN: UiStrings = {
   boundChatMissingText: 'This chat could not be found; messages will not fall back to Home.',
   mirrorLabel: 'Sync desktop chat to WeChat',
   mirrorHint: 'Only new messages in the current chat after enabling are mirrored (final text); old history is not replayed — use /history for that.',
-
-  moreActionsTitle: 'More actions',
 
   statusOnline: 'WeChat online',
   statusLoggedOut: 'WeChat not signed in',

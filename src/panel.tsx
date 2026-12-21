@@ -4,7 +4,7 @@
 // toggle re-renders the whole panel immediately. Layout mirrors Orca's native Bots sidebar:
 // compact header with segmented language switch, a tree list of local Bots and their open chats
 // (direct 1-click bind, rounded active highlight, relative timestamps, no routine success banners),
-// folded "More actions" (mirror toggle only), and a quiet sign-out footer.
+// an always-visible mirror toggle card, and a quiet sign-out footer.
 import {
   atom,
   Badge,
@@ -12,7 +12,6 @@ import {
   Button,
   Callout,
   Code,
-  Collapsible,
   env,
   Heading,
   IconButton,
@@ -954,21 +953,19 @@ function LogoutCard({ t, busy }: { t: UiStrings; busy: string | null }) {
   )
 }
 
-function MoreActionsCard({ snap, t, busy }: { snap: BridgeSnapshot; t: UiStrings; busy: string | null }) {
+function MirrorCard({ snap, t, busy }: { snap: BridgeSnapshot; t: UiStrings; busy: string | null }) {
   return (
-    <Collapsible title={t.moreActionsTitle} defaultOpen={false}>
-      <Box border radius="lg" background="card" paddingX="md" paddingY="sm" gap="xs">
-        <Switch
-          label={t.mirrorLabel}
-          checked={snap.mirror?.enabled !== false}
-          disabled={busy !== null}
-          onChange={(checked) => setMirror(checked)}
-        />
-        <Text size="xs" muted>
-          {t.mirrorHint}
-        </Text>
-      </Box>
-    </Collapsible>
+    <Box border radius="lg" background="card" paddingX="md" paddingY="sm" gap="xs">
+      <Switch
+        label={t.mirrorLabel}
+        checked={snap.mirror?.enabled !== false}
+        disabled={busy !== null}
+        onChange={(checked) => setMirror(checked)}
+      />
+      <Text size="xs" muted>
+        {t.mirrorHint}
+      </Text>
+    </Box>
   )
 }
 
@@ -1010,7 +1007,7 @@ export default function Panel() {
       {loggedIn ? (
         <>
           <BotCard snap={snap} lang={lang} t={t} busy={busy} />
-          <MoreActionsCard snap={snap} t={t} busy={busy} />
+          <MirrorCard snap={snap} t={t} busy={busy} />
           <LogoutCard t={t} busy={busy} />
         </>
       ) : (
