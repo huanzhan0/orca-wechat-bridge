@@ -1,12 +1,16 @@
 // Read-only access to a local orca-im-bridge (WeChat channel) data directory and its local IPC.
 // The IPC token from state/bridge.endpoint.json is used only inside ipcCall and is never logged,
-// returned to the panel or written anywhere.
+// returned to the panel or written anywhere. Failures come back as stable codes (see
+// src/protocol.ts); src/i18n.ts turns them into plain sentences in the panel's language.
 import { connect } from 'node:net'
 import { open, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type {
   DiagnosticProblem,
+  DiagnosticsErrorInfo,
   ModelBindingInfo,
+  OfflineCode,
+  OfflineInfo,
   PendingOperationInfo,
   WeChatDiagnostics,
   WeChatLogs,
@@ -19,7 +23,6 @@ export const IPC_LIMIT = 256 * 1024
 export const LOG_MAX_LINES = 80
 const LOG_MAX_LINE_CHARS = 400
 const STATUS_TIMEOUT_MS = 20_000
-const STATUS_TIMEOUT_TEXT = 'Timed out waiting for the daemon to respond'
 
 export interface BridgeEndpoint {
   host: string
@@ -30,13 +33,36 @@ export interface BridgeEndpoint {
 export interface BridgeStatusResult {
   /** True when the local IPC handshake answered with a JSON object. */
   online: boolean
-  offlineReason?: string
+  offlineReason?: OfflineInfo
   /** Raw status answer, kept in the worker only (the panel never receives it). */
   raw?: Record<string, unknown>
   status?: WeChatStatusInfo
 }
 
 type Json = Record<string, unknown>
+
+/** A transport failure with a stable code; the message is for logs only. */
+export class BridgeCallError extends Error {
+  readonly code: OfflineCode
+  readonly detail?: string
+
+  constructor(code: OfflineCode, detail?: string) {
+    super(detail ? `${code} (${detail})` : code)
+    this.name = 'BridgeCallError'
+    this.code = code
+    this.detail = detail
+  }
+
+  toInfo(): OfflineInfo {
+    return this.detail ? { code: this.code, detail: this.detail } : { code: this.code }
+  }
+}
+
+export function offlineFromError(err: unknown): OfflineInfo {
+  if (err instanceof BridgeCallError) return err.toInfo()
+  if (err instanceof Error && err.message) return { code: 'unknown', detail: err.message }
+  return { code: 'unknown' }
+}
 
 function asRecord(value: unknown): Json | undefined {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined
@@ -45,6 +71,10 @@ function asRecord(value: unknown): Json | undefined {
 
 function asString(value: unknown): string | undefined {
   return typeof value === 'string' && value.length > 0 ? value : undefined
+}
+
+function info(code: OfflineCode, detail?: string): OfflineInfo {
+  return detail ? { code, detail } : { code }
 }
 
 export function errorText(err: unknown): string {
@@ -91,23 +121,21 @@ export function shortWorktree(value: unknown): string | undefined {
   return `${name.slice(0, 23)}…`
 }
 
-export async function readEndpoint(dataDir: string): Promise<{ endpoint?: BridgeEndpoint; error?: string }> {
+export async function readEndpoint(dataDir: string): Promise<{ endpoint?: BridgeEndpoint; error?: OfflineInfo }> {
   const file = join(dataDir, 'state', 'bridge.endpoint.json')
   let raw: string
   try {
     raw = await readFile(file, 'utf8')
   } catch (err) {
     const code = (err as { code?: string }).code
-    if (code === 'ENOENT') {
-      return { error: 'state/bridge.endpoint.json not found: the daemon may not be running' }
-    }
-    return { error: `Could not read state/bridge.endpoint.json (${code ?? 'read failed'})` }
+    if (code === 'ENOENT') return { error: { code: 'endpoint_missing' } }
+    return { error: code ? { code: 'endpoint_unreadable', detail: code } : { code: 'endpoint_unreadable' } }
   }
   let parsed: unknown
   try {
     parsed = JSON.parse(raw)
   } catch {
-    return { error: 'state/bridge.endpoint.json is not valid JSON' }
+    return { error: { code: 'endpoint_invalid_json' } }
   }
   const obj = asRecord(parsed)
   const host = obj?.host
@@ -123,19 +151,17 @@ export async function readEndpoint(dataDir: string): Promise<{ endpoint?: Bridge
     typeof token !== 'string' ||
     token.length === 0
   ) {
-    return { error: 'state/bridge.endpoint.json is invalid (expected a 127.0.0.1 port and token)' }
+    return { error: { code: 'endpoint_invalid' } }
   }
   return { endpoint: { host, port, token } }
 }
 
-function describeNetError(err: Error & { code?: string }): string {
+function netErrorInfo(err: Error & { code?: string }): OfflineInfo {
   const code = err.code
-  if (code === 'ECONNREFUSED') {
-    return 'Could not connect to the daemon (connection refused): the daemon may not be running, or the endpoint file is stale'
-  }
-  if (code === 'ETIMEDOUT') return 'Connecting to the daemon timed out'
-  if (code === 'ECONNRESET') return 'The daemon reset the connection'
-  return `Could not connect to the daemon (${code ?? err.message})`
+  if (code === 'ECONNREFUSED') return { code: 'connection_refused' }
+  if (code === 'ETIMEDOUT') return { code: 'connect_timeout' }
+  if (code === 'ECONNRESET') return { code: 'connection_reset' }
+  return info('connect_error', code ?? err.message)
 }
 
 /** One request, one JSON line back, over the loopback TCP endpoint the Windows bridge opens. */
@@ -146,7 +172,7 @@ export async function ipcCall(
 ): Promise<Json> {
   const body = JSON.stringify({ ...payload, token: endpoint.token }) + '\n'
   if (Buffer.byteLength(body, 'utf8') >= IPC_LIMIT) {
-    throw new Error('Request exceeds the 256 KiB limit')
+    throw new BridgeCallError('request_too_large')
   }
   return await new Promise<Json>((resolve, reject) => {
     const socket = connect({ host: endpoint.host, port: endpoint.port })
@@ -159,8 +185,8 @@ export async function ipcCall(
       socket.destroy()
       fn()
     }
-    const fail = (message: string): void => finish(() => reject(new Error(message)))
-    const timer = setTimeout(() => fail(STATUS_TIMEOUT_TEXT), timeoutMs)
+    const fail = (err: BridgeCallError): void => finish(() => reject(err))
+    const timer = setTimeout(() => fail(new BridgeCallError('timeout')), timeoutMs)
     const unref = (timer as unknown as { unref?: () => void }).unref
     if (typeof unref === 'function') unref.call(timer)
     socket.setEncoding('utf8')
@@ -170,7 +196,7 @@ export async function ipcCall(
     socket.on('data', (chunk: string) => {
       received += chunk
       if (Buffer.byteLength(received, 'utf8') > IPC_LIMIT) {
-        fail('Daemon response exceeds the 256 KiB limit')
+        fail(new BridgeCallError('response_too_large'))
         return
       }
       const newline = received.indexOf('\n')
@@ -179,26 +205,29 @@ export async function ipcCall(
       try {
         parsed = JSON.parse(received.slice(0, newline))
       } catch {
-        fail('The daemon returned invalid JSON')
+        fail(new BridgeCallError('response_invalid_json'))
         return
       }
       const obj = asRecord(parsed)
       if (!obj) {
-        fail('The daemon returned a non-object response')
+        fail(new BridgeCallError('response_not_object'))
         return
       }
       finish(() => resolve(obj))
     })
-    socket.on('error', (err: Error & { code?: string }) => fail(describeNetError(err)))
+    socket.on('error', (err: Error & { code?: string }) => {
+      const detail = netErrorInfo(err)
+      fail(new BridgeCallError(detail.code, detail.detail))
+    })
     socket.on('close', () => {
-      if (!settled) fail('The daemon closed the connection')
+      if (!settled) fail(new BridgeCallError('connection_closed'))
     })
   })
 }
 
 function mapStatus(resp: Json): WeChatStatusInfo {
   if (resp.ok !== true) {
-    return { ok: false, error: asString(resp.error) ?? 'The daemon returned an unsuccessful result' }
+    return { ok: false, error: asString(resp.error) }
   }
   const activeModel = asString(resp.active_model)
   const sessionsRaw = asRecord(resp.sessions) ?? {}
@@ -223,8 +252,8 @@ function mapStatus(resp: Json): WeChatStatusInfo {
 /** Reads the endpoint file and performs the read-only `status` IPC handshake. */
 export async function fetchStatus(dataDir: string): Promise<BridgeStatusResult> {
   const { endpoint, error } = await readEndpoint(dataDir)
-  if (!endpoint) return { online: false, offlineReason: error ?? 'Daemon endpoint not found' }
-  let lastError = 'Daemon endpoint not found'
+  if (!endpoint) return { online: false, offlineReason: error ?? { code: 'endpoint_missing' } }
+  let lastError: OfflineInfo = { code: 'unknown' }
   // The daemon holds its chat lock during a model verification pass, so a read-only status
   // can be slow; retry a timeout once before calling it offline.
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -232,8 +261,8 @@ export async function fetchStatus(dataDir: string): Promise<BridgeStatusResult> 
       const resp = await ipcCall(endpoint, { action: 'status' }, STATUS_TIMEOUT_MS)
       return { online: true, raw: resp, status: mapStatus(resp) }
     } catch (err) {
-      lastError = errorText(err)
-      if (lastError !== STATUS_TIMEOUT_TEXT) break
+      lastError = offlineFromError(err)
+      if (lastError.code !== 'timeout') break
     }
   }
   return { online: false, offlineReason: lastError }
@@ -246,7 +275,6 @@ function emptyDiagnostics(overrides: Partial<WeChatDiagnostics>): WeChatDiagnost
     paused: false,
     bindings: [],
     problems: [],
-    summary: 'Cannot read the session state file, so health diagnostics are unavailable.',
     ...overrides
   }
 }
@@ -259,17 +287,18 @@ export async function readDiagnostics(dataDir: string, peerId?: string): Promise
   } catch (err) {
     const code = (err as { code?: string }).code
     if (code === 'ENOENT') {
-      return emptyDiagnostics({
-        error: 'state/sessions.json not found: the bridge may not have initialized a session yet'
-      })
+      return emptyDiagnostics({ error: { code: 'sessions_missing' } })
     }
-    return emptyDiagnostics({ error: `Could not read state/sessions.json (${code ?? 'read failed'})` })
+    const error: DiagnosticsErrorInfo = code
+      ? { code: 'sessions_unreadable', detail: code }
+      : { code: 'sessions_unreadable' }
+    return emptyDiagnostics({ error })
   }
   let parsed: unknown
   try {
     parsed = JSON.parse(raw)
   } catch {
-    return emptyDiagnostics({ error: 'state/sessions.json is not valid JSON' })
+    return emptyDiagnostics({ error: { code: 'sessions_invalid_json' } })
   }
   return buildDiagnostics(parsed, peerId)
 }
@@ -278,10 +307,10 @@ export async function readDiagnostics(dataDir: string, peerId?: string): Promise
 export function buildDiagnostics(data: unknown, peerId?: string): WeChatDiagnostics {
   const root = asRecord(data)
   const peers = asRecord(root?.peers)
-  if (!peers) return emptyDiagnostics({ error: 'state/sessions.json has no peers field' })
+  if (!peers) return emptyDiagnostics({ error: { code: 'no_peers' } })
   const keys = Object.keys(peers)
   if (keys.length === 0) {
-    return emptyDiagnostics({ error: 'state/sessions.json has no bound owner yet (peers is empty)' })
+    return emptyDiagnostics({ error: { code: 'no_owner' } })
   }
   const peerKey = peerId && peers[peerId] ? peerId : keys[0]
   const peer = asRecord(peers[peerKey]) ?? {}
@@ -330,39 +359,21 @@ export function buildDiagnostics(data: unknown, peerId?: string): WeChatDiagnost
 
   const problems: DiagnosticProblem[] = []
   if (pending.length > 0) {
-    const who = pending
-      .map(
-        (row) =>
-          `${row.model ? `${row.model} ` : ''}session ${row.short}${row.worktree ? ` (${row.worktree})` : ''}`
-      )
-      .join(', ')
-    problems.push({
-      tone: 'danger',
-      title: `${pending.length} pending operation${pending.length === 1 ? '' : 's'} (unconfirmed from the last turn, possibly stuck)`,
-      detail: `The bridge recorded an unconfirmed send: ${who}. Click "New session" (same as sending /new in WeChat) to clear the stuck pending operation and start a fresh session; if you just sent a message, wait a moment and refresh.`
-    })
+    problems.push({ kind: 'pending', tone: 'danger', count: pending.length, items: pending })
   }
   if (paused) {
-    problems.push({
-      tone: 'warning',
-      title: 'Model paused (model_paused)',
-      detail:
-        'Model identity verification failed or conflicted, so WeChat forwarding is paused: send /model in WeChat to choose a model again, or send /new to start a new session and try again.'
-    })
+    problems.push({ kind: 'model_paused', tone: 'warning' })
   }
   if (retry) {
     problems.push({
+      kind: 'model_retry',
       tone: 'warning',
-      title: 'Model session needs re-checking (model_retry)',
-      detail: `Model${retry.key ? ` ${retry.key}` : ''}${retry.short ? ` session ${retry.short}` : ''} failed its last verification and the bridge is waiting to re-check it automatically: send /status in WeChat or resend a message to trigger a check.`
+      ...(retry.key ? { model: retry.key } : {}),
+      ...(retry.short ? { short: retry.short } : {})
     })
   }
-  const summary =
-    problems.length === 0
-      ? 'No issues found: no stuck pending operations, no paused model and no pending model re-check.'
-      : `${problems.map((problem) => problem.title).join('; ')}.`
 
-  return { available: true, activeModel, pending, paused, retry, bindings, problems, summary }
+  return { available: true, activeModel, pending, paused, retry, bindings, problems }
 }
 
 async function tailFile(file: string, maxLines: number, maxLineChars: number): Promise<string> {
@@ -431,43 +442,4 @@ export async function collectSnapshot(dataDir: string): Promise<WeChatSnapshot> 
     dataDir,
     dataDirLabel: displayPath(dataDir)
   })
-}
-
-export interface StatusBarView {
-  text: string
-  tone: 'success' | 'warning' | 'danger' | 'neutral'
-  tooltip: string
-}
-
-/** What the `wechat-status` status bar item should show. */
-export function statusBarView(snapshot: WeChatSnapshot): StatusBarView {
-  if (!snapshot.online) {
-    return {
-      text: 'WeChat Bridge offline',
-      tone: 'danger',
-      tooltip: `Daemon offline: ${snapshot.offlineReason ?? 'handshake failed'}`
-    }
-  }
-  if (snapshot.status && !snapshot.status.ok) {
-    return {
-      text: 'WeChat Bridge online',
-      tone: 'warning',
-      tooltip: `Daemon online, but status returned an error: ${snapshot.status.error ?? 'unknown error'}`
-    }
-  }
-  if (snapshot.diagnostics.problems.length > 0) {
-    return {
-      text: 'WeChat Bridge online',
-      tone: 'warning',
-      tooltip: `Online; ${snapshot.diagnostics.summary}`
-    }
-  }
-  if (!snapshot.diagnostics.available) {
-    return {
-      text: 'WeChat Bridge online',
-      tone: 'success',
-      tooltip: `Online; ${snapshot.diagnostics.error ?? 'diagnostics unavailable'}`
-    }
-  }
-  return { text: 'WeChat Bridge online', tone: 'success', tooltip: `Online; ${snapshot.diagnostics.summary}` }
 }

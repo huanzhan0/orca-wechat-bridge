@@ -10,12 +10,19 @@ import {
   fetchStatus,
   ipcCall,
   jsonSafe,
+  offlineFromError,
   readDiagnostics,
   readEndpoint,
-  readLogs,
-  statusBarView
+  readLogs
 } from './bridge'
-import type { WeChatActionResult, WeChatSnapshot } from './protocol'
+import { actionResultText, normalizeLanguageSetting, statusBarView } from './i18n'
+import type {
+  LanguageSetting,
+  OfflineInfo,
+  UiLanguage,
+  WeChatActionResult,
+  WeChatSnapshot
+} from './protocol'
 
 const STATUS_BAR_ID = 'wechat-status'
 const DEFAULT_POLL_SECONDS = 10
@@ -34,6 +41,10 @@ interface WorkerState {
   lastBar: string
   snapshot?: WeChatSnapshot
   settingsSub?: { dispose(): void }
+  /** Last read of the `language` setting: `auto` follows the panel's resolved language. */
+  language: LanguageSetting
+  /** The UI language the open panel last reported; used while `language` is `auto`. */
+  uiLang?: UiLanguage
 }
 
 let active: WorkerState | undefined
@@ -67,13 +78,27 @@ async function pollSecondsOf(orca: OrcaWorkerApi): Promise<number> {
   return DEFAULT_POLL_SECONDS
 }
 
+async function languageOf(orca: OrcaWorkerApi): Promise<LanguageSetting> {
+  try {
+    return normalizeLanguageSetting(await orca.settings.get('language'))
+  } catch {
+    return 'auto'
+  }
+}
+
+/** Explicit `zh-CN` / `en` settings win; `auto` follows what the open panel resolved. */
+function effectiveUiLanguage(state: WorkerState): UiLanguage {
+  if (state.language === 'zh-CN' || state.language === 'en') return state.language
+  return state.uiLang ?? 'en'
+}
+
 function unrefTimer(timer: unknown): void {
   const maybe = timer as { unref?: () => void } | undefined
   if (maybe && typeof maybe.unref === 'function') maybe.unref()
 }
 
 async function updateStatusBar(state: WorkerState, snapshot: WeChatSnapshot): Promise<void> {
-  const view = statusBarView(snapshot)
+  const view = statusBarView(effectiveUiLanguage(state), snapshot)
   const key = JSON.stringify(view)
   if (key === state.lastBar) return
   try {
@@ -90,6 +115,7 @@ async function updateStatusBar(state: WorkerState, snapshot: WeChatSnapshot): Pr
 }
 
 async function refreshState(state: WorkerState): Promise<WeChatSnapshot> {
+  state.language = await languageOf(state.orca)
   const dataDir = await dataDirOf(state.orca)
   const snapshot = await collectSnapshot(dataDir)
   state.snapshot = snapshot
@@ -146,7 +172,7 @@ async function schedulePolling(state: WorkerState): Promise<void> {
 
 interface BridgeReply {
   resp?: Record<string, unknown>
-  error?: string
+  offline?: OfflineInfo
 }
 
 async function callBridge(
@@ -156,20 +182,23 @@ async function callBridge(
 ): Promise<BridgeReply> {
   const dataDir = await dataDirOf(state.orca)
   const { endpoint, error } = await readEndpoint(dataDir)
-  if (!endpoint) return { error: error ?? 'The daemon is not running' }
+  if (!endpoint) return { offline: error ?? { code: 'unknown' } }
   try {
     return { resp: await ipcCall(endpoint, payload, timeoutMs) }
   } catch (err) {
-    return { error: errorText(err) }
+    return { offline: offlineFromError(err) }
   }
 }
 
-function replyError(resp: Record<string, unknown> | undefined): string {
+/** The daemon's own error text, shown to the person as-is; undefined when it gave none. */
+function daemonError(resp: Record<string, unknown> | undefined): string | undefined {
   if (resp && typeof resp.error === 'string' && resp.error) return resp.error
-  return 'The daemon did not return ok'
+  return undefined
 }
 
-async function finishAction(state: WorkerState, ok: boolean, message: string): Promise<WeChatActionResult> {
+type ActionResultDraft = Omit<WeChatActionResult, 'message' | 'snapshot'>
+
+async function finishAction(state: WorkerState, outcome: ActionResultDraft): Promise<WeChatActionResult> {
   let snapshot: WeChatSnapshot
   try {
     snapshot = await refreshState(state)
@@ -178,24 +207,32 @@ async function finishAction(state: WorkerState, ok: boolean, message: string): P
     snapshot = state.snapshot ?? {
       fetchedAt: Date.now(),
       online: false,
-      offlineReason: 'Failed to refresh status',
+      offlineReason: { code: 'refresh_failed' },
       diagnostics: {
         available: false,
+        error: { code: 'unknown' },
         pending: [],
         paused: false,
         bindings: [],
-        problems: [],
-        summary: 'Cannot read the WeChat bridge state.'
+        problems: []
       },
       dataDir,
       dataDirLabel: dataDir
     }
   }
-  return jsonSafe({ ok, message, snapshot })
+  const result: WeChatActionResult = { ...outcome, message: '', snapshot }
+  result.message = actionResultText('en', result)
+  return jsonSafe(result)
 }
 
 export default function activate(orca: OrcaWorkerApi): void {
-  const state: WorkerState = { orca, disposed: false, lastPosted: '', lastBar: '' }
+  const state: WorkerState = {
+    orca,
+    disposed: false,
+    lastPosted: '',
+    lastBar: '',
+    language: 'auto'
+  }
   active = state
 
   orca.panels.handle('wechat.state', async () => {
@@ -203,7 +240,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     return jsonSafe({ snapshot })
   })
 
-  orca.panels.handle('wechat.refresh', async () => {
+  orca.panels.handle('wechat.refresh', async (input) => {
+    if (input && (input.uiLang === 'zh-CN' || input.uiLang === 'en')) state.uiLang = input.uiLang
     const snapshot = await refreshState(state)
     const logs = await readLogs(snapshot.dataDir)
     return jsonSafe({ snapshot, logs })
@@ -216,19 +254,17 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.panels.handle('wechat.send', async (input) => {
     const body = input && typeof input.text === 'string' ? input.text.trim() : ''
-    if (!body) return finishAction(state, false, 'Message cannot be empty.')
+    if (!body) return finishAction(state, { ok: false, kind: 'send-empty' })
     if (body.length > MAX_MESSAGE_CHARS) {
-      return finishAction(state, false, `Message is too long (at most ${MAX_MESSAGE_CHARS} characters).`)
+      return finishAction(state, { ok: false, kind: 'send-too-long', max: MAX_MESSAGE_CHARS })
     }
-    const { resp, error } = await callBridge(state, { action: 'send', text: body }, ACTION_TIMEOUT_MS)
-    if (error) return finishAction(state, false, `Send failed: ${error}`)
-    if (!resp || resp.ok !== true) return finishAction(state, false, `Send failed: ${replyError(resp)}`)
-    const ids = Array.isArray(resp.message_ids) ? resp.message_ids.length : 0
-    return finishAction(
-      state,
-      true,
-      `Sent to the owner's WeChat${ids > 0 ? ` (${ids} message${ids === 1 ? '' : 's'})` : ''}.`
-    )
+    const { resp, offline } = await callBridge(state, { action: 'send', text: body }, ACTION_TIMEOUT_MS)
+    if (offline) return finishAction(state, { ok: false, kind: 'send-failed-offline', offline })
+    if (!resp || resp.ok !== true) {
+      return finishAction(state, { ok: false, kind: 'send-failed', error: daemonError(resp) })
+    }
+    const count = Array.isArray(resp.message_ids) ? resp.message_ids.length : 0
+    return finishAction(state, { ok: true, kind: 'send-ok', count })
   })
 
   orca.panels.handle('wechat.newSession', async () => {
@@ -237,95 +273,114 @@ export default function activate(orca: OrcaWorkerApi): void {
     // state/sessions.json, so no extra status round-trip is needed to find it.
     const { endpoint, error } = await readEndpoint(dataDir)
     if (!endpoint) {
-      return finishAction(
-        state,
-        false,
-        `New session failed: the daemon is offline (${error ?? 'daemon endpoint not found'})`
-      )
+      return finishAction(state, {
+        ok: false,
+        kind: 'new-session-failed-offline',
+        offline: error ?? { code: 'unknown' }
+      })
     }
     let model = (await readDiagnostics(dataDir)).activeModel
     if (!model) {
       const current = await fetchStatus(dataDir)
       if (!current.online) {
-        return finishAction(
-          state,
-          false,
-          `New session failed: the daemon is offline (${current.offlineReason ?? 'handshake failed'})`
-        )
+        return finishAction(state, {
+          ok: false,
+          kind: 'new-session-failed-offline',
+          offline: current.offlineReason ?? { code: 'unknown' }
+        })
       }
       if (!current.status?.ok) {
-        return finishAction(
-          state,
-          false,
-          `New session failed: ${current.status?.error ?? 'status returned a failure'}`
-        )
+        return finishAction(state, { ok: false, kind: 'new-session-failed', error: current.status?.error })
       }
       model = current.status.activeModel
     }
     if (!model) {
-      return finishAction(state, false, 'New session failed: cannot determine the current model (active_model).')
+      return finishAction(state, { ok: false, kind: 'new-session-no-model' })
     }
     let resp: Record<string, unknown>
     try {
       resp = await ipcCall(endpoint, { action: 'switch_model', model, force_new: true }, ACTION_TIMEOUT_MS)
     } catch (err) {
-      return finishAction(state, false, `New session failed: ${errorText(err)}`)
+      return finishAction(state, {
+        ok: false,
+        kind: 'new-session-failed-offline',
+        offline: offlineFromError(err)
+      })
     }
-    if (resp.ok !== true) return finishAction(state, false, `New session failed: ${replyError(resp)}`)
+    if (resp.ok !== true) {
+      return finishAction(state, { ok: false, kind: 'new-session-failed', error: daemonError(resp) })
+    }
     const label = typeof resp.label === 'string' && resp.label ? resp.label : model
-    const sid = typeof resp.session_id === 'string' ? resp.session_id.slice(0, 8) : ''
-    return finishAction(
-      state,
-      true,
-      `Started a new session: ${label}${sid ? ` (session ${sid}${resp.created === true ? ', created' : ''})` : ''}. The old session's stuck pending operation is cleared too.`
-    )
+    const short = typeof resp.session_id === 'string' && resp.session_id ? resp.session_id.slice(0, 8) : undefined
+    return finishAction(state, {
+      ok: true,
+      kind: 'new-session-ok',
+      label,
+      short,
+      created: resp.created === true
+    })
   })
 
   orca.panels.handle('wechat.switchModel', async (input) => {
     const target = input && typeof input.model === 'string' ? input.model.trim() : ''
     if (!target) {
-      return finishAction(state, false, 'Enter a model to switch to (a preset name, or agent:model[:effort]).')
+      return finishAction(state, { ok: false, kind: 'switch-model-empty' })
     }
-    const { resp, error } = await callBridge(
+    const { resp, offline } = await callBridge(
       state,
       { action: 'switch_model', model: target, force_new: false },
       ACTION_TIMEOUT_MS
     )
-    if (error) return finishAction(state, false, `Switch model failed: ${error}`)
-    if (!resp || resp.ok !== true) return finishAction(state, false, `Switch model failed: ${replyError(resp)}`)
+    if (offline) return finishAction(state, { ok: false, kind: 'switch-model-failed-offline', offline })
+    if (!resp || resp.ok !== true) {
+      return finishAction(state, { ok: false, kind: 'switch-model-failed', error: daemonError(resp) })
+    }
     const label =
       (typeof resp.label === 'string' && resp.label) ||
       (typeof resp.active_model === 'string' && resp.active_model) ||
       target
-    const sid = typeof resp.session_id === 'string' ? resp.session_id.slice(0, 8) : ''
-    return finishAction(
-      state,
-      true,
-      `Switched model to ${label}${sid ? ` (session ${sid}${resp.created === true ? ', created' : ''})` : ''}.`
-    )
+    const short = typeof resp.session_id === 'string' && resp.session_id ? resp.session_id.slice(0, 8) : undefined
+    return finishAction(state, {
+      ok: true,
+      kind: 'switch-model-ok',
+      label,
+      short,
+      created: resp.created === true
+    })
   })
 
   orca.panels.handle('wechat.compact', async (input) => {
     const payload: Record<string, unknown> = { action: 'compact' }
     const focus = input && typeof input.instructions === 'string' ? input.instructions.trim() : ''
     if (focus) payload.instructions = focus
-    const { resp, error } = await callBridge(state, payload, CONTEXT_TIMEOUT_MS)
-    if (error) return finishAction(state, false, `compact failed: ${error}`)
-    if (!resp || resp.ok !== true) return finishAction(state, false, `compact failed: ${replyError(resp)}`)
-    const message = typeof resp.message === 'string' && resp.message ? resp.message : 'Ran /compact.'
-    return finishAction(state, true, message)
+    const { resp, offline } = await callBridge(state, payload, CONTEXT_TIMEOUT_MS)
+    if (offline) return finishAction(state, { ok: false, kind: 'compact-failed-offline', offline })
+    if (!resp || resp.ok !== true) {
+      return finishAction(state, { ok: false, kind: 'compact-failed', error: daemonError(resp) })
+    }
+    const detail = typeof resp.message === 'string' && resp.message ? resp.message : undefined
+    return finishAction(state, { ok: true, kind: 'compact-ok', detail })
   })
 
   orca.panels.handle('wechat.clear', async () => {
-    const { resp, error } = await callBridge(state, { action: 'clear' }, CONTEXT_TIMEOUT_MS)
-    if (error) return finishAction(state, false, `clear failed: ${error}`)
-    if (!resp || resp.ok !== true) return finishAction(state, false, `clear failed: ${replyError(resp)}`)
-    const message = typeof resp.message === 'string' && resp.message ? resp.message : 'Ran /clear.'
-    return finishAction(state, true, message)
+    const { resp, offline } = await callBridge(state, { action: 'clear' }, CONTEXT_TIMEOUT_MS)
+    if (offline) return finishAction(state, { ok: false, kind: 'clear-failed-offline', offline })
+    if (!resp || resp.ok !== true) {
+      return finishAction(state, { ok: false, kind: 'clear-failed', error: daemonError(resp) })
+    }
+    const detail = typeof resp.message === 'string' && resp.message ? resp.message : undefined
+    return finishAction(state, { ok: true, kind: 'clear-ok', detail })
   })
 
   try {
     state.settingsSub = orca.settings.onDidChange(({ key }) => {
+      if (key === 'language') {
+        void (async () => {
+          state.language = await languageOf(state.orca)
+          if (state.snapshot && !state.disposed) await updateStatusBar(state, state.snapshot)
+        })()
+        return
+      }
       if (key !== 'pollSeconds' && key !== 'dataDir') return
       void (async () => {
         await schedulePolling(state)

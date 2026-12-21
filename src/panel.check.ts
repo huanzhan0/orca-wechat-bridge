@@ -1,13 +1,12 @@
 // `orca plugin check` renders the panel once per scenario, each with the worker on a fresh host.
 // Every request the panel makes is stubbed with fake data (never the real bridge or data dir).
+// `online-pending` is rendered in zh-CN, the other two in English, so both languages are checked.
 import { defineCheck } from 'orca/testing'
 import type { WeChatLogs, WeChatSnapshot } from './protocol'
 
 const DATA_DIR = 'C:\\Users\\demo\\AppData\\Local\\orca-im-bridge\\bot\\weixin'
 const DATA_DIR_LABEL = '%LOCALAPPDATA%\\orca-im-bridge\\bot\\weixin'
 const NOW = Date.now()
-const HEALTHY_SUMMARY = 'No issues found: no stuck pending operations, no paused model and no pending model re-check.'
-const PENDING_TITLE = '1 pending operation (unconfirmed from the last turn, possibly stuck)'
 
 const logs: WeChatLogs = {
   bridge: [
@@ -22,19 +21,20 @@ const logs: WeChatLogs = {
 const offlineSnapshot: WeChatSnapshot = {
   fetchedAt: NOW - 30_000,
   online: false,
-  offlineReason: 'state/bridge.endpoint.json not found: the daemon may not be running',
+  offlineReason: { code: 'endpoint_missing' },
   diagnostics: {
     available: true,
     activeModel: 'default',
     pending: [],
     paused: false,
     bindings: [{ model: 'default', short: 'a1b2c3d4', request: 'codex:gpt-5.2:high' }],
-    problems: [],
-    summary: HEALTHY_SUMMARY
+    problems: []
   },
   dataDir: DATA_DIR,
   dataDirLabel: DATA_DIR_LABEL
 }
+
+const pendingItems = [{ short: 'a1b2c3d4', model: 'default', worktree: 'wechat-bot' }]
 
 const pendingSnapshot: WeChatSnapshot = {
   fetchedAt: NOW - 15_000,
@@ -54,18 +54,10 @@ const pendingSnapshot: WeChatSnapshot = {
   diagnostics: {
     available: true,
     activeModel: 'default',
-    pending: [{ short: 'a1b2c3d4', model: 'default', worktree: 'wechat-bot' }],
+    pending: pendingItems,
     paused: false,
     bindings: [{ model: 'default', short: 'a1b2c3d4', request: 'codex:gpt-5.2:high' }],
-    problems: [
-      {
-        tone: 'danger',
-        title: PENDING_TITLE,
-        detail:
-          'The bridge recorded an unconfirmed send: default session a1b2c3d4 (wechat-bot). Click "New session" (same as sending /new in WeChat) to clear the stuck pending operation and start a fresh session; if you just sent a message, wait a moment and refresh.'
-      }
-    ],
-    summary: `${PENDING_TITLE}.`
+    problems: [{ kind: 'pending', tone: 'danger', count: 1, items: pendingItems }]
   },
   dataDir: DATA_DIR,
   dataDirLabel: DATA_DIR_LABEL
@@ -102,16 +94,15 @@ const healthySnapshot: WeChatSnapshot = {
       },
       { model: 'default', short: 'a1b2c3d4', request: 'codex:gpt-5.2:high' }
     ],
-    problems: [],
-    summary: HEALTHY_SUMMARY
+    problems: []
   },
   dataDir: DATA_DIR,
   dataDirLabel: DATA_DIR_LABEL
 }
 
-function scenario(snapshot: WeChatSnapshot) {
+function scenario(snapshot: WeChatSnapshot, language: 'zh-CN' | 'en') {
   return {
-    settings: { pollSeconds: 0, dataDir: DATA_DIR },
+    settings: { language, pollSeconds: 0, dataDir: DATA_DIR },
     requests: {
       'wechat.refresh': { snapshot, logs },
       'wechat.state': { snapshot },
@@ -121,7 +112,7 @@ function scenario(snapshot: WeChatSnapshot) {
 }
 
 export default defineCheck({
-  offline: scenario(offlineSnapshot),
-  'online-pending': scenario(pendingSnapshot),
-  'online-healthy': scenario(healthySnapshot)
+  offline: scenario(offlineSnapshot, 'en'),
+  'online-pending': scenario(pendingSnapshot, 'zh-CN'),
+  'online-healthy': scenario(healthySnapshot, 'en')
 })

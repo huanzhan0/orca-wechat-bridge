@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "wechat-panel",
   "name": "WeChat Bridge Panel",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "description": "An Orca sidebar panel for the local orca-im-bridge WeChat (Weixin, 微信) daemon: see daemon status and health diagnostics, send a WeChat message, start a new session, switch models, run /compact and /clear, and tail the bridge logs.",
   "author": {
     "name": "zrishen",
@@ -32,6 +32,15 @@
       }
     ],
     "settings": [
+      {
+        "key": "language",
+        "title": "界面语言 / Language",
+        "description": "auto follows Orca's UI language; zh-CN is Simplified Chinese; en is English. You can also switch in the panel header. / auto 跟随 Orca 界面语言；zh-CN 简体中文；en English。也可以在面板右上角直接切换。",
+        "type": "string",
+        "enum": ["auto", "zh-CN", "en"],
+        "enumLabels": ["Auto (follow Orca)", "简体中文", "English"],
+        "default": "auto"
+      },
       {
         "key": "dataDir",
         "title": "Bridge data directory",

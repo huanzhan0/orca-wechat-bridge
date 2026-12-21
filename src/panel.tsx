@@ -1,6 +1,7 @@
 // The sidebar panel (components UI). No build step: Orca strips the types and compiles the JSX
 // when the panel loads. State lives in atoms; the worker answers plugin.request and pushes
-// `wechat.state` posts.
+// `wechat.state` posts. Every piece of copy comes from src/i18n.ts, so the language toggle in
+// the header re-renders the whole panel immediately.
 import {
   atom,
   Badge,
@@ -9,6 +10,7 @@ import {
   Card,
   Code,
   CodeView,
+  env,
   Heading,
   IconButton,
   Input,
@@ -16,7 +18,9 @@ import {
   plugin,
   read,
   Row,
+  Separator,
   set,
+  settings,
   Spinner,
   Stack,
   Tab,
@@ -25,42 +29,155 @@ import {
   type KeyValueItem,
   type PanelContext
 } from 'orca'
-import type { WeChatActionResult, WeChatLogs, WeChatSnapshot } from './protocol'
+import {
+  actionResultText,
+  diagnosticsErrorText,
+  normalizeLanguageSetting,
+  noticeTitle,
+  offlineText,
+  problemText,
+  resolveUiLanguage,
+  sessionStateText,
+  uiStrings
+} from './i18n'
+import type {
+  LanguageSetting,
+  UiLanguage,
+  WeChatActionResult,
+  WeChatLogs,
+  WeChatSnapshot
+} from './protocol'
 
 /** Last snapshot the worker reported; null until the first answer. */
 const snapshotAtom = atom<WeChatSnapshot | null>(null)
 const logsAtom = atom<WeChatLogs | null>(null)
 const busyAtom = atom(false)
-const noticeAtom = atom<{ tone: 'success' | 'danger' | 'warning'; text: string } | null>(null)
+/** The persisted `language` setting: auto / zh-CN / en. */
+const languageAtom = atom<LanguageSetting>('auto')
+const noticeAtom = atom<Notice | null>(null)
 /** Draft inputs are kept in memory only, never persisted to storage. */
 const messageAtom = atom('')
 const modelAtom = atom('')
 const compactAtom = atom('')
 const logTabAtom = atom('bridge')
 
-function errorText(err: unknown): string {
+type NoticeKey =
+  | 'send-empty'
+  | 'model-empty'
+  | 'refresh-failed'
+  | 'action-failed'
+  | 'timeout'
+  | 'language-failed'
+
+type Notice =
+  | { tone: 'success' | 'danger' | 'warning'; kind: 'result'; result: WeChatActionResult }
+  | { tone: 'success' | 'danger' | 'warning'; kind: 'message'; messageKey: NoticeKey; detail?: string }
+
+/** The UI language the worker was last told about; avoids redundant refreshes. */
+let lastReportedUiLang: UiLanguage | undefined
+
+function hostLocale(): string {
+  try {
+    if (env && typeof env.locale === 'string') return env.locale
+  } catch {
+    // fall through to navigator
+  }
+  return ''
+}
+
+function currentUiLang(): UiLanguage {
+  return resolveUiLanguage(read(languageAtom), hostLocale())
+}
+
+function isTimeout(err: unknown): boolean {
+  return !!err && typeof err === 'object' && (err as { code?: string }).code === 'timeout'
+}
+
+function errorDetail(err: unknown): string {
   if (err && typeof err === 'object') {
     const e = err as { message?: string; code?: string }
-    if (e.code === 'timeout') {
-      return 'Timed out waiting for the WeChat bridge; the action may still be running on the bridge side. Refresh in a moment to check.'
-    }
     if (e.message) return e.message
     if (e.code) return e.code
   }
   return String(err)
 }
 
+function noticeText(lang: UiLanguage, notice: Notice): string {
+  if (notice.kind === 'result') return actionResultText(lang, notice.result)
+  const t = uiStrings(lang)
+  const detail = notice.detail || t.unknownError
+  switch (notice.messageKey) {
+    case 'send-empty':
+      return t.sendEmpty
+    case 'model-empty':
+      return t.modelEmpty
+    case 'refresh-failed':
+      return `${t.refreshFailedPrefix}${detail}`
+    case 'action-failed':
+      return `${t.actionFailedPrefix}${detail}`
+    case 'timeout':
+      return t.timeoutMessage
+    case 'language-failed':
+      return `${t.languageFailedPrefix}${detail}`
+  }
+}
+
+async function loadLanguage(): Promise<void> {
+  let next: LanguageSetting = 'auto'
+  try {
+    next = normalizeLanguageSetting(await settings.get('language'))
+  } catch {
+    next = 'auto'
+  }
+  set(languageAtom, next)
+}
+
 async function refreshAll(): Promise<void> {
   if (read(busyAtom)) return
   set(busyAtom, true)
   try {
-    const answer = await plugin.request('wechat.refresh', undefined, { timeoutMs: 60000 })
-    set(snapshotAtom, answer.snapshot)
-    set(logsAtom, answer.logs)
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const uiLang = currentUiLang()
+      const answer = await plugin.request('wechat.refresh', { uiLang }, { timeoutMs: 60000 })
+      lastReportedUiLang = uiLang
+      set(snapshotAtom, answer.snapshot)
+      set(logsAtom, answer.logs)
+      if (currentUiLang() === uiLang) break
+    }
   } catch (err) {
-    set(noticeAtom, { tone: 'danger', text: `Refresh failed: ${errorText(err)}` })
+    set(
+      noticeAtom,
+      isTimeout(err)
+        ? { tone: 'danger', kind: 'message', messageKey: 'timeout' }
+        : { tone: 'danger', kind: 'message', messageKey: 'refresh-failed', detail: errorDetail(err) }
+    )
   } finally {
     set(busyAtom, false)
+  }
+}
+
+/** Tells the worker the resolved UI language when it changed (mainly for `auto` + status bar). */
+function reportUiLanguage(): void {
+  if (currentUiLang() === lastReportedUiLang) return
+  void refreshAll()
+}
+
+async function chooseLanguage(next: UiLanguage): Promise<void> {
+  if (next === currentUiLang()) return
+  const previous = read(languageAtom)
+  // Apply immediately; persistence follows.
+  set(languageAtom, next)
+  try {
+    await settings.set('language', next)
+    reportUiLanguage()
+  } catch (err) {
+    set(languageAtom, previous)
+    set(noticeAtom, {
+      tone: 'danger',
+      kind: 'message',
+      messageKey: 'language-failed',
+      detail: errorDetail(err)
+    })
   }
 }
 
@@ -71,10 +188,15 @@ async function perform(call: () => Promise<WeChatActionResult>, after?: () => vo
   try {
     const result = await call()
     set(snapshotAtom, result.snapshot)
-    set(noticeAtom, { tone: result.ok ? 'success' : 'danger', text: result.message })
+    set(noticeAtom, { tone: result.ok ? 'success' : 'danger', kind: 'result', result })
     if (result.ok) after?.()
   } catch (err) {
-    set(noticeAtom, { tone: 'danger', text: `Action failed: ${errorText(err)}` })
+    set(
+      noticeAtom,
+      isTimeout(err)
+        ? { tone: 'danger', kind: 'message', messageKey: 'timeout' }
+        : { tone: 'danger', kind: 'message', messageKey: 'action-failed', detail: errorDetail(err) }
+    )
   } finally {
     set(busyAtom, false)
   }
@@ -83,7 +205,7 @@ async function perform(call: () => Promise<WeChatActionResult>, after?: () => vo
 function sendMessage(): Promise<void> {
   const text = read(messageAtom).trim()
   if (!text) {
-    set(noticeAtom, { tone: 'warning', text: 'Type a message to send first.' })
+    set(noticeAtom, { tone: 'warning', kind: 'message', messageKey: 'send-empty' })
     return Promise.resolve()
   }
   return perform(
@@ -99,7 +221,7 @@ function newSession(): Promise<void> {
 function switchModel(): Promise<void> {
   const model = read(modelAtom).trim()
   if (!model) {
-    set(noticeAtom, { tone: 'warning', text: 'Enter a model name or agent:model[:effort].' })
+    set(noticeAtom, { tone: 'warning', kind: 'message', messageKey: 'model-empty' })
     return Promise.resolve()
   }
   return perform(() => plugin.request('wechat.switchModel', { model }, { timeoutMs: 65000 }))
@@ -123,11 +245,16 @@ export function setup(ctx: PanelContext): void {
       set(snapshotAtom, snapshot)
     })
   )
-  void refreshAll()
-}
-
-function noticeTitle(tone: 'success' | 'danger' | 'warning'): string {
-  return tone === 'success' ? 'Done' : tone === 'warning' ? 'Notice' : 'Failed'
+  ctx.subscriptions.push(
+    settings.onDidChange(({ key }) => {
+      if (key !== 'language') return
+      void loadLanguage().then(() => reportUiLanguage())
+    })
+  )
+  void (async () => {
+    await loadLanguage()
+    await refreshAll()
+  })()
 }
 
 /** 24-hour local clock time for the last snapshot; `snap.fetchedAt` updates on every refresh. */
@@ -138,6 +265,8 @@ function clockTime(ms: number): string {
 }
 
 export default function Panel() {
+  const lang = currentUiLang()
+  const t = uiStrings(lang)
   const snap = read(snapshotAtom)
   const logs = read(logsAtom)
   const busy = read(busyAtom)
@@ -147,20 +276,49 @@ export default function Panel() {
   const compactFocus = read(compactAtom)
   const logTab = read(logTabAtom)
 
+  const langToggle = (
+    <Row gap="xs" align="center">
+      <Button
+        size="sm"
+        variant={lang === 'zh-CN' ? 'solid' : 'ghost'}
+        tone="neutral"
+        tooltip={t.langZhTooltip}
+        onPress={() => void chooseLanguage('zh-CN')}
+      >
+        {t.langZh}
+      </Button>
+      <Button
+        size="sm"
+        variant={lang === 'en' ? 'solid' : 'ghost'}
+        tone="neutral"
+        tooltip={t.langEnTooltip}
+        onPress={() => void chooseLanguage('en')}
+      >
+        {t.langEn}
+      </Button>
+    </Row>
+  )
+
   if (snap === null) {
     return (
       <Stack gap="md">
-        <Row justify="between" align="center">
-          <Heading>WeChat Bridge</Heading>
-          {!notice && <Spinner label="Loading status" labelHidden />}
+        <Row justify="between" align="center" gap="xs" wrap>
+          <Heading>{t.title}</Heading>
+          <Row gap="xs" align="center">
+            {langToggle}
+            {!notice && <Spinner label={t.loading} labelHidden />}
+          </Row>
         </Row>
+        <Text muted size="xs">
+          {t.subtitle}
+        </Text>
         {notice ? (
-          <Callout tone={notice.tone} title={noticeTitle(notice.tone)}>
-            <Text size="sm">{notice.text}</Text>
+          <Callout tone={notice.tone} title={noticeTitle(lang, notice.tone)}>
+            <Text size="sm">{noticeText(lang, notice)}</Text>
           </Callout>
         ) : (
           <Text muted size="sm">
-            Reading WeChat bridge status…
+            {t.loadingStatus}
           </Text>
         )}
       </Stack>
@@ -174,119 +332,137 @@ export default function Panel() {
   const canAct = online && !busy
   const canSession = canAct && statusOk
   const sessions = statusOk && status?.sessions ? status.sessions : []
+  const pendingCount = diag.pending.length
 
-  const statusItems: KeyValueItem[] = statusOk && status
-    ? [
-        { label: 'Daemon', value: 'Online', tone: 'success' },
-        { label: 'Bot name', value: status.botName || '—' },
-        { label: 'Account', value: status.accountId || '—', code: true },
-        { label: 'Bound owner', value: status.ownerMasked || 'Not bound' },
-        {
-          label: 'Current model',
-          value:
-            status.modelLabel && status.activeModel
-              ? `${status.modelLabel} (${status.activeModel})`
-              : status.modelLabel || status.activeModel || '—'
-        },
-        {
-          label: 'Orca session',
-          value: status.sessionShort
-            ? `${status.sessionShort}${status.sessionState ? ` · ${status.sessionState}` : ''}`
-            : 'None',
-          code: true
-        },
-        {
-          label: 'Context token',
-          value: status.hasContext ? 'Present' : 'None',
-          tone: status.hasContext ? 'success' : 'neutral'
-        }
-      ]
-    : [
-        {
-          label: 'Daemon',
-          value: online ? 'Online (status failed)' : 'Offline',
-          tone: online ? 'warning' : 'danger'
-        },
-        {
-          label: 'Details',
-          value: online ? status?.error || 'status returned a failure' : snap.offlineReason || 'handshake failed'
-        }
-      ]
+  const statusItems: KeyValueItem[] =
+    statusOk && status
+      ? [
+          { label: t.daemonLabel, value: t.daemonOnline, tone: 'success' },
+          { label: t.botNameLabel, value: status.botName || '—' },
+          { label: t.accountLabel, value: status.accountId || '—', code: true },
+          { label: t.ownerLabel, value: status.ownerMasked || t.ownerNotBound },
+          {
+            label: t.modelLabel,
+            value:
+              status.modelLabel && status.activeModel
+                ? `${status.modelLabel} · ${status.activeModel}`
+                : status.modelLabel || status.activeModel || '—'
+          },
+          {
+            label: t.sessionLabel,
+            value: status.sessionShort
+              ? `${status.sessionShort}${status.sessionState ? ` · ${sessionStateText(lang, status.sessionState)}` : ''}`
+              : t.sessionNone,
+            code: !!status.sessionShort
+          },
+          {
+            label: t.contextLabel,
+            value: status.hasContext ? t.contextPresent : t.contextNone,
+            tone: status.hasContext ? 'success' : 'neutral'
+          }
+        ]
+      : [
+          {
+            label: t.daemonLabel,
+            value: online ? t.daemonOnlineStatusFailed : t.daemonOffline,
+            tone: online ? 'warning' : 'danger'
+          },
+          {
+            label: t.detailsLabel,
+            value: online
+              ? status?.error || t.statusErrorFallback
+              : offlineText(lang, snap.offlineReason ?? { code: 'unknown' })
+          }
+        ]
 
   return (
     <Stack gap="md">
-      <Row justify="between" align="center" gap="xs">
+      <Row justify="between" align="center" gap="xs" wrap>
         <Row gap="sm" align="center">
-          <Heading>WeChat Bridge</Heading>
+          <Heading>{t.title}</Heading>
           <Badge tone={online ? (diag.problems.length > 0 ? 'warning' : 'success') : 'danger'}>
-            {online ? 'Online' : 'Offline'}
+            {online ? t.online : t.offline}
           </Badge>
         </Row>
-        <IconButton
-          icon="refresh"
-          label="Refresh status and logs"
-          tooltip="Refresh status, diagnostics and logs"
-          variant="ghost"
-          size="sm"
-          disabled={busy}
-          onPress={() => void refreshAll()}
-        />
+        <Row gap="xs" align="center">
+          {langToggle}
+          <IconButton
+            icon="refresh"
+            label={t.refreshLabel}
+            tooltip={t.refreshTooltip}
+            variant="ghost"
+            size="sm"
+            disabled={busy}
+            onPress={() => void refreshAll()}
+          />
+        </Row>
       </Row>
 
       <Text muted size="xs">
-        Updated {clockTime(snap.fetchedAt)} · Data dir <Code>{snap.dataDirLabel}</Code>
+        {t.subtitle}
+      </Text>
+
+      <Text muted size="xs">
+        {t.updatedPrefix} {clockTime(snap.fetchedAt)} · {t.dataDirLabel} <Code>{snap.dataDirLabel}</Code>
       </Text>
 
       {notice && (
-        <Callout tone={notice.tone} title={noticeTitle(notice.tone)}>
-          <Text size="sm">{notice.text}</Text>
+        <Callout tone={notice.tone} title={noticeTitle(lang, notice.tone)}>
+          <Text size="sm">{noticeText(lang, notice)}</Text>
         </Callout>
       )}
 
-      <Card title="Status">
+      <Card title={t.statusTitle}>
         <Stack gap="sm">
           {!online && (
-            <Callout tone="danger" title="Daemon offline" icon="warning">
-              <Text size="sm">{snap.offlineReason || 'Handshake with the local WeChat bridge daemon failed.'}</Text>
+            <Callout tone="danger" title={t.offlineTitle} icon="warning">
+              <Text size="sm">{offlineText(lang, snap.offlineReason ?? { code: 'unknown' })}</Text>
               <Text size="sm" muted>
-                The scheduled task com.orca.bot.im-bridge.weixin may not be running; check with wx-ctl status
-                in a terminal, or read the logs below.
+                {t.offlineHint}
               </Text>
             </Callout>
           )}
           {online && status && !status.ok && (
-            <Callout tone="warning" title="The daemon returned an error" icon="warning">
-              <Text size="sm">{status.error || 'The status action failed.'}</Text>
+            <Callout tone="warning" title={t.statusErrorTitle} icon="warning">
+              <Text size="sm">{status.error || t.statusErrorFallback}</Text>
             </Callout>
           )}
           <KeyValue items={statusItems} />
+          {statusOk && (
+            <Text muted size="xs">
+              {t.contextHint}
+            </Text>
+          )}
         </Stack>
       </Card>
 
       <Stack gap="sm">
-        <Row justify="between" align="center">
-          <Heading level={3}>Health diagnostics</Heading>
+        <Row justify="between" align="center" gap="sm">
+          <Heading level={3}>{t.healthTitle}</Heading>
           <Text muted size="xs">
-            state/sessions.json
+            {t.healthSource}
           </Text>
         </Row>
         {!diag.available ? (
-          <Callout tone="warning" title="Cannot read session state" icon="info">
-            <Text size="sm">{diag.error || diag.summary}</Text>
+          <Callout tone="warning" title={t.healthUnavailableTitle} icon="info">
+            <Text size="sm">{diagnosticsErrorText(lang, diag.error)}</Text>
           </Callout>
         ) : diag.problems.length === 0 ? (
-          <Callout tone="success" title="No issues found" icon="check">
-            <Text size="sm">{diag.summary}</Text>
+          <Callout tone="success" title={t.healthOkTitle} icon="check">
+            <Text size="sm">{t.healthOkDetail}</Text>
           </Callout>
         ) : (
-          diag.problems.map((problem, index) => (
-            <Callout key={`problem-${index}`} tone={problem.tone} title={problem.title} icon="warning">
-              <Text size="sm">{problem.detail}</Text>
-            </Callout>
-          ))
+          diag.problems.map((problem, index) => {
+            const text = problemText(lang, problem)
+            return (
+              <Callout key={`problem-${index}`} tone={problem.tone} title={text.title} icon="warning">
+                <Text size="sm">{text.detail}</Text>
+              </Callout>
+            )
+          })
         )}
         {diag.available && diag.bindings.length > 0 && (
-          <Card title="Model bindings (model_bindings)">
+          <Card title={t.bindingsTitle}>
             <KeyValue
               items={diag.bindings.map((binding) => ({
                 label: binding.model,
@@ -298,125 +474,167 @@ export default function Panel() {
         )}
         {sessions.length > 1 && (
           <Text muted size="xs">
-            Bound sessions:{' '}
-            {sessions.map((row) => `${row.model}→${row.short}${row.current ? ' (current)' : ''}`).join(', ')}
+            {t.boundSessionsPrefix}
+            {sessions
+              .map((row) => `${row.model}→${row.short}${row.current ? t.currentTag : ''}`)
+              .join(t.listSeparator)}
           </Text>
         )}
       </Stack>
 
-      <Stack gap="sm">
-        <Heading level={3}>Actions</Heading>
-        <Input
-          label="Message (Markdown, sent to the owner on WeChat)"
-          value={message}
-          placeholder="Type a message to send to WeChat…"
-          disabled={!canAct}
-          onChange={(value) => set(messageAtom, value)}
-          onSubmit={() => void sendMessage()}
-        />
-        <Row gap="xs" wrap>
-          <Button
-            icon="next"
-            disabled={!canAct || message.trim().length === 0}
-            onPress={() => void sendMessage()}
-          >
-            Send message
-          </Button>
-        </Row>
-        <Row gap="xs" wrap>
-          <Button
-            variant="outline"
-            tone="warning"
-            icon="add"
-            tooltip="Same as /new in WeChat: switch_model force_new=true on the current model; clears a stuck pending operation"
-            disabled={!canSession}
-            onPress={() => void newSession()}
-          >
-            New session
-          </Button>
-          <Button variant="outline" icon="layers" disabled={!canSession} onPress={() => void compact()}>
-            /compact
-          </Button>
-          <Button
-            variant="outline"
-            tone="danger"
-            icon="delete"
-            disabled={!canSession}
-            onPress={() => void clear()}
-          >
-            /clear
-          </Button>
-        </Row>
-        <Input
-          label="/compact instructions (optional)"
-          value={compactFocus}
-          placeholder="e.g. keep recent model switches and TODOs"
-          disabled={!canSession}
-          onChange={(value) => set(compactAtom, value)}
-        />
-        <Input
-          label="Switch model (preset name or agent:model[:effort])"
-          value={model}
-          placeholder="e.g. default, claude, claude:claude-opus-4-5:high"
-          disabled={!canSession}
-          onChange={(value) => set(modelAtom, value)}
-          onSubmit={() => void switchModel()}
-        />
-        <Row gap="xs" wrap>
-          <Button
-            icon="branch"
-            disabled={!canSession || model.trim().length === 0}
-            onPress={() => void switchModel()}
-          >
-            Switch model
-          </Button>
-        </Row>
-        {!online && (
-          <Text muted size="xs">
-            Actions are unavailable while the daemon is offline; restore the scheduled task or daemon, then
-            refresh.
-          </Text>
-        )}
-      </Stack>
+      <Card title={t.actionsTitle}>
+        <Stack gap="md">
+          <Stack gap="xs">
+            <Text weight="semibold" size="sm">
+              {t.groupSend}
+            </Text>
+            <Input
+              label={t.messageLabel}
+              value={message}
+              placeholder={t.messagePlaceholder}
+              disabled={!canAct}
+              onChange={(value) => set(messageAtom, value)}
+              onSubmit={() => void sendMessage()}
+            />
+            <Row gap="xs" wrap>
+              <Button
+                icon="next"
+                disabled={!canAct || message.trim().length === 0}
+                onPress={() => void sendMessage()}
+              >
+                {t.sendButton}
+              </Button>
+            </Row>
+          </Stack>
+
+          <Separator />
+
+          <Stack gap="xs">
+            <Text weight="semibold" size="sm">
+              {t.groupSession}
+            </Text>
+            <Row gap="xs" wrap align="center">
+              <Button
+                variant="outline"
+                tone="warning"
+                icon="add"
+                tooltip={t.newSessionTooltip}
+                disabled={!canSession}
+                onPress={() => void newSession()}
+              >
+                {t.newSessionButton}
+              </Button>
+              {pendingCount > 0 && <Badge tone="danger">{t.pendingBadge(pendingCount)}</Badge>}
+            </Row>
+            {pendingCount > 0 && (
+              <Callout tone="danger" icon="warning" title={t.pendingHintTitle(pendingCount)}>
+                <Text size="sm">{t.pendingHintDetail}</Text>
+              </Callout>
+            )}
+            <Text muted size="xs">
+              {t.sessionHelp}
+            </Text>
+            <Row gap="xs" wrap>
+              <Button
+                variant="outline"
+                icon="layers"
+                tooltip={t.compactTooltip}
+                disabled={!canSession}
+                onPress={() => void compact()}
+              >
+                {t.compactButton}
+              </Button>
+              <Button
+                variant="outline"
+                tone="danger"
+                icon="delete"
+                tooltip={t.clearTooltip}
+                disabled={!canSession}
+                onPress={() => void clear()}
+              >
+                {t.clearButton}
+              </Button>
+            </Row>
+            <Input
+              label={t.compactLabel}
+              value={compactFocus}
+              placeholder={t.compactPlaceholder}
+              disabled={!canSession}
+              onChange={(value) => set(compactAtom, value)}
+            />
+          </Stack>
+
+          <Separator />
+
+          <Stack gap="xs">
+            <Text weight="semibold" size="sm">
+              {t.groupModel}
+            </Text>
+            <Input
+              label={t.modelLabelInput}
+              value={model}
+              placeholder={t.modelPlaceholder}
+              disabled={!canSession}
+              onChange={(value) => set(modelAtom, value)}
+              onSubmit={() => void switchModel()}
+            />
+            <Row gap="xs" wrap>
+              <Button
+                icon="branch"
+                tooltip={t.switchModelTooltip}
+                disabled={!canSession || model.trim().length === 0}
+                onPress={() => void switchModel()}
+              >
+                {t.switchModelButton}
+              </Button>
+            </Row>
+          </Stack>
+
+          {!online && (
+            <Text muted size="xs">
+              {t.actionsOfflineHint}
+            </Text>
+          )}
+        </Stack>
+      </Card>
 
       <Stack gap="sm">
-        <Row justify="between" align="center">
-          <Heading level={3}>Logs (last {logs?.maxLines ?? 80} lines)</Heading>
+        <Row justify="between" align="center" gap="sm">
+          <Heading level={3}>{t.logsTitle(logs?.maxLines ?? 80)}</Heading>
           <Text muted size="xs">
-            Shown only in this local panel
+            {t.logsLocalOnly}
           </Text>
         </Row>
-        <Tabs label="Log file" value={logTab} onChange={(value) => set(logTabAtom, value)}>
-          <Tab value="bridge" label="bridge.log" icon="file-text">
+        <Tabs label={t.logTabsLabel} value={logTab} onChange={(value) => set(logTabAtom, value)}>
+          <Tab value="bridge" label={t.logBridgeTab} icon="file-text">
             {logs === null ? (
               <Text muted size="sm">
-                Reading logs…
+                {t.readingLogs}
               </Text>
             ) : logs.bridge ? (
               <CodeView code={logs.bridge} label="logs/bridge.log" wrap maxHeight="md" />
             ) : (
               <Text muted size="sm">
-                (logs/bridge.log is missing or empty)
+                {t.emptyBridgeLog}
               </Text>
             )}
           </Tab>
-          <Tab value="error" label="bridge.error.log" icon="warning">
+          <Tab value="error" label={t.logErrorTab} icon="warning">
             {logs === null ? (
               <Text muted size="sm">
-                Reading logs…
+                {t.readingLogs}
               </Text>
             ) : logs.error ? (
               <CodeView code={logs.error} label="logs/bridge.error.log" wrap maxHeight="md" />
             ) : (
               <Text muted size="sm">
-                (logs/bridge.error.log is missing or empty)
+                {t.emptyErrorLog}
               </Text>
             )}
           </Tab>
         </Tabs>
         <Text muted size="xs">
-          Logs may contain chat metadata; do not paste them publicly. The panel never shows the IPC token or
-          anything from config.json.
+          {t.logsFootnote}
         </Text>
       </Stack>
     </Stack>
