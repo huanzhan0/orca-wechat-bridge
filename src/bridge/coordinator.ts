@@ -1,0 +1,2514 @@
+// Bridge coordinator: login lifecycle, inbound debounce/queue, WeChat commands, Bot -> Home Chat
+// routing, turn tracking via Orca runtime RPC and snapshot emission for the panel.
+import {
+  ILINK_BASE_URL,
+  InboundDeduplicator,
+  ILinkError,
+  WeixinILinkClient,
+  isAbortError,
+  parseInboundMessage,
+  runPollLoop,
+  unrefTimer
+} from './ilink'
+import type {
+  PollLoopOptions,
+  PollStatus,
+  QrLoginCredentials,
+  QrLoginOptions
+} from './ilink'
+import { extractAssistantText } from './ilink-format'
+import {
+  createOperationId,
+  findHomeChat,
+  formatRuntimeError,
+  isFenceStaleError,
+  isSessionNotFoundError
+} from './orca-runtime'
+import type {
+  BotChat,
+  CancelResult,
+  ConversationCommandResult,
+  HistoryPage,
+  JournalItem,
+  LocalBot,
+  OrcaRuntimeApi,
+  QueuedDeleteResult,
+  SessionOptions,
+  SubmissionRow,
+  TurnBody
+} from './orca-runtime'
+import {
+  BridgeStateStore,
+  dataDirLabel,
+  defaultState,
+  maskAccountId,
+  maskOwnerId,
+  shortId
+} from './state'
+import type { BridgeStateFile, PendingTurnRecord } from './state'
+
+// ---------------------------------------------------------------------------
+// Public types (BridgeSnapshotV2 subset, §8.2)
+// ---------------------------------------------------------------------------
+
+export type LoginPhase =
+  | 'logged_out'
+  | 'qr_wait'
+  | 'qr_scanned'
+  | 'qr_expired'
+  | 'logging_in'
+  | 'logged_in'
+  | 'expired'
+  | 'error'
+
+export interface BridgeQrView {
+  content: string
+  refreshCount: number
+  maxRefresh: number
+}
+
+export interface BridgeLoginSnapshot {
+  state: LoginPhase
+  qr?: BridgeQrView
+  accountMasked?: string
+  ownerMasked?: string
+  loggedInAt?: string
+  error?: string
+}
+
+export interface BridgeConnectionSnapshot {
+  state: 'offline' | 'connecting' | 'online' | 'backoff' | 'expired'
+  failures: number
+  nextRetryAt?: number
+  lastError?: string
+}
+
+export interface BridgeBotView {
+  id: string
+  name: string
+  agent: string
+  paused?: boolean
+  hasHomeChat: boolean
+}
+
+export interface BridgeHomeChatView {
+  chatIdShort: string
+  title: string
+  state: 'ok' | 'closed' | 'missing' | 'unknown'
+}
+
+export interface BridgeModelView {
+  id: string
+  label: string
+  effort?: string
+  models: Array<{ id: string; label: string; efforts: string[]; defaultEffort?: string }>
+}
+
+export interface BridgeActivityView {
+  working: boolean
+  queued: number
+  awaitingUser: boolean
+}
+
+export type BridgeBusyAction = 'login' | 'send' | 'setModel' | 'compact' | 'clear' | null
+
+export interface BridgeSnapshotV2 {
+  fetchedAt: number
+  login: BridgeLoginSnapshot
+  connection: BridgeConnectionSnapshot
+  runtime: { ok: boolean; error?: string }
+  bots: BridgeBotView[]
+  selectedBot?: { id: string; name: string; agent: string }
+  homeChat?: BridgeHomeChatView
+  model?: BridgeModelView
+  activity?: BridgeActivityView
+  busyAction: BridgeBusyAction
+  dataDirLabel?: string
+}
+
+export interface BridgeActionResult {
+  ok: boolean
+  kind: string
+  message: string
+  detail?: string
+}
+
+export interface BridgeLogEntry {
+  at: number
+  level: 'info' | 'warn' | 'error'
+  message: string
+}
+
+export class BridgeUserError extends Error {
+  readonly kind: string
+
+  constructor(kind: string, message: string) {
+    super(message)
+    this.name = 'BridgeUserError'
+    this.kind = kind
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Pure helpers
+// ---------------------------------------------------------------------------
+
+export const NATIVE_COMMANDS: ReadonlySet<string> = new Set([
+  'bot',
+  'b',
+  'model',
+  'models',
+  'm',
+  'effort',
+  'status',
+  'help',
+  'start',
+  'new',
+  'reset',
+  'stop',
+  'clear',
+  'compact'
+])
+
+export interface ParsedCommand {
+  name: string
+  args: string
+}
+
+export function parseCommand(text: string): ParsedCommand | null {
+  const match = /^\/([a-zA-Z][a-zA-Z0-9_-]*)(?:\s+([\s\S]*))?$/.exec((text ?? '').trim())
+  if (!match) return null
+  return { name: match[1].toLowerCase(), args: (match[2] ?? '').trim() }
+}
+
+export function isNativeCommand(name: string): boolean {
+  return NATIVE_COMMANDS.has(name.toLowerCase())
+}
+
+export function parseBotArgs(args: string): { token: string; remainder: string } {
+  const trimmed = (args ?? '').trim()
+  if (!trimmed) return { token: '', remainder: '' }
+  if (trimmed.startsWith('"')) {
+    const end = trimmed.indexOf('"', 1)
+    if (end > 0) {
+      return { token: trimmed.slice(1, end).trim(), remainder: trimmed.slice(end + 1).trim() }
+    }
+  }
+  const match = /^(\S+)(?:\s+([\s\S]*))?$/.exec(trimmed)
+  if (!match) return { token: trimmed, remainder: '' }
+  return { token: match[1], remainder: (match[2] ?? '').trim() }
+}
+
+export function parseModelArgs(args: string): { token: string; effort?: string } {
+  const trimmed = (args ?? '').trim()
+  if (!trimmed) return { token: '' }
+  const parts = trimmed.split(/\s+/)
+  return { token: parts[0], ...(parts.length > 1 ? { effort: parts.slice(1).join(' ') } : {}) }
+}
+
+export const WX_FILE_HINT =
+  '（来自微信；请直接回复正文；如需发送本地文件或图片，请在回复中写 [WX_FILE:绝对路径]）'
+
+export function composeInboundText(texts: string[]): string {
+  return `[微信·主人] ${texts.join('\n\n')}\n${WX_FILE_HINT}`
+}
+
+export const HELP_TEXT = [
+  '微信连接器命令：',
+  '/bot — 查看本机 Bot 列表',
+  '/bot <序号|名称> [首句] — 切换 Bot（不会新建 Bot 或会话）',
+  '/model — 查看当前 Home Chat 的模型列表',
+  '/model <序号|id> [effort] — 切换当前 Home Chat 的模型',
+  '/effort <级别> — 调整当前 Home Chat 的推理强度',
+  '/status — 查看登录、连接、Bot 与活动状态',
+  '/clear — 清空与桌面共享的 Home Chat 上下文',
+  '/compact [说明] — 压缩与桌面共享的 Home Chat 上下文',
+  '/stop — 停止本轮微信任务（不影响桌面发起的轮次）并清空待发队列',
+  '/help — 显示本帮助',
+  '说明：微信消息进入所选 Bot 的 Home Chat，与桌面共享上下文。'
+].join('\n')
+
+export const NEW_SESSION_TEXT =
+  '已与桌面共享 Home Chat，不再新建会话。要清空上下文请发送 /clear；要切换 Bot 请发送 /bot。'
+
+function formatBridgeError(error: unknown): string {
+  if (error instanceof BridgeUserError) return error.message
+  if (error instanceof ILinkError) {
+    return error.message && error.message !== error.code ? `${error.code}: ${error.message}` : error.code
+  }
+  if (error instanceof Error) {
+    return formatRuntimeError(error)
+  }
+  return String(error)
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {}
+}
+
+function basenameOfPath(filePath: string): string {
+  const parts = filePath.split(/[\\/]/).filter((part) => part.length > 0)
+  return parts.length > 0 ? parts[parts.length - 1] : filePath
+}
+
+function submissionMatches(row: SubmissionRow, operationId: string): boolean {
+  return (
+    row.clientMessageId === operationId ||
+    row.clientOperationId === operationId ||
+    row.queuedMessageId === operationId
+  )
+}
+
+export function findSubmission(page: HistoryPage | undefined, operationId: string): SubmissionRow | undefined {
+  if (!page) return undefined
+  return page.submissions.find((row) => submissionMatches(row, operationId))
+}
+
+export function isQueuedInPage(page: HistoryPage | undefined, operationId: string): boolean {
+  if (!page) return false
+  return page.queuedMessages.some(
+    (row) => row.messageId === operationId || row.clientMessageId === operationId
+  )
+}
+
+export interface TurnMatch {
+  itemId: string
+  turn: TurnBody
+}
+
+export function findTurnItem(page: HistoryPage | undefined, providerItemId: string): TurnMatch | undefined {
+  if (!page) return undefined
+  for (const item of page.items) {
+    const body = item.body
+    if (body && body.kind === 'turn' && body.userItemId === providerItemId) {
+      return { itemId: item.itemId, turn: body as TurnBody }
+    }
+  }
+  if (
+    page.latestTurn &&
+    page.latestTurn.turn.userItemId === providerItemId
+  ) {
+    return { itemId: page.latestTurn.itemId, turn: page.latestTurn.turn }
+  }
+  return undefined
+}
+
+function rejectionMessage(row: SubmissionRow): string {
+  const rejection = row.rejection
+  if (rejection && typeof rejection.message === 'string' && rejection.message) return rejection.message
+  if (typeof row.reason === 'string' && row.reason) return row.reason
+  if (rejection && typeof rejection.code === 'string' && rejection.code) return rejection.code
+  return 'Orca 未接受本轮提交'
+}
+
+function extractMessageText(body: Record<string, unknown>): string {
+  const blocks = Array.isArray(body.blocks) ? body.blocks : []
+  const texts: string[] = []
+  for (const block of blocks) {
+    const record = asRecord(block)
+    if (record.type === 'text' && typeof record.text === 'string' && record.text) texts.push(record.text)
+  }
+  return texts.join('\n').trim()
+}
+
+function actionError(error: unknown): BridgeActionResult {
+  if (error instanceof BridgeUserError) return { ok: false, kind: error.kind, message: error.message }
+  return { ok: false, kind: 'failed', message: formatBridgeError(error) }
+}
+
+// ---------------------------------------------------------------------------
+// Coordinator
+// ---------------------------------------------------------------------------
+
+export interface BridgeCoordinatorOptions {
+  stateStore: BridgeStateStore
+  runtime: OrcaRuntimeApi
+  ilink: WeixinILinkClient
+  now?: () => number
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>
+  onSnapshot?: (snapshot: BridgeSnapshotV2) => void
+  onLog?: (entry: BridgeLogEntry) => void
+  login?: Partial<QrLoginOptions>
+  debounceTextMs?: number
+  debounceMediaMs?: number
+  maxBatchMs?: number
+  turnPollIntervalMs?: number
+  turnTimeoutMs?: number
+  typingKeepaliveMs?: number
+  sendTyping?: boolean
+  compactPollIntervalMs?: number
+  compactWaitTimeoutMs?: number
+  menuTtlMs?: number
+  maxHistoryPages?: number
+  sendReplayDelayMs?: number
+  poll?: Partial<Omit<PollLoopOptions, 'signal'>>
+  logLimit?: number
+}
+
+interface IncomingEvent {
+  senderId: string
+  chatId: string
+  text: string
+  hasMedia: boolean
+  mediaTypes: number[]
+  dedupId: string
+  command: ParsedCommand | null
+  synthetic?: boolean
+}
+
+interface Batch {
+  kind: 'command' | 'message'
+  events: IncomingEvent[]
+  readyAt: number
+  limit: number
+}
+
+interface ActiveTurn {
+  operationId: string
+  botId: string
+  botName: string
+  homeChatId: string
+  nativeSid: string
+  phase: 'sending' | 'waiting'
+  cancelRequested: boolean
+  sendSettled: Promise<boolean>
+  cancelPromise?: Promise<StopOutcome>
+  turnItemId?: string
+  turnId?: string
+}
+
+interface StopOutcome {
+  kind: 'cancelled' | 'withdrawn' | 'already_done' | 'not_running' | 'not_found' | 'failed'
+  message: string
+}
+
+interface ResolvedHome {
+  bot: LocalBot
+  chat: BotChat
+  nativeSid?: string
+  view: BridgeHomeChatView
+}
+
+interface SessionContext {
+  bot: LocalBot
+  chat: BotChat
+  nativeSid: string
+  title: string
+  chatIdShort: string
+}
+
+type TurnOutcome =
+  | { kind: 'stopped' }
+  | {
+      kind: 'done'
+      turnItemId: string
+      turn: TurnBody
+      replies: Array<{ itemId: string; text: string; fileTags: string[] }>
+    }
+  | { kind: 'rejected'; message: string }
+  | { kind: 'timeout' }
+  | { kind: 'unconfirmed' }
+  | { kind: 'error'; message: string }
+
+function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    const error = new Error('Aborted')
+    error.name = 'AbortError'
+    return Promise.reject(error)
+  }
+  if (ms <= 0) return Promise.resolve()
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = (): void => {
+      clearTimeout(timer)
+      const error = new Error('Aborted')
+      error.name = 'AbortError'
+      reject(error)
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    unrefTimer(timer)
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+export class BridgeCoordinator {
+  private readonly store: BridgeStateStore
+  private readonly runtime: OrcaRuntimeApi
+  private readonly ilink: WeixinILinkClient
+  private readonly now: () => number
+  private readonly sleepImpl: (ms: number, signal?: AbortSignal) => Promise<void>
+  private readonly onSnapshot?: (snapshot: BridgeSnapshotV2) => void
+  private readonly onLog?: (entry: BridgeLogEntry) => void
+  private readonly loginOptions: Partial<QrLoginOptions>
+  private readonly debounceTextMs: number
+  private readonly debounceMediaMs: number
+  private readonly maxBatchMs: number
+  private readonly turnPollIntervalMs: number
+  private readonly turnTimeoutMs: number
+  private readonly typingKeepaliveMs: number
+  private readonly sendTyping: boolean
+  private readonly compactPollIntervalMs: number
+  private readonly compactWaitTimeoutMs: number
+  private readonly menuTtlMs: number
+  private readonly maxHistoryPages: number
+  private readonly sendReplayDelayMs: number
+  private readonly pollOptions: Partial<Omit<PollLoopOptions, 'signal'>>
+  private readonly logLimit: number
+
+  private state: BridgeStateFile = defaultState()
+  private started = false
+  private stopped = false
+
+  private loginState: LoginPhase = 'logged_out'
+  private qr?: BridgeQrView
+  private loginError?: string
+  private loginAbort?: AbortController
+  private loginTask?: Promise<void>
+
+  private connection: BridgeConnectionSnapshot = { state: 'offline', failures: 0 }
+  private pollAbort?: AbortController
+  private pollPromise?: Promise<void>
+
+  private runtimeOk = true
+  private runtimeError?: string
+  private localBots: LocalBot[] = []
+  private selectedBotAgent = ''
+  private homeChatView?: BridgeHomeChatView
+  private modelView?: BridgeModelView
+  private currentOptions?: SessionOptions
+  private activity?: BridgeActivityView
+  private lastActivityKey = ''
+  private busyAction: BridgeBusyAction = null
+
+  private pendingTurn: PendingTurnRecord | null = null
+  private activeTurn?: ActiveTurn
+  private dedup: InboundDeduplicator
+  private queue: Batch[] = []
+  private pumpRunning = false
+  private commandChain: Promise<void> = Promise.resolve()
+  private lastBotMenu?: { shownAt: number; ids: string[] }
+  private lastModelMenu?: { shownAt: number; ids: string[] }
+
+  private logs: BridgeLogEntry[] = []
+  private stateSaveChain: Promise<void> = Promise.resolve()
+  private persistTokensChain: Promise<void> = Promise.resolve()
+  private tokenPersistPending = false
+
+  constructor(options: BridgeCoordinatorOptions) {
+    this.store = options.stateStore
+    this.runtime = options.runtime
+    this.ilink = options.ilink
+    this.now = options.now ?? Date.now
+    this.sleepImpl = options.sleep ?? defaultSleep
+    this.onSnapshot = options.onSnapshot
+    this.onLog = options.onLog
+    this.loginOptions = options.login ?? {}
+    this.debounceTextMs = options.debounceTextMs ?? 1_200
+    this.debounceMediaMs = options.debounceMediaMs ?? 5_000
+    this.maxBatchMs = options.maxBatchMs ?? 15_000
+    this.turnPollIntervalMs = options.turnPollIntervalMs ?? 1_000
+    this.turnTimeoutMs = options.turnTimeoutMs ?? 1_800_000
+    this.typingKeepaliveMs = options.typingKeepaliveMs ?? 8_000
+    this.sendTyping = options.sendTyping ?? true
+    this.compactPollIntervalMs = options.compactPollIntervalMs ?? 2_000
+    this.compactWaitTimeoutMs = options.compactWaitTimeoutMs ?? 195_000
+    this.menuTtlMs = options.menuTtlMs ?? 600_000
+    this.maxHistoryPages = options.maxHistoryPages ?? 8
+    this.sendReplayDelayMs = options.sendReplayDelayMs ?? 500
+    this.pollOptions = options.poll ?? {}
+    this.logLimit = options.logLimit ?? 200
+    this.dedup = new InboundDeduplicator({ now: this.now })
+    this.ilink.setContextTokenListener((userId, token) => {
+      void userId
+      void token
+      this.scheduleContextTokenPersist()
+    })
+  }
+
+  // --- observability -------------------------------------------------------
+
+  private log(level: BridgeLogEntry['level'], message: string): void {
+    const entry: BridgeLogEntry = { at: this.now(), level, message }
+    this.logs.push(entry)
+    if (this.logs.length > this.logLimit) this.logs.splice(0, this.logs.length - this.logLimit)
+    try {
+      this.onLog?.(entry)
+    } catch {
+      // Listener errors must never break the bridge.
+    }
+  }
+
+  getLogs(): BridgeLogEntry[] {
+    return [...this.logs]
+  }
+
+  private emitSnapshot(): void {
+    if (!this.onSnapshot) return
+    const snapshot = this.buildSnapshot()
+    try {
+      this.onSnapshot(snapshot)
+    } catch {
+      // ignore listener errors
+    }
+  }
+
+  getSnapshot(): BridgeSnapshotV2 {
+    return this.buildSnapshot()
+  }
+
+  private buildSnapshot(): BridgeSnapshotV2 {
+    const selected = this.state.selectedBot
+    const selectedBot = selected
+      ? {
+          id: selected.id,
+          name: selected.name,
+          agent: this.localBots.find((bot) => bot.id === selected.id)?.agent ?? this.selectedBotAgent ?? ''
+        }
+      : undefined
+    const login: BridgeLoginSnapshot = {
+      state: this.loginState,
+      ...(this.qr ? { qr: { ...this.qr } } : {}),
+      ...(this.state.accountId ? { accountMasked: maskAccountId(this.state.accountId) ?? '' } : {}),
+      ...(this.state.ownerUserId ? { ownerMasked: maskOwnerId(this.state.ownerUserId) ?? '' } : {}),
+      ...(this.state.lastLoginAt ? { loggedInAt: this.state.lastLoginAt } : {}),
+      ...(this.loginError ? { error: this.loginError } : {})
+    }
+    return {
+      fetchedAt: this.now(),
+      login,
+      connection: { ...this.connection },
+      runtime: { ok: this.runtimeOk, ...(this.runtimeError ? { error: this.runtimeError } : {}) },
+      bots: this.localBots.map((bot) => ({
+        id: bot.id,
+        name: bot.name,
+        agent: bot.agent,
+        ...(bot.paused ? { paused: true } : {}),
+        hasHomeChat: bot.hasHomeChat
+      })),
+      ...(selectedBot ? { selectedBot } : {}),
+      ...(this.homeChatView ? { homeChat: { ...this.homeChatView } } : {}),
+      ...(this.modelView
+        ? {
+            model: {
+              ...this.modelView,
+              models: this.modelView.models.map((model) => ({ ...model, efforts: [...model.efforts] }))
+            }
+          }
+        : {}),
+      ...(this.activity ? { activity: { ...this.activity } } : {}),
+      busyAction: this.busyAction,
+      dataDirLabel: dataDirLabel(this.store.dataDir)
+    }
+  }
+
+  // --- lifecycle -----------------------------------------------------------
+
+  async start(): Promise<void> {
+    if (this.started) return
+    this.started = true
+    this.stopped = false
+    await this.store.ensure()
+    try {
+      this.state = await this.store.loadState()
+    } catch (error) {
+      this.log('warn', `state load failed: ${formatBridgeError(error)}`)
+      this.state = defaultState()
+    }
+    this.pendingTurn = this.state.pendingTurn ?? null
+    await this.restoreCredentials()
+    await this.refreshRuntimeInfo()
+    this.emitSnapshot()
+    if (this.loginState === 'logged_in' && this.state.accountId) {
+      this.startPolling()
+      void this.recoverPendingTurnOnStart()
+    }
+  }
+
+  async stop(): Promise<void> {
+    this.stopped = true
+    this.cancelLogin()
+    this.clearQueue()
+    this.activeTurn = undefined
+    if (this.pollAbort) {
+      try {
+        this.pollAbort.abort()
+      } catch {
+        // ignore
+      }
+    }
+    const poll = this.pollPromise
+    if (poll) await Promise.race([poll.catch(() => undefined), this.sleepImpl(300)])
+    await this.saveStateSafe()
+    await Promise.race([this.persistTokensChain.catch(() => undefined), this.sleepImpl(300)])
+    this.started = false
+  }
+
+  private async restoreCredentials(): Promise<void> {
+    const accountId = this.state.accountId
+    if (!accountId) {
+      this.loginState = 'logged_out'
+      return
+    }
+    let account
+    try {
+      account = await this.store.loadAccount(accountId)
+    } catch (error) {
+      this.log('warn', `account load failed: ${formatBridgeError(error)}`)
+      account = null
+    }
+    if (!account || !account.token) {
+      this.loginState = this.state.loginState === 'expired' ? 'expired' : 'logged_out'
+      return
+    }
+    const owner = account.user_id || this.state.ownerUserId || ''
+    try {
+      this.ilink.configure({
+        accountId,
+        token: account.token,
+        ownerUserId: owner,
+        baseUrl: account.base_url || this.state.baseUrl || ILINK_BASE_URL
+      })
+    } catch (error) {
+      this.log('warn', `stored credentials rejected: ${formatBridgeError(error)}`)
+      this.loginState = 'logged_out'
+      return
+    }
+    this.state.ownerUserId = owner
+    this.state.baseUrl = this.ilink.configuredBaseUrl
+    let tokens: Record<string, string> = {}
+    try {
+      tokens = await this.store.loadContextTokens(accountId)
+    } catch (error) {
+      this.log('warn', `context token load failed: ${formatBridgeError(error)}`)
+    }
+    this.ilink.replaceContextTokens(tokens)
+    if (this.state.loginState === 'expired') {
+      this.loginState = 'expired'
+      this.connection = { state: 'expired', failures: 0, lastError: 'session expired' }
+    } else {
+      this.loginState = 'logged_in'
+      this.state.loginState = 'logged_in'
+      this.connection = { state: 'offline', failures: 0 }
+    }
+  }
+
+  private async saveStateSafe(): Promise<void> {
+    this.state.pendingTurn = this.pendingTurn
+    // Serialize writes so two saves never race on the same target file (their renames could
+    // otherwise land out of order and leave an older snapshot on disk).
+    const save = this.stateSaveChain.then(async () => {
+      try {
+        await this.store.saveState(this.state)
+      } catch (error) {
+        this.log('warn', `state save failed: ${formatBridgeError(error)}`)
+      }
+    })
+    this.stateSaveChain = save
+    await save
+  }
+
+  private scheduleContextTokenPersist(): void {
+    const accountId = this.state.accountId
+    if (!accountId) return
+    this.tokenPersistPending = true
+    this.persistTokensChain = this.persistTokensChain.then(async () => {
+      if (!this.tokenPersistPending) return
+      this.tokenPersistPending = false
+      if (this.state.accountId !== accountId) return
+      try {
+        await this.store.saveContextTokens(accountId, this.ilink.snapshotContextTokens())
+      } catch (error) {
+        this.log('warn', `context token persist failed: ${formatBridgeError(error)}`)
+      }
+    })
+  }
+
+  // --- runtime info --------------------------------------------------------
+
+  private async loadLocalBotsOrThrow(): Promise<LocalBot[]> {
+    try {
+      const bots = await this.runtime.listLocalBots()
+      this.localBots = bots
+      this.runtimeOk = true
+      this.runtimeError = undefined
+      return bots
+    } catch (error) {
+      this.runtimeOk = false
+      this.runtimeError = formatRuntimeError(error)
+      this.emitSnapshot()
+      throw new BridgeUserError('runtime_unavailable', `无法连接 Orca：${formatRuntimeError(error)}`)
+    }
+  }
+
+  private async refreshRuntimeInfo(): Promise<void> {
+    try {
+      const bots = await this.runtime.listLocalBots()
+      this.localBots = bots
+      this.runtimeOk = true
+      this.runtimeError = undefined
+    } catch (error) {
+      this.runtimeOk = false
+      this.runtimeError = formatRuntimeError(error)
+      this.localBots = []
+      this.homeChatView = undefined
+      this.modelView = undefined
+      this.selectedBotAgent = ''
+      return
+    }
+    const selected = this.state.selectedBot
+    if (!selected) {
+      this.homeChatView = undefined
+      this.modelView = undefined
+      return
+    }
+    const bot = this.localBots.find((candidate) => candidate.id === selected.id)
+    if (!bot) {
+      this.selectedBotAgent = ''
+      this.homeChatView = undefined
+      this.modelView = undefined
+      return
+    }
+    this.selectedBotAgent = bot.agent
+    try {
+      const resolved = await this.resolveHomeChat(bot, { reopen: false, persist: false })
+      this.homeChatView = resolved.view
+      if (resolved.nativeSid) await this.refreshModelInfo(resolved.nativeSid)
+    } catch (error) {
+      const kind = error instanceof BridgeUserError ? error.kind : 'failed'
+      this.homeChatView = {
+        chatIdShort: shortId(this.state.homeChat?.chatId ?? ''),
+        title: this.state.homeChat?.title || 'Home',
+        state: kind === 'home_closed' ? 'closed' : 'missing'
+      }
+      this.modelView = undefined
+    }
+  }
+
+  private async refreshModelInfo(nativeSid: string): Promise<void> {
+    try {
+      const options = await this.runtime.getOptions(nativeSid)
+      this.applyOptionsSnapshot(options, false)
+    } catch (error) {
+      this.log('warn', `options read failed: ${formatRuntimeError(error)}`)
+      this.currentOptions = undefined
+      this.modelView = undefined
+    }
+  }
+
+  private applyOptionsSnapshot(options: SessionOptions, emit: boolean = true): void {
+    this.currentOptions = options
+    const currentModel = typeof options.current.model === 'string' ? options.current.model : ''
+    const currentEffort = typeof options.current.effort === 'string' ? options.current.effort : undefined
+    const currentRow = options.models.find((model) => model.id === currentModel)
+    const next: BridgeModelView = {
+      id: currentModel,
+      label: currentRow?.label ?? (currentModel || '未知'),
+      ...(currentEffort ? { effort: currentEffort } : {}),
+      models: options.models.map((model) => ({
+        id: model.id,
+        label: model.label,
+        efforts: model.efforts.map((effort) => effort.value),
+        ...(model.defaultEffort ? { defaultEffort: model.defaultEffort } : {})
+      }))
+    }
+    const changed = JSON.stringify(next) !== JSON.stringify(this.modelView)
+    this.modelView = next
+    if (emit && changed) this.emitSnapshot()
+  }
+
+  private async resolveHomeChat(
+    bot: LocalBot,
+    options: { reopen: boolean; persist?: boolean }
+  ): Promise<ResolvedHome> {
+    const { chats } = await this.runtime.listBotChats(bot.id, true)
+    const home = findHomeChat(chats)
+    if (!home) {
+      throw new BridgeUserError(
+        'no_home',
+        `“${bot.name}” 没有 Home Chat（不会新建会话）。请先在 Orca 中为该 Bot 打开 Home Chat。`
+      )
+    }
+    let chat = home
+    if (home.closed) {
+      if (!options.reopen) {
+        const view: BridgeHomeChatView = {
+          chatIdShort: shortId(home.id),
+          title: home.title || 'Home',
+          state: 'closed'
+        }
+        this.homeChatView = view
+        return { bot, chat: home, view }
+      }
+      try {
+        await this.runtime.openChat(bot.name, home.id)
+      } catch (error) {
+        throw new BridgeUserError(
+          'home_closed',
+          `Home Chat 处于关闭状态，自动打开失败（${formatRuntimeError(error)}）；请在 Orca 中打开该 Bot 后再试。`
+        )
+      }
+      chat = { ...home, closed: false }
+    }
+    let nativeSid: string
+    try {
+      const resolved = await this.runtime.resolveNativeSessionId(chat.id)
+      nativeSid = resolved.nativeSid
+    } catch (error) {
+      this.log('warn', `agent.show failed: ${formatRuntimeError(error)}`)
+      nativeSid = chat.id
+    }
+    const view: BridgeHomeChatView = {
+      chatIdShort: shortId(chat.id),
+      title: chat.title || 'Home',
+      state: 'ok'
+    }
+    this.homeChatView = view
+    if (options.persist !== false) {
+      this.state.homeChat = {
+        chatId: chat.id,
+        title: chat.title || 'Home',
+        nativeSid,
+        resolvedAt: this.now()
+      }
+      await this.saveStateSafe()
+    }
+    return { bot, chat, nativeSid, view }
+  }
+
+  private async loadSelectedSessionContext(): Promise<SessionContext> {
+    const selected = this.state.selectedBot
+    if (!selected) throw new BridgeUserError('no_bot', '还没有选择 Bot。请先发送 /bot 选择本机已有 Bot。')
+    const bots = await this.loadLocalBotsOrThrow()
+    const bot = bots.find((candidate) => candidate.id === selected.id)
+    if (!bot) throw new BridgeUserError('bot_missing', '所选 Bot 不在本机或已被移除，请发送 /bot 重新选择。')
+    this.selectedBotAgent = bot.agent
+    let resolved: ResolvedHome
+    try {
+      resolved = await this.resolveHomeChat(bot, { reopen: true, persist: true })
+    } catch (error) {
+      if (error instanceof BridgeUserError) throw error
+      throw new BridgeUserError('home_chat', `无法解析 Home Chat：${formatRuntimeError(error)}`)
+    }
+    return {
+      bot,
+      chat: resolved.chat,
+      nativeSid: resolved.nativeSid ?? resolved.chat.id,
+      title: resolved.chat.title || 'Home',
+      chatIdShort: shortId(resolved.chat.id)
+    }
+  }
+
+  private updateActivity(page: HistoryPage): void {
+    const activity: BridgeActivityView = {
+      working: page.working === true,
+      queued: page.queuedMessages.length,
+      awaitingUser: page.actionablePromptIds.length > 0
+    }
+    const key = JSON.stringify(activity)
+    if (key === this.lastActivityKey) return
+    this.lastActivityKey = key
+    this.activity = activity
+    this.emitSnapshot()
+  }
+
+  // --- login flow ----------------------------------------------------------
+
+  startLogin(): void {
+    if (this.stopped) return
+    if (this.loginAbort || this.loginTask) return
+    const abort = new AbortController()
+    this.loginAbort = abort
+    this.qr = undefined
+    this.loginError = undefined
+    this.loginState = 'logging_in'
+    this.emitSnapshot()
+    const task = (async () => {
+      try {
+        const credentials = await this.ilink.runQrLogin({
+          ...this.loginOptions,
+          signal: abort.signal,
+          onUpdate: (update) => {
+            if (abort.signal.aborted) return
+            if (update.phase === 'confirmed') return
+            this.qr = {
+              content: update.qrContent,
+              refreshCount: update.refreshCount,
+              maxRefresh: update.maxRefresh
+            }
+            if (update.phase === 'expired') {
+              this.loginState = 'qr_expired'
+              this.loginError = '二维码已多次过期，请重新获取登录二维码。'
+            } else if (update.phase === 'scaned') {
+              this.loginState = 'qr_scanned'
+            } else {
+              this.loginState = 'qr_wait'
+            }
+            this.emitSnapshot()
+          }
+        })
+        if (abort.signal.aborted) return
+        if (!credentials) {
+          this.loginState = 'qr_expired'
+          this.qr = undefined
+          this.loginError = this.loginError ?? '二维码已过期或登录超时，请重新获取登录二维码。'
+          this.emitSnapshot()
+          return
+        }
+        await this.onLoginConfirmed(credentials)
+      } catch (error) {
+        if (abort.signal.aborted || isAbortError(error)) return
+        this.loginState = 'error'
+        this.qr = undefined
+        this.loginError = formatBridgeError(error)
+        this.log('warn', `login failed: ${formatBridgeError(error)}`)
+        this.emitSnapshot()
+      } finally {
+        if (this.loginAbort === abort) {
+          this.loginAbort = undefined
+          this.loginTask = undefined
+        }
+      }
+    })()
+    this.loginTask = task
+    void task.catch(() => undefined)
+  }
+
+  cancelLogin(): void {
+    const abort = this.loginAbort
+    this.loginAbort = undefined
+    this.loginTask = undefined
+    if (abort) {
+      try {
+        abort.abort()
+      } catch {
+        // ignore
+      }
+    }
+    if (
+      this.loginState === 'qr_wait' ||
+      this.loginState === 'qr_scanned' ||
+      this.loginState === 'qr_expired' ||
+      this.loginState === 'logging_in' ||
+      this.loginState === 'error'
+    ) {
+      this.qr = undefined
+      this.loginError = undefined
+      this.loginState =
+        this.state.accountId && this.state.loginState === 'logged_in' && this.ilink.configuredToken
+          ? 'logged_in'
+          : 'logged_out'
+      this.emitSnapshot()
+    }
+  }
+
+  private async onLoginConfirmed(credentials: QrLoginCredentials): Promise<void> {
+    const savedAt = this.store.savedAtNow()
+    const accountId = credentials.accountId
+    try {
+      await this.store.saveAccount(accountId, {
+        token: credentials.token,
+        base_url: credentials.baseUrl,
+        user_id: credentials.ownerUserId,
+        saved_at: savedAt
+      })
+    } catch (error) {
+      this.loginState = 'error'
+      this.loginError = `保存登录凭据失败：${formatBridgeError(error)}`
+      this.qr = undefined
+      this.emitSnapshot()
+      return
+    }
+    try {
+      this.ilink.configure({
+        accountId,
+        token: credentials.token,
+        ownerUserId: credentials.ownerUserId,
+        baseUrl: credentials.baseUrl
+      })
+    } catch (error) {
+      this.loginState = 'error'
+      this.loginError = `登录凭据无效：${formatBridgeError(error)}`
+      this.qr = undefined
+      this.emitSnapshot()
+      return
+    }
+    this.ilink.replaceContextTokens({})
+    try {
+      await this.store.saveContextTokens(accountId, {})
+    } catch (error) {
+      this.log('warn', `context token reset failed: ${formatBridgeError(error)}`)
+    }
+    this.state.accountId = accountId
+    this.state.ownerUserId = credentials.ownerUserId
+    this.state.baseUrl = credentials.baseUrl
+    this.state.loginState = 'logged_in'
+    this.state.lastLoginAt = savedAt
+    this.state.pendingTurn = null
+    this.pendingTurn = null
+    this.loginState = 'logged_in'
+    this.loginError = undefined
+    this.qr = undefined
+    this.connection = { state: 'connecting', failures: 0 }
+    this.dedup = new InboundDeduplicator({ now: this.now })
+    await this.saveStateSafe()
+    this.log('info', `logged in as ${maskAccountId(accountId) ?? '****'}`)
+    this.emitSnapshot()
+    await this.refreshRuntimeInfo()
+    this.startPolling()
+    this.emitSnapshot()
+  }
+
+  async logout(): Promise<void> {
+    this.cancelLogin()
+    if (this.pollAbort) {
+      try {
+        this.pollAbort.abort()
+      } catch {
+        // ignore
+      }
+    }
+    const accountId = this.state.accountId
+    this.clearQueue()
+    this.activeTurn = undefined
+    if (accountId) {
+      try {
+        await this.store.deleteAccount(accountId)
+      } catch (error) {
+        this.log('warn', `account cleanup failed: ${formatBridgeError(error)}`)
+      }
+    }
+    try {
+      this.ilink.configure({ accountId: '', token: '', ownerUserId: '', baseUrl: ILINK_BASE_URL })
+    } catch {
+      // ignore
+    }
+    this.ilink.replaceContextTokens({})
+    this.state.accountId = undefined
+    this.state.ownerUserId = undefined
+    this.state.loginState = 'logged_out'
+    this.state.lastLoginAt = undefined
+    this.state.pendingTurn = null
+    this.pendingTurn = null
+    this.loginState = 'logged_out'
+    this.qr = undefined
+    this.loginError = undefined
+    this.connection = { state: 'offline', failures: 0 }
+    this.activity = undefined
+    this.lastActivityKey = ''
+    await this.saveStateSafe()
+    this.emitSnapshot()
+  }
+
+  // --- polling -------------------------------------------------------------
+
+  private startPolling(): void {
+    if (this.pollAbort || this.stopped) return
+    const accountId = this.state.accountId
+    if (!accountId || !this.ilink.configuredToken) return
+    const abort = new AbortController()
+    this.pollAbort = abort
+    this.connection = { state: 'connecting', failures: 0 }
+    this.pollPromise = (async () => {
+      let cursor = ''
+      try {
+        cursor = await this.store.loadSyncBuf(accountId)
+      } catch (error) {
+        this.log('warn', `cursor load failed: ${formatBridgeError(error)}`)
+      }
+      try {
+        const result = await runPollLoop(
+          this.ilink,
+          {
+            loadCursor: () => cursor,
+            saveCursor: async (next) => {
+              await this.store.saveSyncBuf(accountId, next)
+            },
+            onMessages: async (messages, stamp) => {
+              for (const raw of messages) this.handleInboundRaw(raw, stamp)
+            },
+            onStatus: (status) => this.handlePollStatus(status),
+            onError: (error, failures) => {
+              this.log('warn', `poll failure ${failures}: ${formatBridgeError(error)}`)
+            }
+          },
+          {
+            signal: abort.signal,
+            now: this.now,
+            sleepImpl: this.sleepImpl,
+            ...this.pollOptions
+          }
+        )
+        if (result === 'expired' && !abort.signal.aborted) await this.markSessionExpired()
+      } catch (error) {
+        if (!abort.signal.aborted && !isAbortError(error)) {
+          this.connection = { state: 'offline', failures: 0, lastError: formatBridgeError(error) }
+          this.log('error', `poll loop stopped: ${formatBridgeError(error)}`)
+          this.emitSnapshot()
+        }
+      } finally {
+        if (this.pollAbort === abort) this.pollAbort = undefined
+      }
+    })()
+    void this.pollPromise.catch(() => undefined)
+  }
+
+  private handlePollStatus(status: PollStatus): void {
+    if (status.type === 'online') {
+      const changed =
+        this.connection.state !== 'online' || this.connection.failures !== 0 || this.connection.lastError !== undefined
+      this.connection = { state: 'online', failures: 0 }
+      if (changed) this.emitSnapshot()
+    } else if (status.type === 'backoff') {
+      this.connection = { state: 'backoff', failures: status.failures, nextRetryAt: status.nextRetryAt }
+      this.emitSnapshot()
+    } else if (status.type === 'expired') {
+      this.connection = { state: 'expired', failures: 0, lastError: 'session expired' }
+      this.emitSnapshot()
+    }
+  }
+
+  private async markSessionExpired(): Promise<void> {
+    if (this.loginState === 'expired') return
+    this.loginState = 'expired'
+    this.qr = undefined
+    this.state.loginState = 'expired'
+    this.connection = { state: 'expired', failures: 0, lastError: 'session expired' }
+    this.log('warn', 'iLink session expired; re-login required')
+    await this.saveStateSafe()
+    this.emitSnapshot()
+  }
+
+  // --- inbound routing -----------------------------------------------------
+
+  private handleInboundRaw(raw: unknown, stamp: number): void {
+    if (this.stopped) return
+    const parsed = parseInboundMessage(raw, {
+      accountId: this.state.accountId ?? '',
+      ownerUserId: this.state.ownerUserId ?? '',
+      now: stamp
+    })
+    if (parsed.kind === 'ignored') {
+      if (parsed.reason === 'unauthorized') this.log('info', 'ignored unauthorized DM')
+      return
+    }
+    const event = parsed.event
+    if (event.contextToken) this.ilink.setContextToken(event.senderId, event.contextToken)
+    if (
+      this.dedup.isDuplicate({
+        dedupId: event.dedupId,
+        senderId: event.senderId,
+        text: event.text,
+        hasMedia: event.hasMedia
+      })
+    ) {
+      return
+    }
+    const command = event.hasMedia ? null : parseCommand(event.text)
+    const nativeCommand = command && isNativeCommand(command.name) ? command : null
+    if (nativeCommand && nativeCommand.name === 'stop') {
+      if (nativeCommand.args.trim()) void this.sendReply('请单独发送 /stop（不带参数）。')
+      else void this.handleStopCommand()
+      return
+    }
+    const incoming: IncomingEvent = {
+      senderId: event.senderId,
+      chatId: event.chatId,
+      text: event.text,
+      hasMedia: event.hasMedia,
+      mediaTypes: event.mediaTypes,
+      dedupId: event.dedupId,
+      command: nativeCommand
+    }
+    if (nativeCommand) {
+      // Commands run immediately (in arrival order among commands) so busy/refusal answers are
+      // not delayed behind a long running WeChat turn; mutating commands check busy themselves.
+      const command = nativeCommand
+      this.commandChain = this.commandChain
+        .then(() => this.executeCommand(incoming, command))
+        .catch((error: unknown) => {
+          this.log('warn', `command chain error: ${formatBridgeError(error)}`)
+        })
+      return
+    }
+    this.enqueueMessage(incoming)
+  }
+
+  private enqueueMessage(event: IncomingEvent): void {
+    const now = this.now()
+    const delay = event.hasMedia ? this.debounceMediaMs : this.debounceTextMs
+    const last = this.queue[this.queue.length - 1]
+    if (last && now < last.readyAt && (!event.hasMedia || now + delay <= last.limit)) {
+      last.events.push(event)
+      last.readyAt = Math.min(last.limit, Math.max(last.readyAt, now + delay))
+      this.pump()
+      return
+    }
+    this.queue.push({ kind: 'message', events: [event], readyAt: now + delay, limit: now + this.maxBatchMs })
+    this.pump()
+  }
+
+  private enqueueSyntheticMessage(text: string): void {
+    const body = text.trim()
+    const userId = this.state.ownerUserId
+    if (!body || !userId) return
+    const event: IncomingEvent = {
+      senderId: userId,
+      chatId: userId,
+      text: body,
+      hasMedia: false,
+      mediaTypes: [],
+      dedupId: '',
+      command: null,
+      synthetic: true
+    }
+    const now = this.now()
+    this.queue.push({ kind: 'message', events: [event], readyAt: now, limit: now })
+    this.pump()
+  }
+
+  private clearQueue(): number {
+    const cleared = this.queue.length
+    this.queue = []
+    return cleared
+  }
+
+  private pump(): void {
+    if (this.stopped || this.pumpRunning) return
+    this.pumpRunning = true
+    void (async () => {
+      try {
+        while (!this.stopped && this.queue.length > 0) {
+          const head = this.queue[0]
+          const wait = head.readyAt - this.now()
+          if (wait > 0) {
+            await this.sleepImpl(wait)
+            continue
+          }
+          this.queue.shift()
+          await this.executeMessageBatch(head)
+        }
+      } catch (error) {
+        this.log('warn', `inbound queue stopped: ${formatBridgeError(error)}`)
+      } finally {
+        this.pumpRunning = false
+      }
+    })()
+  }
+
+  private isBusyForControl(): boolean {
+    return this.activeTurn !== undefined || this.queue.length > 0
+  }
+
+  private async sendReply(text: string, chatId?: string): Promise<boolean> {
+    const to = chatId ?? this.state.ownerUserId ?? ''
+    const body = (text ?? '').trim()
+    if (!to || !body) return false
+    if (!this.ilink.configuredToken) {
+      this.log('warn', 'cannot reply: not logged in')
+      return false
+    }
+    try {
+      await this.ilink.sendText(to, body)
+      return true
+    } catch (error) {
+      if (error instanceof ILinkError && error.code === 'session_expired') await this.markSessionExpired()
+      this.log('warn', `reply failed: ${formatBridgeError(error)}`)
+      return false
+    }
+  }
+
+  // --- commands ------------------------------------------------------------
+
+  private async executeCommand(event: IncomingEvent, command: ParsedCommand): Promise<void> {
+    if (this.stopped) return
+    void event
+    const name = command.name
+    try {
+      if (name === 'help' || name === 'start') await this.sendReply(HELP_TEXT)
+      else if (name === 'new' || name === 'reset') await this.sendReply(NEW_SESSION_TEXT)
+      else if (name === 'bot' || name === 'b') await this.handleBotCommand(command.args)
+      else if (name === 'model' || name === 'models' || name === 'm') await this.handleModelCommand(command.args)
+      else if (name === 'effort') await this.handleEffortCommand(command.args)
+      else if (name === 'status') await this.handleStatusCommand()
+      else if (name === 'clear') await this.handleClearCommand(command.args)
+      else if (name === 'compact') await this.handleCompactCommand(command.args)
+      else if (name === 'stop') await this.sendReply('请单独发送 /stop（不带参数）。')
+    } catch (error) {
+      if (error instanceof BridgeUserError) {
+        await this.sendReply(error.message)
+      } else {
+        this.log('warn', `command /${name} failed: ${formatBridgeError(error)}`)
+        await this.sendReply(`命令执行失败：${formatBridgeError(error)}`)
+      }
+    }
+  }
+
+  private async handleBotCommand(args: string): Promise<void> {
+    if (!args.trim()) {
+      const bots = await this.loadLocalBotsOrThrow()
+      this.lastBotMenu = { shownAt: this.now(), ids: bots.map((bot) => bot.id) }
+      this.emitSnapshot()
+      if (bots.length === 0) {
+        await this.sendReply('没有找到本机 Bot（不会新建）。请先在 Orca 中配置本机 Bot。')
+        return
+      }
+      const lines = ['本机 Bot 列表（不会新建 Bot 或会话）：']
+      bots.forEach((bot, index) => {
+        const tags: string[] = []
+        if (this.state.selectedBot?.id === bot.id) tags.push('当前')
+        if (bot.paused) tags.push('已暂停')
+        if (!bot.hasHomeChat) tags.push('暂无 Home Chat')
+        lines.push(`${index + 1}. ${bot.name}（${bot.agent || '未知 agent'}）${tags.length > 0 ? ` · ${tags.join(' · ')}` : ''}`)
+      })
+      lines.push('发送 /bot <序号|名称> [首句] 切换，例如：/bot 2 你好')
+      await this.sendReply(lines.join('\n'))
+      return
+    }
+    const { token, remainder } = parseBotArgs(args)
+    let result: BridgeActionResult
+    try {
+      result = await this.selectBotByToken(token)
+    } catch (error) {
+      result = actionError(error)
+    }
+    await this.sendReply(result.message)
+    if (result.ok && remainder) this.enqueueSyntheticMessage(remainder)
+  }
+
+  private async selectBotByToken(token: string): Promise<BridgeActionResult> {
+    if (this.isBusyForControl()) {
+      return { ok: false, kind: 'busy', message: '正在忙，请等回复或发送 /stop 后再切换 Bot。' }
+    }
+    const raw = token.trim()
+    if (!raw) return { ok: false, kind: 'missing', message: '请提供 Bot 序号或名称；发送 /bot 查看列表。' }
+    const bots = await this.loadLocalBotsOrThrow()
+    let target: LocalBot | undefined
+    if (/^\d+$/.test(raw)) {
+      const menu = this.lastBotMenu
+      if (!menu || this.now() - menu.shownAt > this.menuTtlMs) {
+        return { ok: false, kind: 'missing', message: '请先发送 /bot 查看本机 Bot 列表。' }
+      }
+      const id = menu.ids[Number(raw) - 1]
+      target = id ? bots.find((bot) => bot.id === id) : undefined
+    } else {
+      const lower = raw.toLowerCase()
+      target =
+        bots.find((bot) => bot.id === raw) ??
+        bots.find((bot) => bot.name.toLowerCase() === lower)
+    }
+    if (!target) return { ok: false, kind: 'missing', message: `未找到本机 Bot「${raw}」。发送 /bot 查看列表。` }
+    return await this.switchToBot(target)
+  }
+
+  private async switchToBot(bot: LocalBot): Promise<BridgeActionResult> {
+    if (this.isBusyForControl()) {
+      return { ok: false, kind: 'busy', message: '正在忙，请等回复或发送 /stop 后再切换 Bot。' }
+    }
+    let resolved: ResolvedHome
+    try {
+      resolved = await this.resolveHomeChat(bot, { reopen: true, persist: false })
+    } catch (error) {
+      return actionError(error)
+    }
+    const previousId = this.state.selectedBot?.id
+    this.state.selectedBot = { id: bot.id, name: bot.name }
+    this.selectedBotAgent = bot.agent
+    this.state.homeChat = {
+      chatId: resolved.chat.id,
+      title: resolved.chat.title || 'Home',
+      nativeSid: resolved.nativeSid,
+      resolvedAt: this.now()
+    }
+    this.homeChatView = resolved.view
+    this.lastModelMenu = undefined
+    await this.saveStateSafe()
+    await this.refreshModelInfo(resolved.nativeSid ?? resolved.chat.id)
+    this.log('info', `selected bot ${bot.name} (home chat ${shortId(resolved.chat.id)})`)
+    this.emitSnapshot()
+    return {
+      ok: true,
+      kind: 'select-bot-ok',
+      message: `已切换到 ${bot.name}（${bot.agent || '未知 agent'}）· Home Chat「${resolved.chat.title || 'Home'}」${previousId === bot.id ? '（未变化）' : ''}`
+    }
+  }
+
+  private resolveModelToken(options: SessionOptions, token: string) {
+    const raw = token.trim()
+    if (!raw) return undefined
+    if (/^\d+$/.test(raw)) {
+      const menu = this.lastModelMenu
+      if (!menu || this.now() - menu.shownAt > this.menuTtlMs) return undefined
+      const id = menu.ids[Number(raw) - 1]
+      return id ? options.models.find((model) => model.id === id) : undefined
+    }
+    const exactId = options.models.find((model) => model.id === raw)
+    if (exactId) return exactId
+    const lower = raw.toLowerCase()
+    const byLabel = options.models.find((model) => model.label.toLowerCase() === lower)
+    if (byLabel) return byLabel
+    const prefix = options.models.filter((model) => model.id.toLowerCase().startsWith(lower))
+    if (prefix.length === 1) return prefix[0]
+    return undefined
+  }
+
+  private async handleModelCommand(args: string): Promise<void> {
+    const trimmed = args.trim()
+    if (!trimmed) {
+      const ctx = await this.loadSelectedSessionContext()
+      const options = await this.runtime.getOptions(ctx.nativeSid)
+      this.applyOptionsSnapshot(options)
+      const models = options.models
+      if (models.length === 0) {
+        await this.sendReply('当前会话没有可切换的模型列表。')
+        return
+      }
+      this.lastModelMenu = { shownAt: this.now(), ids: models.map((model) => model.id) }
+      const currentId = options.current.model
+      const currentRow = models.find((model) => model.id === currentId)
+      const currentLabel = currentRow?.label ?? (currentId || '未知')
+      const lines = [
+        `当前模型：${currentLabel}（${currentId ?? '未知'}）${options.current.effort ? ` · effort ${options.current.effort}` : ''}`,
+        '可用模型：'
+      ]
+      models.forEach((model, index) => {
+        const efforts = model.efforts.map((effort) => effort.value).join(', ')
+        lines.push(
+          `${index + 1}. ${model.label}（${model.id}）${model.id === currentId ? ' · 当前' : ''}${efforts ? ` · effort: ${efforts}` : ''}`
+        )
+      })
+      lines.push('发送 /model <序号|id> [effort] 切换；/effort <级别> 调整推理强度。')
+      await this.sendReply(lines.join('\n'))
+      return
+    }
+    const { token, effort } = parseModelArgs(trimmed)
+    try {
+      const ctx = await this.loadSelectedSessionContext()
+      const options = await this.runtime.getOptions(ctx.nativeSid)
+      this.applyOptionsSnapshot(options)
+      const model = this.resolveModelToken(options, token)
+      if (!model) {
+        await this.sendReply(`未找到模型「${token}」。发送 /model 查看模型列表。`)
+        return
+      }
+      const result = await this.applyModelChange(ctx, options, model, effort)
+      await this.sendReply(result.message)
+    } catch (error) {
+      await this.sendReply(actionError(error).message)
+    }
+  }
+
+  private async applyModelChange(
+    ctx: SessionContext,
+    options: SessionOptions,
+    model: SessionOptions['models'][number],
+    requestedEffort?: string
+  ): Promise<BridgeActionResult> {
+    if (this.isBusyForControl()) {
+      return { ok: false, kind: 'busy', message: '还有微信消息正在处理，请等回复或发送 /stop 后再切换模型。' }
+    }
+    const validEfforts = model.efforts.map((effort) => effort.value)
+    if (requestedEffort !== undefined) {
+      if (!validEfforts.includes(requestedEffort)) {
+        return {
+          ok: false,
+          kind: 'unsupported',
+          message: `模型 ${model.label} 不支持 effort「${requestedEffort}」${validEfforts.length > 0 ? `。可选：${validEfforts.join(', ')}` : '。'}`
+        }
+      }
+    }
+    try {
+      const page = await this.runtime.getHistory(ctx.nativeSid, { direction: 'tail', limit: 1 })
+      this.updateActivity(page)
+      if (page.working || page.actionablePromptIds.length > 0 || page.queuedMessages.length > 0) {
+        return { ok: false, kind: 'busy', message: 'Home Chat 正在执行或排队中，请等结束后再切换模型。' }
+      }
+    } catch (error) {
+      return { ok: false, kind: 'failed', message: `无法读取 Home Chat 状态：${formatRuntimeError(error)}` }
+    }
+    const previousEffort = typeof options.current.effort === 'string' ? options.current.effort : undefined
+    let desiredEffort: string | undefined
+    if (requestedEffort !== undefined) desiredEffort = requestedEffort
+    else if (previousEffort && validEfforts.includes(previousEffort)) desiredEffort = previousEffort
+    else if (model.defaultEffort && validEfforts.includes(model.defaultEffort)) desiredEffort = model.defaultEffort
+    this.busyAction = 'setModel'
+    this.emitSnapshot()
+    try {
+      await this.setOptionWithFenceRetry(ctx.nativeSid, 'model', model.id)
+      if (desiredEffort && desiredEffort !== previousEffort) {
+        await this.setOptionWithFenceRetry(ctx.nativeSid, 'effort', desiredEffort)
+      }
+      const after = await this.runtime.getOptions(ctx.nativeSid)
+      this.applyOptionsSnapshot(after)
+      const effortNow = typeof after.current.effort === 'string' ? after.current.effort : desiredEffort
+      if (after.current.model !== model.id) {
+        return {
+          ok: false,
+          kind: 'refused',
+          message: `已发送切换请求，但 Orca 当前模型仍为 ${after.current.model ?? '未知'}，请稍后发 /status 确认。`
+        }
+      }
+      return {
+        ok: true,
+        kind: 'set-model-ok',
+        message: `已切换模型为 ${model.label}（${model.id}）${effortNow ? ` · effort ${effortNow}` : ''}`
+      }
+    } catch (error) {
+      return { ok: false, kind: 'refused', message: `切换模型失败：${formatRuntimeError(error)}` }
+    } finally {
+      this.busyAction = null
+      this.emitSnapshot()
+    }
+  }
+
+  private async setOptionWithFenceRetry(sessionId: string, key: string, value: string): Promise<void> {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const page = await this.runtime.getHistory(sessionId, { direction: 'tail', limit: 1 })
+      if (!Number.isInteger(page.fence) || page.fence <= 0) {
+        throw new BridgeUserError('fence', '无法确认 Orca 会话的运行版本（fence），请在 Orca 打开该会话后重试。')
+      }
+      try {
+        await this.runtime.setOption({
+          sessionId,
+          fence: page.fence,
+          key,
+          value,
+          operationId: createOperationId()
+        })
+        return
+      } catch (error) {
+        if (isFenceStaleError(error) && attempt === 0) continue
+        throw error
+      }
+    }
+  }
+
+  private async handleEffortCommand(args: string): Promise<void> {
+    const level = args.trim().split(/\s+/)[0] ?? ''
+    try {
+      const ctx = await this.loadSelectedSessionContext()
+      const options = await this.runtime.getOptions(ctx.nativeSid)
+      this.applyOptionsSnapshot(options)
+      const currentModelId = options.current.model
+      const model = options.models.find((candidate) => candidate.id === currentModelId)
+      if (!model) {
+        await this.sendReply('无法确定当前模型，不能调整推理强度。')
+        return
+      }
+      const valid = model.efforts.map((effort) => effort.value)
+      if (!level) {
+        await this.sendReply(
+          `用法：/effort <级别>。当前模型 ${model.label} 支持：${valid.length > 0 ? valid.join(', ') : '无 effort 选项'}。`
+        )
+        return
+      }
+      if (!valid.includes(level)) {
+        await this.sendReply(
+          `当前模型 ${model.label} 不支持 effort「${level}」${valid.length > 0 ? `。可选：${valid.join(', ')}` : '。'}`
+        )
+        return
+      }
+      if (this.isBusyForControl()) {
+        await this.sendReply('还有微信消息正在处理，请等回复或发送 /stop 后再调整。')
+        return
+      }
+      const page = await this.runtime.getHistory(ctx.nativeSid, { direction: 'tail', limit: 1 })
+      this.updateActivity(page)
+      if (page.working || page.actionablePromptIds.length > 0 || page.queuedMessages.length > 0) {
+        await this.sendReply('Home Chat 正在执行或排队中，请等结束后再调整。')
+        return
+      }
+      this.busyAction = 'setModel'
+      this.emitSnapshot()
+      try {
+        await this.setOptionWithFenceRetry(ctx.nativeSid, 'effort', level)
+        const after = await this.runtime.getOptions(ctx.nativeSid)
+        this.applyOptionsSnapshot(after)
+        await this.sendReply(`已切换推理强度为 ${level}（模型 ${model.label}）。`)
+      } catch (error) {
+        await this.sendReply(`调整推理强度失败：${formatRuntimeError(error)}`)
+      } finally {
+        this.busyAction = null
+        this.emitSnapshot()
+      }
+    } catch (error) {
+      await this.sendReply(actionError(error).message)
+    }
+  }
+
+  private async handleStatusCommand(): Promise<void> {
+    const lines: string[] = ['微信连接器状态']
+    const loginText =
+      this.loginState === 'logged_in'
+        ? '已登录'
+        : this.loginState === 'expired'
+          ? '登录已过期（需重新扫码）'
+          : this.loginState === 'logged_out'
+            ? '未登录'
+            : this.loginState === 'error'
+              ? `登录出错：${this.loginError ?? ''}`
+              : '登录中'
+    lines.push(`- 登录：${loginText}`)
+    if (this.state.accountId) lines.push(`- 账号：${maskAccountId(this.state.accountId)}`)
+    if (this.state.ownerUserId) lines.push(`- 主人：${maskOwnerId(this.state.ownerUserId)}`)
+    lines.push(
+      `- 连接：${this.connection.state}${this.connection.failures > 0 ? `（连续失败 ${this.connection.failures} 次）` : ''}`
+    )
+    lines.push(`- Orca Runtime：${this.runtimeOk ? '可用' : `不可用（${this.runtimeError ?? '未知错误'}）`}`)
+    const selected = this.state.selectedBot
+    if (!selected) {
+      lines.push('- Bot：尚未选择（发送 /bot 选择）')
+    } else {
+      const bot = this.localBots.find((candidate) => candidate.id === selected.id)
+      lines.push(`- Bot：${selected.name}（${bot?.agent ?? this.selectedBotAgent ?? '未知 agent'}）${bot ? '' : ' · 当前列表未找到'}`)
+      if (this.homeChatView) {
+        lines.push(`- Home Chat：${this.homeChatView.title}（${this.homeChatView.chatIdShort}）· ${this.homeChatView.state}`)
+      } else if (this.state.homeChat) {
+        lines.push(`- Home Chat：${this.state.homeChat.title || 'Home'}（${shortId(this.state.homeChat.chatId)}）`)
+      }
+    }
+    if (this.modelView) {
+      lines.push(
+        `- 模型：${this.modelView.label}（${this.modelView.id}）${this.modelView.effort ? ` · effort ${this.modelView.effort}` : ''}`
+      )
+    }
+    const nativeSid = this.state.homeChat?.nativeSid
+    if (nativeSid && this.runtimeOk) {
+      try {
+        const page = await this.runtime.getHistory(nativeSid, { direction: 'tail', limit: 1 })
+        this.updateActivity(page)
+      } catch {
+        // keep cached activity
+      }
+    }
+    if (this.activity) {
+      const parts: string[] = []
+      if (this.activity.awaitingUser) parts.push('等待电脑确认')
+      else if (this.activity.working) parts.push('执行中')
+      else parts.push('空闲')
+      if (this.activity.queued > 0) parts.push(`Orca 队列 ${this.activity.queued}`)
+      lines.push(`- 活动：${parts.join(' · ')}`)
+    }
+    const pendingWeChat = this.queue.length + (this.activeTurn ? 1 : 0)
+    lines.push(`- 微信待发队列：${pendingWeChat} 条`)
+    await this.sendReply(lines.join('\n'))
+  }
+
+  private async handleClearCommand(args: string): Promise<void> {
+    if (args.trim()) {
+      await this.sendReply('请直接发送 /clear（不带参数）。')
+      return
+    }
+    const result = await this.clearContext()
+    await this.sendReply(result.message)
+  }
+
+  private async handleCompactCommand(args: string): Promise<void> {
+    const instructions = args.trim()
+    const result = await this.compactContext(instructions || undefined)
+    await this.sendReply(result.message)
+  }
+
+  private async assertHomeIdle(sessionId: string, busyMessage: string): Promise<HistoryPage> {
+    const page = await this.runtime.getHistory(sessionId, { direction: 'tail', limit: 1 })
+    this.updateActivity(page)
+    if (page.working || page.actionablePromptIds.length > 0 || page.queuedMessages.length > 0) {
+      throw new BridgeUserError('busy', busyMessage)
+    }
+    if (!Number.isInteger(page.fence) || page.fence <= 0) {
+      throw new BridgeUserError('fence', '无法确认 Orca 会话的运行版本，请在 Orca 打开该会话后重试。')
+    }
+    return page
+  }
+
+  private async runConversationCommand(
+    sessionId: string,
+    command: 'clear' | 'compact',
+    instructions?: string
+  ): Promise<{ operationId: string; value: ConversationCommandResult }> {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const page = await this.runtime.getHistory(sessionId, { direction: 'tail', limit: 1 })
+      if (!Number.isInteger(page.fence) || page.fence <= 0) {
+        throw new BridgeUserError('fence', '无法确认 Orca 会话的运行版本（fence），请在 Orca 打开该会话后重试。')
+      }
+      const operationId = createOperationId()
+      try {
+        const value = await this.runtime.conversationCommand({
+          sessionId,
+          fence: page.fence,
+          command,
+          ...(instructions ? { instructions } : {}),
+          operationId
+        })
+        return { operationId, value }
+      } catch (error) {
+        if (isFenceStaleError(error) && attempt === 0) continue
+        throw error
+      }
+    }
+    throw new BridgeUserError('fence', '无法确认 Orca 会话的运行版本（fence），请在 Orca 打开该会话后重试。')
+  }
+
+  async clearContext(): Promise<BridgeActionResult> {
+    if (this.isBusyForControl()) {
+      return { ok: false, kind: 'busy', message: '当前还有微信消息在处理或排队，请等结束后再发送 /clear。' }
+    }
+    let ctx: SessionContext
+    try {
+      ctx = await this.loadSelectedSessionContext()
+      const options = await this.runtime.getOptions(ctx.nativeSid)
+      this.applyOptionsSnapshot(options)
+      if (!options.conversationCommands.includes('clear')) {
+        return { ok: false, kind: 'unsupported', message: '当前代理不支持 /clear。' }
+      }
+      await this.assertHomeIdle(ctx.nativeSid, '当前会话仍在执行或排队中，请等完成后再发送 /clear。')
+    } catch (error) {
+      return actionError(error)
+    }
+    this.busyAction = 'clear'
+    this.emitSnapshot()
+    try {
+      const outcome = await this.runConversationCommand(ctx.nativeSid, 'clear')
+      const value = outcome.value
+      if (value.state !== 'completed' || value.command !== 'clear' || value.error) {
+        const reason = value.error || (value.state !== 'completed' ? `状态 ${value.state}` : 'Orca 未返回完成凭据')
+        return { ok: false, kind: 'failed', message: `已发送清空请求，但 Orca 未确认完成：${reason}` }
+      }
+      await this.refreshHomeSessionAfterCommand()
+      this.log('info', 'cleared shared Home Chat context')
+      return { ok: true, kind: 'clear-ok', message: '已清空与桌面共享的 Home Chat 上下文。' }
+    } catch (error) {
+      return { ok: false, kind: 'failed', message: `清空失败：${formatRuntimeError(error)}` }
+    } finally {
+      this.busyAction = null
+      this.emitSnapshot()
+    }
+  }
+
+  async compactContext(instructions?: string): Promise<BridgeActionResult> {
+    if (this.isBusyForControl()) {
+      return { ok: false, kind: 'busy', message: '当前还有微信消息在处理或排队，请等结束后再发送 /compact。' }
+    }
+    let ctx: SessionContext
+    try {
+      ctx = await this.loadSelectedSessionContext()
+      const options = await this.runtime.getOptions(ctx.nativeSid)
+      this.applyOptionsSnapshot(options)
+      if (!options.conversationCommands.includes('compact')) {
+        return { ok: false, kind: 'unsupported', message: '当前代理不支持 /compact。' }
+      }
+      if (instructions && options.compactInstructions !== true) {
+        return {
+          ok: false,
+          kind: 'unsupported',
+          message: '当前代理支持 /compact，但不支持附带说明。请直接发送 /compact。'
+        }
+      }
+      await this.assertHomeIdle(ctx.nativeSid, '当前会话仍在执行或排队中，请等完成后再发送 /compact。')
+    } catch (error) {
+      return actionError(error)
+    }
+    this.busyAction = 'compact'
+    this.emitSnapshot()
+    try {
+      const outcome = await this.runConversationCommand(ctx.nativeSid, 'compact', instructions)
+      const value = outcome.value
+      if (value.state !== 'completed' || value.command !== 'compact' || value.error) {
+        const reason = value.error || (value.state !== 'completed' ? `状态 ${value.state}` : 'Orca 未返回完成凭据')
+        return { ok: false, kind: 'failed', message: `压缩失败：${reason}` }
+      }
+      const result = await this.waitForCompaction(ctx.nativeSid, outcome.operationId)
+      this.log('info', `compact finished: ${result.kind}`)
+      return result
+    } catch (error) {
+      return { ok: false, kind: 'failed', message: `压缩失败：${formatRuntimeError(error)}` }
+    } finally {
+      this.busyAction = null
+      this.emitSnapshot()
+    }
+  }
+
+  private async waitForCompaction(sessionId: string, operationId: string): Promise<BridgeActionResult> {
+    const itemId = `orca:command-turn%3A${operationId}`
+    const deadline = this.now() + this.compactWaitTimeoutMs
+    let turn: TurnBody | undefined
+    while (this.now() < deadline) {
+      let item: JournalItem | null = null
+      try {
+        item = await this.runtime.getItem(sessionId, itemId)
+      } catch (error) {
+        this.log('warn', `compact item poll failed: ${formatRuntimeError(error)}`)
+      }
+      const body = (item?.body ?? undefined) as TurnBody | undefined
+      if (
+        body &&
+        body.turnId === `compact:${operationId}` &&
+        typeof body.state === 'string' &&
+        body.state !== 'running'
+      ) {
+        turn = body
+        break
+      }
+      await this.sleepImpl(this.compactPollIntervalMs)
+    }
+    if (!turn) {
+      return {
+        ok: false,
+        kind: 'running',
+        message: '压缩已提交，但未能在等待时间内确认完成；请在 Orca 查看本次压缩结果。'
+      }
+    }
+    let page: HistoryPage
+    try {
+      page = await this.runtime.getHistory(sessionId, { direction: 'tail', limit: 40 })
+    } catch (error) {
+      return { ok: false, kind: 'failed', message: `无法读取压缩结果：${formatRuntimeError(error)}` }
+    }
+    this.updateActivity(page)
+    const scoped = page.items.filter((item) => item.turnScope?.turnItemId === itemId)
+    for (const item of [...scoped].reverse()) {
+      const body = item.body ?? {}
+      if (body.presentation === 'compaction-skipped') {
+        return { ok: true, kind: 'compact-skipped', message: 'Orca 跳过了压缩，当前会话无需压缩。' }
+      }
+      if (body.presentation === 'compaction' && turn.outcome === 'success') {
+        return { ok: true, kind: 'compact-ok', message: '已压缩与桌面共享的 Home Chat 上下文。' }
+      }
+      if (body.tone === 'error' && typeof body.text === 'string' && body.text) {
+        return { ok: false, kind: 'compact-failed', message: `Orca 压缩失败：${body.text}` }
+      }
+    }
+    if (turn.outcome === 'cancellation') {
+      return { ok: false, kind: 'compact-failed', message: 'Orca 压缩已取消。' }
+    }
+    return {
+      ok: false,
+      kind: 'compact-failed',
+      message: 'Orca 未提供压缩成功的记录，请在 Orca 查看本次压缩结果。'
+    }
+  }
+
+  private async refreshHomeSessionAfterCommand(): Promise<void> {
+    const selected = this.state.selectedBot
+    if (!selected) return
+    try {
+      const bots = await this.runtime.listLocalBots()
+      this.localBots = bots
+      this.runtimeOk = true
+      this.runtimeError = undefined
+      const bot = bots.find((candidate) => candidate.id === selected.id)
+      if (!bot) return
+      const resolved = await this.resolveHomeChat(bot, { reopen: false, persist: true })
+      this.homeChatView = resolved.view
+      if (resolved.nativeSid) await this.refreshModelInfo(resolved.nativeSid)
+      await this.saveStateSafe()
+      this.emitSnapshot()
+    } catch (error) {
+      this.log('warn', `post-command refresh failed: ${formatRuntimeError(error)}`)
+    }
+  }
+
+  // --- message turns -------------------------------------------------------
+
+  private startTyping(wechatUserId: string): { stop: () => Promise<void> } {
+    if (!this.sendTyping || !wechatUserId) return { stop: async () => undefined }
+    const controller = { stopped: false, timer: undefined as ReturnType<typeof setTimeout> | undefined }
+    const tick = async (): Promise<void> => {
+      if (controller.stopped) return
+      await this.ilink.setTyping(wechatUserId, true)
+      if (controller.stopped) return
+      controller.timer = setTimeout(() => {
+        void tick()
+      }, this.typingKeepaliveMs)
+      unrefTimer(controller.timer)
+    }
+    void tick()
+    return {
+      stop: async () => {
+        if (controller.stopped) return
+        controller.stopped = true
+        if (controller.timer) clearTimeout(controller.timer)
+        await this.ilink.setTyping(wechatUserId, false)
+      }
+    }
+  }
+
+  private updatePendingOperationId(operationId: string): void {
+    if (this.pendingTurn) this.pendingTurn.operationId = operationId
+  }
+
+  private async submitTurn(turn: ActiveTurn, text: string, initialFence: number): Promise<boolean> {
+    let fence = initialFence
+    let operationId = turn.operationId
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      if (this.stopped) return false
+      try {
+        await this.runtime.sendMessage({ sessionId: turn.nativeSid, fence, text, operationId })
+        return true
+      } catch (error) {
+        if (this.stopped) return false
+        if (isFenceStaleError(error)) {
+          let latest: HistoryPage | undefined
+          try {
+            latest = await this.runtime.getHistory(turn.nativeSid, { direction: 'tail', limit: 60 })
+          } catch {
+            latest = undefined
+          }
+          if (latest && (findSubmission(latest, operationId) || isQueuedInPage(latest, operationId))) return true
+          if (attempt >= 1) throw error
+          const fresh =
+            latest ?? (await this.runtime.getHistory(turn.nativeSid, { direction: 'tail', limit: 1 }))
+          if (!Number.isInteger(fresh.fence) || fresh.fence <= 0) throw error
+          fence = fresh.fence
+          operationId = createOperationId()
+          turn.operationId = operationId
+          this.updatePendingOperationId(operationId)
+          if (this.pendingTurn) this.pendingTurn.submittedAt = this.now()
+          await this.saveStateSafe()
+          continue
+        }
+        // Unknown outcome / transport failure: replay with the SAME operationId; the host ledger
+        // deduplicates by clientOperationId so the message is never delivered twice.
+        let landed = false
+        try {
+          const latest = await this.runtime.getHistory(turn.nativeSid, { direction: 'tail', limit: 60 })
+          landed = Boolean(findSubmission(latest, operationId) || isQueuedInPage(latest, operationId))
+        } catch {
+          landed = false
+        }
+        if (landed) return true
+        if (attempt >= 2) throw error
+        this.log('info', `send outcome unknown; replaying operation (attempt ${attempt + 2})`)
+        await this.sleepImpl(this.sendReplayDelayMs)
+      }
+    }
+    return false
+  }
+
+  private async executeMessageBatch(batch: Batch): Promise<void> {
+    if (this.stopped) return
+    const events = batch.events
+    const texts = events.map((event) => event.text.trim()).filter((text) => text.length > 0)
+    const hasMedia = events.some((event) => event.hasMedia)
+    if (texts.length === 0) {
+      if (hasMedia) {
+        await this.sendReply('暂不支持接收图片 / 文件 / 视频 / 语音媒体（当前版本仅支持文本与语音转文字）。')
+      }
+      return
+    }
+    const selected = this.state.selectedBot
+    if (!selected) {
+      await this.sendReply('还没有选择 Bot。请先发送 /bot 查看并选择本机已有 Bot（不会新建 Bot 或会话）。')
+      return
+    }
+    let bot: LocalBot | undefined
+    try {
+      const bots = await this.loadLocalBotsOrThrow()
+      bot = bots.find((candidate) => candidate.id === selected.id)
+    } catch (error) {
+      await this.sendReply(formatBridgeError(error))
+      return
+    }
+    if (!bot) {
+      await this.sendReply('所选 Bot 不在本机或已被移除，请发送 /bot 重新选择（不会自动切换）。')
+      return
+    }
+    this.selectedBotAgent = bot.agent
+    let resolved: ResolvedHome
+    try {
+      resolved = await this.resolveHomeChat(bot, { reopen: true, persist: true })
+    } catch (error) {
+      if (error instanceof BridgeUserError) await this.sendReply(error.message)
+      else await this.sendReply(`无法解析 Home Chat：${formatRuntimeError(error)}`)
+      return
+    }
+    const nativeSid = resolved.nativeSid ?? resolved.chat.id
+    this.emitSnapshot()
+    let preflight: HistoryPage
+    try {
+      preflight = await this.runtime.getHistory(nativeSid, { direction: 'tail', limit: 1 })
+    } catch (error) {
+      if (isSessionNotFoundError(error)) {
+        await this.sendReply('无法读取 Home Chat 会话，请在 Orca 中打开该 Bot 的 Home Chat 后重试。')
+      } else {
+        await this.sendReply(`无法读取 Home Chat 状态：${formatRuntimeError(error)}`)
+      }
+      return
+    }
+    this.updateActivity(preflight)
+    if (preflight.actionablePromptIds.length > 0) {
+      await this.sendReply('当前 Home Chat 正在等待你在电脑上确认（权限 / 提问），本条消息未发送；请先在 Orca 中处理。')
+      return
+    }
+    if (preflight.working) {
+      await this.sendReply('当前 Home Chat 正在执行桌面任务，你的消息已排队，前面任务结束后处理。')
+    }
+    if (!Number.isInteger(preflight.fence) || preflight.fence <= 0) {
+      await this.sendReply('无法确认 Orca 会话的运行版本，请在 Orca 打开该 Home Chat 后重试。')
+      return
+    }
+    const homeText = composeInboundText(texts)
+    const typing = this.startTyping(this.state.ownerUserId ?? '')
+    let resolveSend: (ok: boolean) => void = () => undefined
+    const sendSettled = new Promise<boolean>((resolve) => {
+      resolveSend = resolve
+    })
+    const turn: ActiveTurn = {
+      operationId: createOperationId(),
+      botId: bot.id,
+      botName: bot.name,
+      homeChatId: resolved.chat.id,
+      nativeSid,
+      phase: 'sending',
+      cancelRequested: false,
+      sendSettled
+    }
+    this.activeTurn = turn
+    try {
+      this.pendingTurn = {
+        operationId: turn.operationId,
+        botId: bot.id,
+        botName: bot.name,
+        homeChatId: resolved.chat.id,
+        nativeSid,
+        queuedAt: this.now(),
+        submittedAt: this.now()
+      }
+      this.state.pendingTurn = this.pendingTurn
+      await this.saveStateSafe()
+      let submitted: boolean
+      try {
+        submitted = await this.submitTurn(turn, homeText, preflight.fence)
+      } catch (error) {
+        resolveSend(false)
+        throw error
+      }
+      resolveSend(submitted)
+      if (!submitted || this.stopped) return
+      turn.phase = 'waiting'
+      if (turn.cancelRequested) {
+        await this.cancelActiveTurn(turn)
+        return
+      }
+      const outcome = await this.waitForTurn(turn)
+      if (outcome.kind === 'stopped' || this.stopped) return
+      await this.finishTurn(outcome)
+    } catch (error) {
+      resolveSend(false)
+      if (isFenceStaleError(error)) {
+        await this.sendReply('发送消息失败：Orca 会话版本已变化，重试后仍未成功，请在 Orca 查看 Home Chat。')
+      } else {
+        this.log('warn', `turn failed: ${formatBridgeError(error)}`)
+        await this.sendReply(`发送消息失败：${formatBridgeError(error)}`)
+      }
+    } finally {
+      resolveSend(false)
+      await typing.stop()
+      if (this.activeTurn === turn) this.activeTurn = undefined
+      if (this.pendingTurn && this.pendingTurn.operationId === turn.operationId) {
+        this.pendingTurn = null
+        this.state.pendingTurn = null
+        await this.saveStateSafe()
+      }
+      this.emitSnapshot()
+    }
+  }
+
+  private async waitForTurn(turn: ActiveTurn): Promise<TurnOutcome> {
+    const deadline = this.now() + this.turnTimeoutMs
+    let readFailures = 0
+    let polls = 0
+    while (!this.stopped) {
+      if (turn.cancelRequested) {
+        await this.cancelActiveTurn(turn)
+        return { kind: 'stopped' }
+      }
+      if (this.now() >= deadline) return { kind: 'timeout' }
+      let page: HistoryPage
+      try {
+        page = await this.runtime.getHistory(turn.nativeSid, { direction: 'tail', limit: 60 })
+        readFailures = 0
+      } catch (error) {
+        if (isSessionNotFoundError(error)) {
+          return { kind: 'error', message: 'Home Chat 会话不存在或已关闭，请在 Orca 中查看后重试。' }
+        }
+        readFailures += 1
+        if (readFailures >= 3) {
+          return { kind: 'error', message: `读取 Home Chat 记录失败：${formatRuntimeError(error)}` }
+        }
+        await this.sleepImpl(this.turnPollIntervalMs)
+        continue
+      }
+      polls += 1
+      this.updateActivity(page)
+      const submission = findSubmission(page, turn.operationId)
+      if (submission && submission.dispatchState === 'rejected') {
+        return { kind: 'rejected', message: rejectionMessage(submission) }
+      }
+      let match: TurnMatch | undefined
+      if (submission && submission.providerItemId) {
+        match = findTurnItem(page, submission.providerItemId)
+      }
+      const queued = isQueuedInPage(page, turn.operationId)
+      if (!match) {
+        if (!submission && !queued && !page.working && polls >= 3) {
+          const found = await this.findSubmissionInOlderPages(turn.nativeSid, turn.operationId, page)
+          if (found.submission) {
+            if (found.submission.dispatchState === 'rejected') {
+              return { kind: 'rejected', message: rejectionMessage(found.submission) }
+            }
+            match = found.turn
+          }
+          if (!match) return { kind: 'unconfirmed' }
+        }
+      }
+      if (match) {
+        turn.turnItemId = match.itemId
+        turn.turnId = match.turn.turnId
+        const state = match.turn.state
+        if (state && state !== 'running') {
+          const replies = await this.collectAssistantReplies(turn.nativeSid, match.itemId, page)
+          return { kind: 'done', turnItemId: match.itemId, turn: match.turn, replies }
+        }
+      }
+      await this.sleepImpl(this.turnPollIntervalMs)
+    }
+    return { kind: 'stopped' }
+  }
+
+  private async findSubmissionInOlderPages(
+    sessionId: string,
+    operationId: string,
+    tailPage: HistoryPage
+  ): Promise<{ submission?: SubmissionRow; turn?: TurnMatch }> {
+    let page = tailPage
+    for (let index = 0; index < this.maxHistoryPages && page.hasOlder; index += 1) {
+      const cursor = page.window?.oldest ?? page.window?.nextCursor
+      if (!cursor) break
+      try {
+        page = await this.runtime.getHistory(sessionId, { direction: 'before', cursor, limit: 60 })
+      } catch {
+        break
+      }
+      const submission = findSubmission(page, operationId)
+      if (submission) {
+        const turn = submission.providerItemId ? findTurnItem(page, submission.providerItemId) : undefined
+        return { submission, ...(turn ? { turn } : {}) }
+      }
+    }
+    return {}
+  }
+
+  private async collectAssistantReplies(
+    sessionId: string,
+    turnItemId: string,
+    tailPage: HistoryPage
+  ): Promise<Array<{ itemId: string; text: string; fileTags: string[] }>> {
+    const seen = new Set<string>()
+    const candidates: Array<{ item: JournalItem; sequence: number }> = []
+    const collect = (page: HistoryPage): void => {
+      for (const item of page.items) {
+        if (item.turnScope?.kind !== 'turn' || item.turnScope.turnItemId !== turnItemId) continue
+        const body = item.body ?? {}
+        if (body.kind !== 'message' || body.role !== 'assistant') continue
+        if (seen.has(item.itemId)) continue
+        seen.add(item.itemId)
+        candidates.push({ item, sequence: typeof item.sequence === 'number' ? item.sequence : 0 })
+      }
+    }
+    collect(tailPage)
+    if (candidates.length === 0) {
+      let page = tailPage
+      for (let index = 0; index < this.maxHistoryPages && page.hasOlder; index += 1) {
+        const cursor = page.window?.oldest ?? page.window?.nextCursor
+        if (!cursor) break
+        try {
+          page = await this.runtime.getHistory(sessionId, { direction: 'before', cursor, limit: 60 })
+        } catch {
+          break
+        }
+        collect(page)
+      }
+    }
+    candidates.sort((a, b) => a.sequence - b.sequence)
+    const replies: Array<{ itemId: string; text: string; fileTags: string[] }> = []
+    for (const { item } of candidates) {
+      let body = item.body ?? {}
+      if (item.shortened) {
+        try {
+          const full = await this.runtime.getItem(sessionId, item.itemId)
+          if (full?.body && full.body.kind === 'message' && full.body.role === 'assistant') {
+            body = full.body
+          }
+        } catch (error) {
+          this.log('warn', `shortened item fetch failed: ${formatRuntimeError(error)}`)
+        }
+      }
+      const rawText = extractMessageText(body)
+      if (!rawText) continue
+      const parts = extractAssistantText(rawText)
+      if (parts.noReply) continue
+      let finalText = parts.text
+      if (parts.fileTags.length > 0) {
+        const names = parts.fileTags.map((tag) => basenameOfPath(tag)).join('、')
+        finalText = `${finalText ? `${finalText}\n\n` : ''}⚠️ 当前版本暂不支持发送附件：${names}（附件发送将在后续版本提供）。`
+      }
+      if (!finalText) continue
+      replies.push({ itemId: item.itemId, text: finalText, fileTags: parts.fileTags })
+    }
+    return replies
+  }
+
+  private recordDelivered(itemIds: string[]): void {
+    const existing = this.state.deliveredItemIds ?? []
+    const merged = [...existing]
+    for (const id of itemIds) if (!merged.includes(id)) merged.push(id)
+    this.state.deliveredItemIds = merged.slice(-200)
+  }
+
+  private async finishTurn(outcome: TurnOutcome): Promise<void> {
+    if (outcome.kind === 'done') {
+      const deliveredIds: string[] = []
+      for (const reply of outcome.replies) {
+        const delivered = await this.sendReply(reply.text)
+        if (delivered) deliveredIds.push(reply.itemId)
+      }
+      if (deliveredIds.length > 0) this.recordDelivered(deliveredIds)
+      const success = outcome.turn.state === 'completed' && outcome.turn.outcome === 'success'
+      if (!success) {
+        const cancelled = outcome.turn.outcome === 'cancellation' || outcome.turn.state === 'interrupted'
+        await this.sendReply(
+          cancelled
+            ? '（本轮已被中断或取消，请在 Orca 中查看详情。）'
+            : '（本轮未成功完成，请在 Orca 中查看详情。）'
+        )
+      }
+      this.pendingTurn = null
+      this.state.pendingTurn = null
+      await this.saveStateSafe()
+      return
+    }
+    if (outcome.kind === 'rejected') {
+      await this.sendReply(`本轮消息被 Orca 拒绝：${outcome.message}`)
+    } else if (outcome.kind === 'timeout') {
+      await this.sendReply('等待 Bot 回复超时（30 分钟）；请发送 /status 查看会话状态。')
+    } else if (outcome.kind === 'unconfirmed') {
+      await this.sendReply('投递结果未确认：在 Home Chat 中找不到本轮记录，请在 Orca 查看。')
+    } else if (outcome.kind === 'error') {
+      await this.sendReply(outcome.message)
+    }
+  }
+
+  // --- /stop ---------------------------------------------------------------
+
+  private async handleStopCommand(): Promise<void> {
+    const clearedLocal = this.clearQueue()
+    const localNote = clearedLocal > 0 ? `（已清空 ${clearedLocal} 条待发微信消息）` : ''
+    const turn = this.activeTurn
+    if (turn) {
+      turn.cancelRequested = true
+      if (turn.phase === 'sending') {
+        const submitted = await turn.sendSettled
+        if (!submitted || this.stopped) {
+          if (!this.stopped) await this.sendReply(`已请求停止本轮微信消息。${localNote}`)
+          return
+        }
+        // The send completed while /stop was waiting: fall through to cancel/withdraw it now.
+      }
+      const outcome = await this.cancelActiveTurn(turn)
+      await this.sendReply(`${outcome.message}${localNote}`)
+      return
+    }
+    // No WeChat-originated turn is active: inspect read-only and never cancel desktop turns.
+    try {
+      const ctx = await this.loadSelectedSessionContext()
+      const page = await this.runtime.getHistory(ctx.nativeSid, { direction: 'tail', limit: 1 })
+      this.updateActivity(page)
+      if (page.working || page.queuedMessages.length > 0 || page.actionablePromptIds.length > 0) {
+        await this.sendReply(`当前任务由桌面发起（或不是微信本轮提交），不在微信中断；请在电脑上停止。${localNote}`)
+        return
+      }
+    } catch (error) {
+      if (!(error instanceof BridgeUserError) || error.kind !== 'no_bot') {
+        this.log('warn', `stop check failed: ${formatBridgeError(error)}`)
+      }
+    }
+    await this.sendReply(`当前没有正在执行的微信任务。${localNote}`)
+  }
+
+  private cancelActiveTurn(turn: ActiveTurn): Promise<StopOutcome> {
+    if (turn.cancelPromise) return turn.cancelPromise
+    const promise = this.performCancelActiveTurn(turn).catch(
+      (error): StopOutcome => ({ kind: 'failed', message: `未能停止：${formatRuntimeError(error)}` })
+    )
+    turn.cancelPromise = promise
+    return promise
+  }
+
+  private async performCancelActiveTurn(turn: ActiveTurn): Promise<StopOutcome> {
+    let page: HistoryPage
+    try {
+      page = await this.runtime.getHistory(turn.nativeSid, { direction: 'tail', limit: 60 })
+    } catch (error) {
+      return { kind: 'failed', message: `未能读取 Home Chat 状态：${formatRuntimeError(error)}` }
+    }
+    this.updateActivity(page)
+    const submission = findSubmission(page, turn.operationId)
+    if (submission && submission.dispatchState === 'rejected') {
+      return { kind: 'not_running', message: '本轮未被接受，无需停止。' }
+    }
+    let match: TurnMatch | undefined
+    if (submission && submission.providerItemId) {
+      match = findTurnItem(page, submission.providerItemId)
+    }
+    if (match && match.turn.state === 'running') {
+      const turnId = match.turn.turnId
+      if (!turnId) return { kind: 'failed', message: '未能停止：Orca 未返回 turnId。' }
+      const result = await this.cancelTurnWithFence(turn.nativeSid, turnId)
+      if (result.cancelled && (result.turnId === undefined || result.turnId === turnId)) {
+        return { kind: 'cancelled', message: '已停止本轮微信任务。' }
+      }
+      return { kind: 'failed', message: '未能停止：Orca 未确认取消本轮。' }
+    }
+    if (match && match.turn.state && match.turn.state !== 'running') {
+      return { kind: 'already_done', message: '本轮已结束，无需停止。' }
+    }
+    const queued = isQueuedInPage(page, turn.operationId)
+    if (queued || (submission && submission.dispatchState !== 'rejected' && !submission.providerItemId)) {
+      const result = await this.deleteQueuedWithFence(turn.nativeSid, turn.operationId)
+      if (result.deleted || result.disposition === 'withdrawn') {
+        return { kind: 'withdrawn', message: '已撤回排队中的微信消息。' }
+      }
+      return { kind: 'failed', message: `未能撤回排队消息（${result.disposition ?? '未知状态'}）。` }
+    }
+    if (!submission && !queued) {
+      return { kind: 'not_found', message: '未找到本轮的提交记录，未执行取消。' }
+    }
+    return { kind: 'not_running', message: '本轮不在运行状态，无需停止。' }
+  }
+
+  private async cancelTurnWithFence(sessionId: string, turnId: string): Promise<CancelResult> {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const page = await this.runtime.getHistory(sessionId, { direction: 'tail', limit: 1 })
+      if (!Number.isInteger(page.fence) || page.fence <= 0) {
+        throw new BridgeUserError('fence', '无法确认 Orca 会话的运行版本（fence）。')
+      }
+      try {
+        return await this.runtime.cancelTurn({
+          sessionId,
+          fence: page.fence,
+          turnId,
+          operationId: createOperationId()
+        })
+      } catch (error) {
+        if (isFenceStaleError(error) && attempt === 0) continue
+        throw error
+      }
+    }
+    throw new BridgeUserError('fence', '无法确认 Orca 会话的运行版本（fence）。')
+  }
+
+  private async deleteQueuedWithFence(sessionId: string, messageId: string): Promise<QueuedDeleteResult> {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const page = await this.runtime.getHistory(sessionId, { direction: 'tail', limit: 1 })
+      if (!Number.isInteger(page.fence) || page.fence <= 0) {
+        throw new BridgeUserError('fence', '无法确认 Orca 会话的运行版本（fence）。')
+      }
+      try {
+        return await this.runtime.deleteQueuedMessage({
+          sessionId,
+          fence: page.fence,
+          messageId,
+          operationId: createOperationId()
+        })
+      } catch (error) {
+        if (isFenceStaleError(error) && attempt === 0) continue
+        throw error
+      }
+    }
+    throw new BridgeUserError('fence', '无法确认 Orca 会话的运行版本（fence）。')
+  }
+
+  // --- startup recovery & public actions -----------------------------------
+
+  private async recoverPendingTurnOnStart(): Promise<void> {
+    const pending = this.pendingTurn
+    if (!pending) return
+    this.log('info', `pending turn from a previous run found (age ${Math.max(0, this.now() - pending.queuedAt)} ms)`)
+    let detail = ''
+    try {
+      const page = await this.runtime.getHistory(pending.nativeSid, { direction: 'tail', limit: 60 })
+      const submission = findSubmission(page, pending.operationId)
+      const match = submission?.providerItemId ? findTurnItem(page, submission.providerItemId) : undefined
+      if (match) {
+        detail = `（Orca 记录：本轮${match.turn.state === 'completed' ? '已完成' : `状态为 ${match.turn.state ?? '未知'}`}）`
+      } else if (submission?.dispatchState === 'rejected') {
+        detail = '（Orca 拒绝了本轮提交）'
+      }
+    } catch (error) {
+      this.log('warn', `pending turn check failed: ${formatRuntimeError(error)}`)
+    }
+    this.pendingTurn = null
+    this.state.pendingTurn = null
+    await this.saveStateSafe()
+    if (this.state.ownerUserId) {
+      await this.sendReply(`上一轮微信消息的投递结果未确认，未自动重发；请在 Orca 的 Home Chat 查看${detail}。`)
+    }
+    this.emitSnapshot()
+  }
+
+  async refresh(): Promise<BridgeSnapshotV2> {
+    await this.refreshRuntimeInfo()
+    this.emitSnapshot()
+    return this.getSnapshot()
+  }
+
+  async sendToOwner(text: string): Promise<BridgeActionResult> {
+    const body = (text ?? '').trim()
+    if (!body) return { ok: false, kind: 'send-empty', message: '消息不能为空。' }
+    if (this.loginState !== 'logged_in' || !this.ilink.configuredToken || !this.state.ownerUserId) {
+      return { ok: false, kind: 'send-not-logged-in', message: '微信尚未登录，无法发送。' }
+    }
+    this.busyAction = 'send'
+    this.emitSnapshot()
+    try {
+      const ids = await this.ilink.sendText(this.state.ownerUserId, body)
+      return { ok: true, kind: 'send-ok', message: `已发送到微信（${ids.length} 条消息）。` }
+    } catch (error) {
+      if (error instanceof ILinkError && error.code === 'session_expired') await this.markSessionExpired()
+      return { ok: false, kind: 'send-failed', message: `发送到微信失败：${formatBridgeError(error)}` }
+    } finally {
+      this.busyAction = null
+      this.emitSnapshot()
+    }
+  }
+
+  async selectBot(botId: string): Promise<BridgeActionResult> {
+    const id = (botId ?? '').trim()
+    if (!id) return { ok: false, kind: 'missing', message: '缺少 Bot id。' }
+    try {
+      return await this.selectBotByToken(id)
+    } catch (error) {
+      return actionError(error)
+    }
+  }
+
+  async setModel(modelId: string, effort?: string): Promise<BridgeActionResult> {
+    const token = (modelId ?? '').trim()
+    if (!token) return { ok: false, kind: 'missing', message: '缺少模型 id。' }
+    const effortValue = effort === undefined || effort.trim() === '' ? undefined : effort.trim()
+    try {
+      const ctx = await this.loadSelectedSessionContext()
+      const options = await this.runtime.getOptions(ctx.nativeSid)
+      this.applyOptionsSnapshot(options)
+      const model = this.resolveModelToken(options, token)
+      if (!model) return { ok: false, kind: 'missing', message: `未找到模型「${token}」。` }
+      return await this.applyModelChange(ctx, options, model, effortValue)
+    } catch (error) {
+      return actionError(error)
+    }
+  }
+}

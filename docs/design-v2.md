@@ -909,6 +909,14 @@ export interface BridgeSnapshotV2 {
 - 面板：先落最小登录区（二维码 + 状态）与 Bot 选择（v3 再统一精修）；或临时用面板最小 UI 支撑真机测试。
 - 验收：假 iLink 服务下单测全绿；真机扫码、收文本、发文本、桌面 Home Chat 双向可见；旧桥停用窗口内完成首次真机验证。
 
+> **v1 实施备注（代码已落地于 `src/bridge/`，仅模块 + 单测；`worker.ts` 接线与面板最小登录 UI 留待后续提交）**
+> - 提前实现：`/model`（含 `/models`、`/m`）、`/effort`、`/clear`、`/compact [说明]` 已在 v1 的 coordinator 中实现并覆盖单测（原计划在 v2）。`send` / `setOption` / `conversationCommand` / `cancel` / `queuedMessageDelete` 的 envelope 与 fingerprint 字段已对照本机 Orca 1.4.316 源码核对（`send` 的 fields 为 `{body, delivery}`，`conversationCommand` 为 `{command}` + 可选 `instructions`/`delivery`）。
+> - 回复侧 `[WX_FILE:<path>]`：v1 不发送文件；标签从文本移除，文件名以「⚠️ 当前版本暂不支持发送附件：<names>（附件发送将在后续版本提供）。」附在回复末尾（原 §6.3 的「先发文件」推迟到 v2 与媒体一起实现）。
+> - 入站媒体：v1 不下载、不进入 Home Chat；仅回复「暂不支持接收图片 / 文件 / 视频 / 语音媒体（当前版本仅支持文本与语音转文字）。」。语音仍读取 `voice_item.text` 作为 `[微信语音转文字]:` 文本。
+> - 崩溃恢复采用 §6.4 允许的简版：启动时只读核对 `pendingTurn` 对应 submission / turn 状态，随后清除 pending 并向主人发一条「投递结果未确认，未自动重发」提示；不补发、不重放。
+> - `state.json` 在 §7.1 基础上额外持久化 `pendingTurn` 与 `deliveredItemIds`（见 §6.4）；v1 未使用 `login-qr.png` 与 `.poll.lock`（二维码内容只保存在内存与登录期快照里）。
+> - 测试：假 iLink HTTP 服务 + 假 Orca runtime（依赖注入）下 `src/bridge/*.test.ts` 全绿，未触网、未做真机写操作。
+
 ### v2 — 模型切换 + 文件 / 媒体收发
 
 - 模型：`/model`、`/effort`、面板 `setModel`；`agentSession.setOption` + 回读校验；可选「设为 Bot 默认」（`bots.update setupEdit`）。

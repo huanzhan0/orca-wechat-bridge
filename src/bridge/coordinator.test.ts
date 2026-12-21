@@ -1,0 +1,1586 @@
+import { assert, test } from 'orca/testing'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import {
+  BridgeCoordinator,
+  composeInboundText,
+  parseBotArgs,
+  parseCommand,
+  parseModelArgs
+} from './coordinator'
+import type { BridgeCoordinatorOptions, BridgeLogEntry, BridgeSnapshotV2 } from './coordinator'
+import { WeixinILinkClient } from './ilink'
+import {
+  OrcaRuntime,
+  cancelFingerprintFields,
+  conversationCommandFingerprintFields,
+  payloadFingerprint,
+  sendFingerprintFields,
+  setOptionFingerprintFields
+} from './orca-runtime'
+import type { UserMessageBody } from './orca-runtime'
+import { BridgeStateStore } from './state'
+import type { BridgeStateFile } from './state'
+import { FakeHttpServer, FakeOrcaRpc, defaultOptions, delay, waitFor } from './test-utils'
+import type { FakeResponse } from './test-utils'
+
+const OWNER = 'owner-secret-99887766'
+const ACCOUNT = 'bot-account-123456@im.bot'
+const TOKEN = 'secret-token-abcdef0123456789'
+const BOT_ID = 'bot-1111-2222-3333'
+const OTHER_BOT_ID = 'bot-3333-4444-5555'
+const HOME_CHAT_ID = 'chat-home-aaaaaaaa-bbbb'
+const OTHER_HOME_CHAT = 'chat-english-cccccccc-dddd'
+const NATIVE_SID = 'native-home-1111-2222'
+const OTHER_NATIVE_SID = 'native-english-3333-4444'
+
+function fastSleep(ms: number): Promise<void> {
+  return delay(Math.min(Math.max(ms, 0), 4))
+}
+
+function messageText(msg: Record<string, unknown>): string {
+  const items = Array.isArray(msg.item_list) ? msg.item_list : []
+  return items
+    .map((item) => {
+      const record = item as Record<string, unknown>
+      const textItem = record.text_item as Record<string, unknown> | undefined
+      return typeof textItem?.text === 'string' ? textItem.text : ''
+    })
+    .join('')
+}
+
+interface HarnessOptions {
+  seed?: boolean
+  statePatch?: Partial<BridgeStateFile>
+  skipStart?: boolean
+}
+
+interface Harness {
+  dir: string
+  server: FakeHttpServer
+  fake: FakeOrcaRpc
+  store: BridgeStateStore
+  client: WeixinILinkClient
+  coordinator: BridgeCoordinator
+  snapshots: BridgeSnapshotV2[]
+  logs: BridgeLogEntry[]
+  sentMessages: Array<Record<string, unknown>>
+  getUpdatesBodies: Array<Record<string, unknown>>
+  typingRequests: Array<Record<string, unknown>>
+  typingStatuses: Array<Record<string, unknown>>
+  setQrStatuses(statuses: Array<Record<string, unknown>>): void
+  getQrFetches(): number
+  setSendBehavior(fn: ((msg: Record<string, unknown>, index: number) => FakeResponse | undefined) | undefined): void
+  setUpdatesBehavior(fn: ((body: Record<string, unknown>, index: number) => FakeResponse | Promise<FakeResponse | undefined> | undefined) | undefined): void
+  pushRaw(message: Record<string, unknown>): void
+  pushInbound(text: string, overrides?: Record<string, unknown>): Record<string, unknown>
+  sentTexts(): string[]
+  waitForReply(substring: string, fromIndex?: number): Promise<string>
+  seedLoggedIn(): Promise<void>
+  start(): Promise<void>
+  close(): Promise<void>
+  options?: BridgeCoordinatorOptions
+}
+
+function sendCalls(h: Harness): Array<{ method: string; params: Record<string, unknown> }> {
+  return h.fake.calls.filter((call) => call.method === 'agentSession.send')
+}
+
+function callsOf(h: Harness, method: string): Array<{ method: string; params: Record<string, unknown> }> {
+  return h.fake.calls.filter((call) => call.method === method)
+}
+
+function envelopeOf(call: { params: Record<string, unknown> }): Record<string, unknown> {
+  return call.params.envelope as Record<string, unknown>
+}
+
+async function waitPendingCleared(h: Harness): Promise<void> {
+  try {
+    await waitFor(async () => ((await h.store.loadState()).pendingTurn ?? null) === null, {
+      label: 'pendingTurn cleared',
+      timeoutMs: 3000
+    })
+  } catch (error) {
+    const pending = (await h.store.loadState()).pendingTurn ?? null
+    const tail = h.logs.slice(-10).map((entry) => `${entry.level}:${entry.message}`).join(' | ')
+    throw new Error(`${(error as Error).message} pending=${JSON.stringify(pending)} logs=${tail}`)
+  }
+}
+
+async function createHarness(options: HarnessOptions = {}): Promise<Harness> {
+  const dir = await mkdtemp(join(tmpdir(), 'orca-coord-test-'))
+  const pendingUpdates: Record<string, unknown>[] = []
+  const waiters = new Set<() => void>()
+  let currentBuf = ''
+  let cursorSeq = 0
+  let baseUrl = ''
+  let qrFetches = 0
+  let qrStatuses: Array<Record<string, unknown>> = []
+  let qrStatusIndex = 0
+  let sendBehavior:
+    | ((msg: Record<string, unknown>, index: number) => FakeResponse | undefined)
+    | undefined
+  let updatesBehavior:
+    | ((body: Record<string, unknown>, index: number) => FakeResponse | Promise<FakeResponse | undefined> | undefined)
+    | undefined
+
+  const sentMessages: Array<Record<string, unknown>> = []
+  const getUpdatesBodies: Array<Record<string, unknown>> = []
+  const typingRequests: Array<Record<string, unknown>> = []
+  const typingStatuses: Array<Record<string, unknown>> = []
+
+  const server = await FakeHttpServer.start(async (req, res) => {
+    if (req.method === 'GET' && req.path === '/ilink/bot/get_bot_qrcode') {
+      qrFetches += 1
+      return { body: { qrcode: `qr-${qrFetches}`, qrcode_img_content: `qr-content-${qrFetches}` } }
+    }
+    if (req.method === 'GET' && req.path === '/ilink/bot/get_qrcode_status') {
+      const entry =
+        qrStatuses.length > 0 ? qrStatuses[Math.min(qrStatusIndex, qrStatuses.length - 1)] : { status: 'wait' }
+      qrStatusIndex += 1
+      if (entry.status === 'confirmed') {
+        return {
+          body: {
+            ilink_bot_id: ACCOUNT,
+            bot_token: TOKEN,
+            baseurl: baseUrl,
+            ilink_user_id: OWNER,
+            ...entry
+          }
+        }
+      }
+      return { body: entry }
+    }
+    if (req.method === 'POST' && req.path === '/ilink/bot/getupdates') {
+      const body = req.body ?? {}
+      getUpdatesBodies.push(body)
+      if (updatesBehavior) {
+        const handled = await updatesBehavior(body, getUpdatesBodies.length)
+        if (handled) return handled
+      }
+      return await new Promise<FakeResponse>((resolve) => {
+        let done = false
+        const cleanup = (): void => {
+          clearTimeout(timer)
+          waiters.delete(waiter)
+        }
+        const waiter = (): void => {
+          if (done) return
+          if (pendingUpdates.length > 0) {
+            done = true
+            cleanup()
+            resolve({
+              body: {
+                ret: 0,
+                errcode: 0,
+                msgs: pendingUpdates.splice(0, pendingUpdates.length),
+                get_updates_buf: currentBuf
+              }
+            })
+          }
+        }
+        const timer = setTimeout(() => {
+          if (done) return
+          done = true
+          cleanup()
+          resolve({ body: { ret: 0, errcode: 0, msgs: [], get_updates_buf: currentBuf } })
+        }, 20)
+        // An aborted long poll must stop waiting for messages: otherwise a later pushInbound
+        // can be consumed by a dead waiter and never reach the active poll loop.
+        res.on('close', () => {
+          if (done) return
+          done = true
+          cleanup()
+          resolve({ body: { ret: 0, errcode: 0, msgs: [], get_updates_buf: currentBuf } })
+        })
+        waiters.add(waiter)
+        waiter()
+      })
+    }
+    if (req.method === 'POST' && req.path === '/ilink/bot/sendmessage') {
+      const msg = (req.body?.msg ?? {}) as Record<string, unknown>
+      sentMessages.push(msg)
+      const custom = sendBehavior?.(msg, sentMessages.length)
+      if (custom) return custom
+      return { body: { ret: 0, errcode: 0, message_id: `srv-${sentMessages.length}` } }
+    }
+    if (req.method === 'POST' && req.path === '/ilink/bot/getconfig') {
+      typingRequests.push(req.body ?? {})
+      return { body: { ret: 0, errcode: 0, typing_ticket: 'ticket-1' } }
+    }
+    if (req.method === 'POST' && req.path === '/ilink/bot/sendtyping') {
+      typingStatuses.push(req.body ?? {})
+      return { body: { ret: 0, errcode: 0 } }
+    }
+    return { status: 404, body: {} }
+  })
+  baseUrl = server.baseUrl
+
+  const fake = new FakeOrcaRpc()
+  fake.bots = [
+    { id: BOT_ID, name: '管家', agent: 'claude', paused: false, chats: { count: 1, home: true } },
+    { id: OTHER_BOT_ID, name: '英语老师', agent: 'antigravity', paused: false, chats: { count: 1, home: true } },
+    { id: 'bot-remote', name: '情报官', agent: 'claude', server: { name: 'tencent-122', on: true } }
+  ]
+  fake.chats.set(BOT_ID, [{ id: HOME_CHAT_ID, title: 'Home', home: true, homeOf: 'owner', closed: false, self: false }])
+  fake.chats.set(OTHER_BOT_ID, [
+    { id: OTHER_HOME_CHAT, title: 'English Home', home: true, homeOf: 'owner', closed: false, self: false }
+  ])
+  fake.nativeSidByChat.set(HOME_CHAT_ID, NATIVE_SID)
+  fake.nativeSidByChat.set(OTHER_HOME_CHAT, OTHER_NATIVE_SID)
+  fake.options.set(NATIVE_SID, defaultOptions())
+  fake.options.set(OTHER_NATIVE_SID, defaultOptions({ current: { model: 'model-b', effort: 'low' } }))
+
+  const store = new BridgeStateStore({ dir, secure: false })
+  const client = new WeixinILinkClient({
+    baseUrl: server.baseUrl,
+    validateBaseUrl: (value) => value,
+    sendChunkDelayMs: 1,
+    sendChunkRetries: 2,
+    sendChunkRetryDelayMs: 1,
+    rateLimitCooldownMs: 0,
+    rateLimitRetryBaseMs: 1,
+    apiTimeoutMs: 2000,
+    configTimeoutMs: 1000,
+    longPollTimeoutMs: 40,
+    sleepImpl: fastSleep
+  })
+  const runtime = new OrcaRuntime({
+    callImpl: (method, params) => fake.call(method, params),
+    defaultTimeoutMs: 5000
+  })
+  const snapshots: BridgeSnapshotV2[] = []
+  const logs: BridgeLogEntry[] = []
+  const coordinatorOptions: BridgeCoordinatorOptions = {
+    stateStore: store,
+    runtime,
+    ilink: client,
+    onSnapshot: (snapshot) => snapshots.push(snapshot),
+    onLog: (entry) => logs.push(entry),
+    sleep: fastSleep,
+    login: {
+      pollIntervalMs: 3,
+      timeoutMs: 600,
+      maxRefresh: 1,
+      validateBaseUrl: (value) => value,
+      sleepImpl: fastSleep
+    },
+    debounceTextMs: 50,
+    debounceMediaMs: 60,
+    maxBatchMs: 80,
+    turnPollIntervalMs: 8,
+    turnTimeoutMs: 1500,
+    typingKeepaliveMs: 5000,
+    compactPollIntervalMs: 4,
+    compactWaitTimeoutMs: 120,
+    sendReplayDelayMs: 2,
+    menuTtlMs: 60_000,
+    poll: {
+      retryDelayMs: 3,
+      backoffDelayMs: 6,
+      maxConsecutiveFailures: 3,
+      initialLongPollTimeoutMs: 40,
+      sleepImpl: fastSleep
+    }
+  }
+  const coordinator = new BridgeCoordinator(coordinatorOptions)
+
+  const seedLoggedIn = async (): Promise<void> => {
+    await store.ensure()
+    await store.saveAccount(ACCOUNT, {
+      token: TOKEN,
+      base_url: server.baseUrl,
+      user_id: OWNER,
+      saved_at: '2026-12-21T04:00:00Z'
+    })
+    const state: BridgeStateFile = {
+      version: 1,
+      accountId: ACCOUNT,
+      ownerUserId: OWNER,
+      baseUrl: server.baseUrl,
+      cdnBaseUrl: 'https://novac2c.cdn.weixin.qq.com/c2c',
+      loginState: 'logged_in',
+      lastLoginAt: '2026-12-21T04:00:00Z',
+      selectedBot: { id: BOT_ID, name: '管家' },
+      homeChat: { chatId: HOME_CHAT_ID, title: 'Home', nativeSid: NATIVE_SID, resolvedAt: 1 },
+      ...(options.statePatch ?? {})
+    }
+    await store.saveState(state)
+  }
+
+  const pushRaw = (message: Record<string, unknown>): void => {
+    cursorSeq += 1
+    currentBuf = `cursor-${cursorSeq}`
+    pendingUpdates.push(message)
+    for (const waiter of [...waiters]) waiter()
+  }
+  let inboundSeq = 0
+  const pushInbound = (text: string, overrides: Record<string, unknown> = {}): Record<string, unknown> => {
+    inboundSeq += 1
+    const message: Record<string, unknown> = {
+      from_user_id: OWNER,
+      to_user_id: ACCOUNT,
+      message_id: `msg-${inboundSeq}`,
+      msg_type: 1,
+      context_token: 'ctx-1',
+      item_list: [{ type: 1, text_item: { text } }],
+      ...overrides
+    }
+    pushRaw(message)
+    return message
+  }
+  const sentTexts = (): string[] => sentMessages.map(messageText)
+  const h: Harness = {
+    dir,
+    server,
+    fake,
+    store,
+    client,
+    coordinator,
+    snapshots,
+    logs,
+    sentMessages,
+    getUpdatesBodies,
+    typingRequests,
+    typingStatuses,
+    setQrStatuses: (statuses) => {
+      qrStatuses = statuses
+      qrStatusIndex = 0
+    },
+    getQrFetches: () => qrFetches,
+    setSendBehavior: (fn) => {
+      sendBehavior = fn
+    },
+    setUpdatesBehavior: (fn) => {
+      updatesBehavior = fn
+    },
+    pushRaw,
+    pushInbound,
+    sentTexts,
+    waitForReply: (substring, fromIndex = 0) =>
+      waitFor(
+        () => sentTexts().slice(fromIndex).find((text) => text.includes(substring)),
+        { label: `reply containing ${substring}`, timeoutMs: 3000 }
+      ),
+    seedLoggedIn,
+    start: async () => {
+      await coordinator.start()
+      await waitFor(() => getUpdatesBodies.length >= 1 || coordinator.getSnapshot().login.state !== 'logged_in', {
+        label: 'poll loop started',
+        timeoutMs: 2000
+      })
+    },
+    close: async () => {
+      try {
+        await coordinator.stop()
+      } catch {
+        // ignore
+      }
+      await server.close()
+      await rm(dir, { recursive: true, force: true })
+    }
+  }
+  if (options.seed !== false) await seedLoggedIn()
+  return h
+}
+
+async function withHarness(run: (h: Harness) => Promise<void>, options: HarnessOptions = {}): Promise<void> {
+  const h = await createHarness(options)
+  try {
+    if (options.skipStart !== true) await h.start()
+    await run(h)
+  } finally {
+    await h.close()
+  }
+}
+
+async function completeLatestTurn(h: Harness, texts: Array<string | { text: string; shortened?: boolean; itemId?: string }> = [], opts: { state?: string; outcome?: string } = {}): Promise<void> {
+  h.fake.completeTurn(NATIVE_SID, texts, opts)
+}
+
+// ---------------------------------------------------------------------------
+// Pure parsing helpers
+// ---------------------------------------------------------------------------
+
+test('command, bot-argument and model-argument parsers', () => {
+  assert.deepEqual(parseCommand(' /BOT  2 Hello '), { name: 'bot', args: '2 Hello' })
+  assert.deepEqual(parseCommand('/model'), { name: 'model', args: '' })
+  assert.deepEqual(parseCommand('/m 2 high'), { name: 'm', args: '2 high' })
+  assert.deepEqual(parseCommand('/stop'), { name: 'stop', args: '' })
+  assert.equal(parseCommand('hello /bot'), null)
+  assert.equal(parseCommand('/'), null)
+
+  assert.deepEqual(parseBotArgs('2 你好'), { token: '2', remainder: '你好' })
+  assert.deepEqual(parseBotArgs('"工作 助手" 你好 世界'), { token: '工作 助手', remainder: '你好 世界' })
+  assert.deepEqual(parseBotArgs('英语老师'), { token: '英语老师', remainder: '' })
+  assert.deepEqual(parseBotArgs('   '), { token: '', remainder: '' })
+  assert.deepEqual(parseBotArgs('"unterminated 你好'), { token: '"unterminated', remainder: '你好' })
+
+  assert.deepEqual(parseModelArgs('2 high'), { token: '2', effort: 'high' })
+  assert.deepEqual(parseModelArgs('model-b'), { token: 'model-b' })
+  assert.deepEqual(parseModelArgs('   '), { token: '' })
+
+  const text = composeInboundText(['第一句', '第二句'])
+  assert.ok(text.startsWith('[微信·主人] 第一句\n\n第二句\n'))
+  assert.ok(text.includes('（来自微信'))
+  assert.ok(text.includes('[WX_FILE:绝对路径]'))
+})
+
+// ---------------------------------------------------------------------------
+// Login flow
+// ---------------------------------------------------------------------------
+
+test('QR login persists credentials, masks the snapshot and starts polling', async () => {
+  await withHarness(
+    async (h) => {
+      const initial = h.coordinator.getSnapshot()
+      assert.equal(initial.login.state, 'logged_out')
+      assert.equal(initial.runtime.ok, true)
+      assert.deepEqual(
+        initial.bots.map((bot) => bot.name),
+        ['管家', '英语老师']
+      )
+      assert.equal(initial.selectedBot, undefined)
+
+      h.setQrStatuses([{ status: 'wait' }, { status: 'scaned' }, { status: 'confirmed' }])
+      h.coordinator.startLogin()
+      await waitFor(() => h.snapshots.find((snapshot) => snapshot.login.state === 'logged_in'), {
+        label: 'logged in snapshot'
+      })
+      const qrWait = h.snapshots.find((snapshot) => snapshot.login.state === 'qr_wait')
+      assert.ok(qrWait)
+      assert.equal(qrWait.login.qr?.content, 'qr-content-1')
+      assert.equal(qrWait.login.qr?.refreshCount, 0)
+      assert.equal(qrWait.login.qr?.maxRefresh, 1)
+      const scanned = h.snapshots.find((snapshot) => snapshot.login.state === 'qr_scanned')
+      assert.ok(scanned)
+      assert.equal(scanned.login.qr?.content, 'qr-content-1')
+
+      const loggedIn = h.coordinator.getSnapshot()
+      assert.equal(loggedIn.login.state, 'logged_in')
+      assert.equal(loggedIn.login.qr, undefined)
+      assert.equal(loggedIn.login.accountMasked, 'bot-…@im.bot')
+      assert.equal(loggedIn.login.ownerMasked, '…7766')
+      assert.ok(loggedIn.login.loggedInAt)
+      assert.match(String(loggedIn.login.loggedInAt), /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/)
+      assert.equal(h.getQrFetches(), 1)
+
+      const account = await h.store.loadAccount(ACCOUNT)
+      assert.ok(account)
+      assert.equal(account.token, TOKEN)
+      assert.equal(account.base_url, h.server.baseUrl)
+      assert.equal(account.user_id, OWNER)
+      assert.match(account.saved_at, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/)
+
+      const state = await h.store.loadState()
+      assert.equal(state.loginState, 'logged_in')
+      assert.equal(state.accountId, ACCOUNT)
+      assert.equal(state.ownerUserId, OWNER)
+      const rawState = JSON.stringify(state)
+      assert.ok(!rawState.includes('qr-content'))
+
+      await waitFor(() => h.getUpdatesBodies.length >= 1, { label: 'polling after login' })
+      const pollRequest = h.server.requests.find((req) => req.path === '/ilink/bot/getupdates')
+      assert.ok(pollRequest)
+      assert.equal(pollRequest.headers.authorization, `Bearer ${TOKEN}`)
+
+      // Snapshots never contain the token, the full owner id or the full account id.
+      const allSnapshots = JSON.stringify(h.snapshots)
+      assert.ok(!allSnapshots.includes(TOKEN))
+      assert.ok(!allSnapshots.includes(OWNER))
+      assert.ok(!allSnapshots.includes(ACCOUNT))
+      // The QR content is only carried while a login flow is in progress.
+      for (const snapshot of h.snapshots) {
+        if (snapshot.login.state === 'logged_in') assert.equal(snapshot.login.qr, undefined)
+        if (
+          snapshot.login.state !== 'qr_wait' &&
+          snapshot.login.state !== 'qr_scanned' &&
+          snapshot.login.state !== 'qr_expired' &&
+          snapshot.login.state !== 'logging_in'
+        ) {
+          assert.equal(snapshot.login.qr, undefined)
+        }
+      }
+      await h.coordinator.stop()
+    },
+    { seed: false }
+  )
+})
+
+test('cancelLogin aborts the QR poll without saving credentials', async () => {
+  await withHarness(
+    async (h) => {
+      h.setQrStatuses([{ status: 'wait' }])
+      h.coordinator.startLogin()
+      await waitFor(() => h.snapshots.find((snapshot) => snapshot.login.state === 'qr_wait' && snapshot.login.qr), {
+        label: 'qr_wait snapshot'
+      })
+      h.coordinator.cancelLogin()
+      const cancelled = h.coordinator.getSnapshot()
+      assert.equal(cancelled.login.state, 'logged_out')
+      assert.equal(cancelled.login.qr, undefined)
+      await delay(20)
+      assert.equal(await h.store.loadAccount(ACCOUNT), null)
+      assert.equal(h.getUpdatesBodies.length, 0)
+      assert.equal(h.coordinator.getSnapshot().login.state, 'logged_out')
+      await h.coordinator.stop()
+    },
+    { seed: false }
+  )
+})
+
+test('QR expiry refreshes up to maxRefresh then reports qr_expired', async () => {
+  await withHarness(
+    async (h) => {
+      h.setQrStatuses([{ status: 'expired' }, { status: 'expired' }])
+      h.coordinator.startLogin()
+      await waitFor(() => h.snapshots.find((snapshot) => snapshot.login.state === 'qr_expired'), {
+        label: 'qr_expired snapshot'
+      })
+      const snapshot = h.coordinator.getSnapshot()
+      assert.equal(snapshot.login.state, 'qr_expired')
+      assert.equal(snapshot.login.qr, undefined)
+      assert.match(String(snapshot.login.error), /过期/)
+      assert.equal(h.getQrFetches(), 2)
+      assert.equal(await h.store.loadAccount(ACCOUNT), null)
+      await h.coordinator.stop()
+    },
+    { seed: false }
+  )
+})
+
+// ---------------------------------------------------------------------------
+// Normal message delivery
+// ---------------------------------------------------------------------------
+
+test('a WeChat DM becomes a prefixed Home Chat message, links its turn and delivers the assistant reply', async () => {
+  await withHarness(async (h) => {
+    h.pushInbound(' 你好 ', { context_token: 'ctx-new' })
+    await waitFor(() => sendCalls(h)[0], { label: 'agentSession.send' })
+    const call = sendCalls(h)[0]
+    assert.equal(call.params.delivery, 'queue-if-active')
+    const body = call.params.body as UserMessageBody
+    assert.deepEqual(body, {
+      kind: 'message',
+      role: 'user',
+      blocks: [{ type: 'text', text: composeInboundText(['你好']) }]
+    })
+    const envelope = envelopeOf(call)
+    assert.equal(envelope.sessionId, NATIVE_SID)
+    assert.match(String(envelope.clientOperationId), /^\d{13}-[0-9a-f]{32}$/)
+    assert.equal(envelope.expectedRuntimeFence, 1)
+    assert.equal(
+      envelope.payloadFingerprint,
+      payloadFingerprint('agentSession.send', NATIVE_SID, sendFingerprintFields(body))
+    )
+
+    // Context token is stored and persisted; typing starts with it.
+    await waitFor(() => h.typingStatuses.some((body) => body.status === 1), { label: 'typing start' })
+    assert.equal(h.typingRequests[0].context_token, 'ctx-new')
+    await waitFor(async () => (await h.store.loadContextTokens(ACCOUNT))[OWNER] === 'ctx-new', {
+      label: 'context token persisted'
+    })
+
+    // pendingTurn is persisted while waiting.
+    const pendingState = await h.store.loadState()
+    assert.equal(pendingState.pendingTurn?.operationId, envelope.clientOperationId)
+    assert.equal(pendingState.pendingTurn?.nativeSid, NATIVE_SID)
+
+    completeLatestTurn(h, ['你好！有什么可以帮你？'])
+    await h.waitForReply('你好！有什么可以帮你？')
+    await waitFor(() => h.typingStatuses.some((body) => body.status === 2), { label: 'typing stop' })
+    assert.equal(h.sentTexts().length, 1)
+    const sent = h.sentMessages[0]
+    assert.equal(sent.to_user_id, OWNER)
+    assert.equal(sent.context_token, 'ctx-new')
+
+    await waitPendingCleared(h)
+    const finalState = await h.store.loadState()
+    assert.equal(finalState.pendingTurn, null)
+    assert.ok((finalState.deliveredItemIds ?? []).length >= 1)
+    await waitFor(async () => (await h.store.loadSyncBuf(ACCOUNT)) === 'cursor-1', { label: 'cursor saved' })
+    const lastPoll = h.getUpdatesBodies[h.getUpdatesBodies.length - 1]
+    assert.equal(lastPoll.get_updates_buf, 'cursor-1')
+    assert.equal(h.coordinator.getSnapshot().activity?.working, false)
+
+    // Logs and snapshots never leak secrets.
+    const logsAndSnapshots = JSON.stringify(h.snapshots) + h.logs.map((entry) => entry.message).join('\n')
+    assert.ok(!logsAndSnapshots.includes(TOKEN))
+    assert.ok(!logsAndSnapshots.includes(OWNER))
+    assert.ok(!logsAndSnapshots.includes(ACCOUNT))
+    assert.ok(!logsAndSnapshots.includes(HOME_CHAT_ID))
+    await h.coordinator.stop()
+  })
+})
+
+test('rapid text messages are debounced into a single Home Chat message', async () => {
+  await withHarness(async (h) => {
+    h.pushInbound('第一句')
+    await delay(4)
+    h.pushInbound('第二句')
+    await waitFor(() => sendCalls(h)[0], { label: 'merged send' })
+    await delay(30)
+    const calls = sendCalls(h)
+    assert.equal(calls.length, 1)
+    const body = calls[0].params.body as UserMessageBody
+    assert.equal(body.blocks[0].text, composeInboundText(['第一句', '第二句']))
+    completeLatestTurn(h, ['收到'])
+    await h.waitForReply('收到')
+    assert.equal(h.sentTexts().length, 1)
+    await h.coordinator.stop()
+  })
+})
+
+test('duplicate message ids, unauthorized senders, groups and empty messages are ignored; voice text is accepted', async () => {
+  await withHarness(async (h) => {
+    h.pushInbound('第一次', { message_id: 'dup-1' })
+    await waitFor(() => sendCalls(h)[0], { label: 'first send' })
+    completeLatestTurn(h, ['r1'])
+    await h.waitForReply('r1')
+    await waitPendingCleared(h)
+
+    h.pushInbound('重复的', { message_id: 'dup-1' })
+    h.pushInbound('陌生人', { from_user_id: 'stranger' })
+    h.pushInbound('群里', { room_id: 'room-1' })
+    h.pushRaw({
+      from_user_id: OWNER,
+      to_user_id: ACCOUNT,
+      message_id: 'empty-1',
+      msg_type: 1,
+      item_list: [{ type: 99 }]
+    })
+    await delay(60)
+    assert.equal(sendCalls(h).length, 1)
+    assert.equal(h.sentTexts().length, 1)
+
+    // Voice-to-text item is delivered as the upstream `[微信语音转文字]:` line.
+    h.pushRaw({
+      from_user_id: OWNER,
+      to_user_id: ACCOUNT,
+      message_id: 'voice-1',
+      msg_type: 1,
+      item_list: [{ type: 3, voice_item: { text: '明天开会' } }]
+    })
+    await waitFor(() => sendCalls(h)[1], { label: 'voice send' })
+    const body = sendCalls(h)[1].params.body as UserMessageBody
+    assert.ok(body.blocks[0].text.includes('[微信语音转文字]: 明天开会'))
+    completeLatestTurn(h, ['好的'])
+    await h.waitForReply('好的')
+    await h.coordinator.stop()
+  })
+})
+
+test('assistant replies: NO_REPLY is suppressed, shortened items are refetched, WX_FILE tags are stripped with a notice, failures deliver a notice', async () => {
+  await withHarness(async (h) => {
+    // 1. NO_REPLY produces no outbound message.
+    h.pushInbound('一')
+    await waitFor(() => sendCalls(h)[0], { label: 'send 1' })
+    completeLatestTurn(h, ['NO_REPLY'])
+    await waitPendingCleared(h)
+    await delay(30)
+    assert.deepEqual(h.sentTexts(), [])
+
+    // 2. Shortened assistant item is completed via agentSession.item.
+    h.fake.hooks.getItem = (sessionId, itemId) => {
+      if (itemId === 'short-1') {
+        return {
+          item: {
+            itemId: 'short-1',
+            body: { kind: 'message', role: 'assistant', blocks: [{ type: 'text', text: '来自 getItem 的完整回复' }] }
+          }
+        }
+      }
+      return undefined
+    }
+    h.pushInbound('二')
+    await waitFor(() => sendCalls(h)[1], { label: 'send 2' })
+    completeLatestTurn(h, [{ text: '被截断的', shortened: true, itemId: 'short-1' }])
+    await h.waitForReply('来自 getItem 的完整回复')
+    const itemCall = callsOf(h, 'agentSession.item')[0]
+    assert.deepEqual(itemCall.params, { sessionId: NATIVE_SID, itemId: 'short-1' })
+    await waitPendingCleared(h)
+
+    // 3. NO_REPLY suffix + WX_FILE tag.
+    h.pushInbound('三')
+    await waitFor(() => sendCalls(h)[2], { label: 'send 3' })
+    completeLatestTurn(h, ['正文内容\n\nNO_REPLY\n[WX_FILE:C:\\tmp\\报告.pdf]'])
+    const tagged = await h.waitForReply('正文内容')
+    assert.ok(tagged.includes('暂不支持发送附件'))
+    assert.ok(tagged.includes('报告.pdf'))
+    assert.ok(!tagged.includes('[WX_FILE'))
+    assert.ok(!tagged.includes('NO_REPLY'))
+    await waitPendingCleared(h)
+
+    // 4. Failure outcome delivers partial text plus a notice.
+    h.pushInbound('四')
+    await waitFor(() => sendCalls(h)[3], { label: 'send 4' })
+    completeLatestTurn(h, ['部分回复'], { state: 'completed', outcome: 'failure' })
+    await h.waitForReply('部分回复')
+    await h.waitForReply('未成功完成')
+    await waitPendingCleared(h)
+
+    // 5. Interrupted/cancelled outcome with no text only sends the notice.
+    h.pushInbound('五')
+    await waitFor(() => sendCalls(h)[4], { label: 'send 5' })
+    completeLatestTurn(h, [], { state: 'interrupted', outcome: 'cancellation' })
+    await h.waitForReply('中断或取消')
+    await waitPendingCleared(h)
+    await h.coordinator.stop()
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Bot / Home Chat selection and concurrency guards
+// ---------------------------------------------------------------------------
+
+test('messages prompt for /bot when no bot is selected or the selected bot vanished', async () => {
+  await withHarness(
+    async (h) => {
+      h.pushInbound('你好')
+      await h.waitForReply('还没有选择 Bot')
+      await delay(30)
+      assert.equal(sendCalls(h).length, 0)
+      await h.coordinator.stop()
+    },
+    { statePatch: { selectedBot: undefined, homeChat: undefined } }
+  )
+
+  await withHarness(async (h) => {
+    h.pushInbound('你好')
+    await h.waitForReply('所选 Bot 不在本机')
+    await delay(30)
+    assert.equal(sendCalls(h).length, 0)
+    await h.coordinator.stop()
+  }, { statePatch: { selectedBot: { id: 'ghost-bot', name: 'Ghost' }, homeChat: undefined } })
+})
+
+test('a closed Home Chat is reopened with bots.chats.open (never a new chat)', async () => {
+  await withHarness(
+    async (h) => {
+      if (!h.fake.chats.get(BOT_ID)) throw new Error('missing chats')
+      const chats = h.fake.chats.get(BOT_ID) ?? []
+      chats[0].closed = true
+      h.pushInbound('打开会话')
+      await waitFor(() => h.fake.calls.find((call) => call.method === 'bots.chats.open'), { label: 'open chat' })
+      const openCall = h.fake.calls.find((call) => call.method === 'bots.chats.open')
+      assert.deepEqual(openCall?.params, { bot: '管家', chatId: HOME_CHAT_ID })
+      await waitFor(() => sendCalls(h)[0], { label: 'send after reopen' })
+      const openIndex = h.fake.calls.findIndex((call) => call.method === 'bots.chats.open')
+      const sendIndex = h.fake.calls.findIndex((call) => call.method === 'agentSession.send')
+      assert.ok(openIndex >= 0 && sendIndex > openIndex)
+      completeLatestTurn(h, ['已打开并回复'])
+      await h.waitForReply('已打开并回复')
+      assert.equal(chats[0].closed, false)
+      await h.coordinator.stop()
+    }
+  )
+
+  await withHarness(async (h) => {
+    h.fake.openChatError = 'chat is closed by host'
+    const chats = h.fake.chats.get(BOT_ID) ?? []
+    chats[0].closed = true
+    h.pushInbound('打不开')
+    await h.waitForReply('Home Chat 处于关闭状态')
+    await delay(20)
+    assert.equal(sendCalls(h).length, 0)
+    await h.coordinator.stop()
+  }, {})
+})
+
+test('queued behind a desktop turn: a queued notice is sent, then only the WeChat turn reply is delivered', async () => {
+  await withHarness(async (h) => {
+    h.fake.startDesktopTurn(NATIVE_SID)
+    h.pushInbound('排队消息')
+    await h.waitForReply('正在执行桌面任务，你的消息已排队')
+    await waitFor(() => sendCalls(h)[0], { label: 'queued send' })
+    const opId = String(envelopeOf(sendCalls(h)[0]).clientOperationId)
+    await waitFor(() => h.fake.historyFor(NATIVE_SID).queuedMessages.some((row) => row.messageId === opId), {
+      label: 'operation queued in Orca'
+    })
+    // Desktop turn finishes; the queued WeChat operation is still queued.
+    h.fake.completeTurn(NATIVE_SID, ['桌面回复'])
+    await delay(40)
+    assert.ok(!h.sentTexts().some((text) => text.includes('桌面回复')))
+    assert.equal((await h.store.loadState()).pendingTurn?.operationId, opId)
+
+    // Queue drains: our operation becomes a running turn and completes.
+    h.fake.startQueuedOperation(NATIVE_SID, opId)
+    await waitFor(() => h.fake.historyFor(NATIVE_SID).working, { label: 'own turn running' })
+    completeLatestTurn(h, ['微信轮次回复'])
+    await h.waitForReply('微信轮次回复')
+    assert.ok(!h.sentTexts().some((text) => text.includes('桌面回复')))
+    await waitPendingCleared(h)
+    await h.coordinator.stop()
+  })
+})
+
+test('actionablePromptIds refuses the message without sending it to Home Chat', async () => {
+  await withHarness(async (h) => {
+    h.fake.historyFor(NATIVE_SID).actionablePromptIds.push('ask-1')
+    h.pushInbound('会被拒绝')
+    await h.waitForReply('等待你在电脑上确认')
+    await delay(40)
+    assert.equal(sendCalls(h).length, 0)
+    assert.equal((await h.store.loadState()).pendingTurn ?? null, null)
+    await h.coordinator.stop()
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Fence retry & idempotent replay
+// ---------------------------------------------------------------------------
+
+test('stale fence on send re-reads the fence and retries with a new operation id', async () => {
+  await withHarness(async (h) => {
+    let attempts = 0
+    h.fake.hooks.send = (params) => {
+      attempts += 1
+      if (attempts === 1) {
+        h.fake.historyFor(NATIVE_SID).fence = 8
+        return {
+          ok: false,
+          refusal: {
+            code: 'agent_session_checkpoint_stale',
+            details: { reason: 'fenceStale', currentFence: 8 },
+            message: 'stale fence'
+          }
+        }
+      }
+      return h.fake.acceptSend(params)
+    }
+    h.pushInbound('重试')
+    await waitFor(() => sendCalls(h).length >= 2, { label: 'second send attempt' })
+    const [first, second] = sendCalls(h)
+    assert.equal(envelopeOf(first).expectedRuntimeFence, 1)
+    assert.equal(envelopeOf(second).expectedRuntimeFence, 8)
+    assert.notEqual(envelopeOf(first).clientOperationId, envelopeOf(second).clientOperationId)
+    assert.equal(
+      envelopeOf(second).payloadFingerprint,
+      payloadFingerprint('agentSession.send', NATIVE_SID, sendFingerprintFields(second.params.body as UserMessageBody))
+    )
+    assert.equal(
+      h.fake.historyFor(NATIVE_SID).submissions.some((row) => row.clientMessageId === envelopeOf(first).clientOperationId),
+      false
+    )
+    completeLatestTurn(h, ['重试成功'])
+    await h.waitForReply('重试成功')
+    await waitPendingCleared(h)
+    await h.coordinator.stop()
+  })
+})
+
+test('stale fence does not resend when the old operation already landed', async () => {
+  await withHarness(async (h) => {
+    h.fake.hooks.send = (params) => {
+      h.fake.acceptSend(params)
+      return {
+        ok: false,
+        refusal: { code: 'agent_session_checkpoint_stale', details: { reason: 'fenceStale' }, message: 'stale' }
+      }
+    }
+    h.pushInbound('只投递一次')
+    await waitFor(() => sendCalls(h)[0], { label: 'first send' })
+    await delay(30)
+    assert.equal(sendCalls(h).length, 1)
+    completeLatestTurn(h, ['收到'])
+    await h.waitForReply('收到')
+    await waitPendingCleared(h)
+    await h.coordinator.stop()
+  })
+})
+
+test('an unknown send outcome replays with the same operation id', async () => {
+  await withHarness(async (h) => {
+    let attempts = 0
+    h.fake.hooks.send = (params) => {
+      attempts += 1
+      if (attempts === 1) {
+        const error = new Error('rpc timed out') as Error & { code: string }
+        error.code = 'rpc_timeout'
+        throw error
+      }
+      return h.fake.acceptSend(params)
+    }
+    h.pushInbound('幂等重放')
+    await waitFor(() => sendCalls(h).length >= 2, { label: 'replay send' })
+    const [first, second] = sendCalls(h)
+    assert.equal(envelopeOf(first).clientOperationId, envelopeOf(second).clientOperationId)
+    assert.equal(envelopeOf(first).payloadFingerprint, envelopeOf(second).payloadFingerprint)
+    assert.equal(envelopeOf(first).expectedRuntimeFence, envelopeOf(second).expectedRuntimeFence)
+    completeLatestTurn(h, ['幂等完成'])
+    await h.waitForReply('幂等完成')
+    await waitPendingCleared(h)
+    await h.coordinator.stop()
+  })
+})
+
+// ---------------------------------------------------------------------------
+// /stop
+// ---------------------------------------------------------------------------
+
+test('/stop cancels only the turn started by the active WeChat operation', async () => {
+  await withHarness(async (h) => {
+    h.pushInbound('长任务')
+    await waitFor(() => sendCalls(h)[0], { label: 'send' })
+    const opId = String(envelopeOf(sendCalls(h)[0]).clientOperationId)
+    await waitFor(async () => (await h.store.loadState()).pendingTurn?.operationId === opId, { label: 'pending persisted' })
+    const turnId = String(h.fake.historyFor(NATIVE_SID).latestTurn?.turn.turnId)
+    h.pushInbound('/stop')
+    await h.waitForReply('已停止本轮微信任务')
+    const cancelCalls = callsOf(h, 'agentSession.cancel')
+    assert.equal(cancelCalls.length, 1)
+    assert.equal(cancelCalls[0].params.turnId, turnId)
+    assert.equal(
+      envelopeOf(cancelCalls[0]).payloadFingerprint,
+      payloadFingerprint('agentSession.cancel', NATIVE_SID, cancelFingerprintFields({ turnId }))
+    )
+    assert.equal(h.fake.historyFor(NATIVE_SID).latestTurn?.turn.state, 'interrupted')
+    await delay(40)
+    assert.equal(h.sentTexts().length, 1)
+    assert.equal(h.sentTexts()[0], '已停止本轮微信任务。')
+    await h.coordinator.stop()
+  })
+})
+
+test('/stop withdraws a queued WeChat message with queuedMessageDelete instead of cancel', async () => {
+  await withHarness(async (h) => {
+    h.fake.hooks.send = (params) => {
+      const envelope = params.envelope as Record<string, unknown>
+      const opId = String(envelope.clientOperationId)
+      h.fake.addQueuedMessage(NATIVE_SID, opId)
+      return { ok: true, value: { clientMessageId: opId } }
+    }
+    h.pushInbound('排队中')
+    await waitFor(() => sendCalls(h)[0], { label: 'send' })
+    const opId = String(envelopeOf(sendCalls(h)[0]).clientOperationId)
+    await delay(20)
+    h.pushInbound('/stop')
+    await h.waitForReply('已撤回排队中的微信消息')
+    const deleteCalls = callsOf(h, 'agentSession.queuedMessageDelete')
+    assert.equal(deleteCalls.length, 1)
+    assert.equal(deleteCalls[0].params.messageId, opId)
+    assert.equal(
+      envelopeOf(deleteCalls[0]).payloadFingerprint,
+      payloadFingerprint('agentSession.queuedMessageDelete', NATIVE_SID, { messageId: opId })
+    )
+    assert.equal(callsOf(h, 'agentSession.cancel').length, 0)
+    await waitPendingCleared(h)
+    await h.coordinator.stop()
+  })
+})
+
+test('/stop never cancels a desktop-initiated turn or queue and clears local pending messages', async () => {
+  await withHarness(async (h) => {
+    h.fake.startDesktopTurn(NATIVE_SID)
+    h.fake.addQueuedMessage(NATIVE_SID, 'desktop-queued-op')
+    h.pushInbound('/stop')
+    await h.waitForReply('由桌面发起')
+    assert.equal(callsOf(h, 'agentSession.cancel').length, 0)
+    assert.equal(callsOf(h, 'agentSession.queuedMessageDelete').length, 0)
+    assert.equal(h.fake.historyFor(NATIVE_SID).latestTurn?.turn.state, 'running')
+
+    // /stop with arguments is rejected with usage text.
+    h.pushInbound('/stop now')
+    await h.waitForReply('请单独发送 /stop')
+    assert.equal(callsOf(h, 'agentSession.cancel').length, 0)
+    await h.coordinator.stop()
+  })
+
+  await withHarness(async (h) => {
+    // Local queue: one active turn, a second message waiting in the debounce/queue, then /stop.
+    h.pushInbound('第一轮')
+    await waitFor(() => sendCalls(h)[0], { label: 'first send' })
+    h.pushInbound('第二条')
+    await delay(30)
+    h.pushInbound('/stop')
+    await h.waitForReply('已清空 1 条待发微信消息')
+    assert.ok(h.sentTexts()[0].includes('已停止本轮微信任务'))
+    await delay(40)
+    assert.equal(sendCalls(h).length, 1)
+    await h.coordinator.stop()
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Commands: /bot /help /new /status
+// ---------------------------------------------------------------------------
+
+test('/bot lists local bots, switches by index or name without creating anything, and accepts a first message', async () => {
+  await withHarness(
+    async (h) => {
+      h.pushInbound('/bot')
+      const list = await h.waitForReply('本机 Bot 列表')
+      assert.ok(list.includes('1. 管家（claude）'))
+      assert.ok(list.includes('2. 英语老师（antigravity）'))
+      assert.ok(!list.includes('情报官'))
+      assert.equal(sendCalls(h).length, 0)
+
+      h.pushInbound('/bot 2')
+      await h.waitForReply('已切换到 英语老师')
+      assert.deepEqual((await h.store.loadState()).selectedBot, { id: OTHER_BOT_ID, name: '英语老师' })
+      assert.equal((await h.store.loadState()).homeChat?.chatId, OTHER_HOME_CHAT)
+      assert.equal(h.coordinator.getSnapshot().selectedBot?.name, '英语老师')
+      assert.equal(h.coordinator.getSnapshot().homeChat?.chatIdShort, OTHER_HOME_CHAT.slice(0, 8))
+      await waitFor(() => h.coordinator.getSnapshot().model?.id === 'model-b', { label: 'model refreshed' })
+      assert.equal(h.coordinator.getSnapshot().model?.effort, 'low')
+      // Only existing chats/bots were touched.
+      assert.equal(h.fake.calls.some((call) => call.method.startsWith('bots.create') || call.method === 'bots.chat.reset'), false)
+      assert.ok(h.fake.calls.some((call) => call.method === 'bots.chats' && call.params.botId === OTHER_BOT_ID))
+
+      const before = h.sentTexts().length
+      h.pushInbound('/bot 1 你好')
+      await h.waitForReply('已切换到 管家', before)
+      await waitFor(() => sendCalls(h)[0], { label: 'first message after switch' })
+      const body = sendCalls(h)[0].params.body as UserMessageBody
+      assert.equal(envelopeOf(sendCalls(h)[0]).sessionId, NATIVE_SID)
+      assert.equal(body.blocks[0].text, composeInboundText(['你好']))
+      completeLatestTurn(h, ['hi'])
+      await h.waitForReply('hi')
+      await h.coordinator.stop()
+    },
+    { statePatch: { selectedBot: undefined, homeChat: undefined } }
+  )
+
+  await withHarness(async (h) => {
+    h.fake.bots.push({ id: 'bot-space', name: '工作 助手', agent: 'claude', chats: { count: 1, home: true } })
+    h.fake.chats.set('bot-space', [{ id: 'chat-space', title: 'Work', home: true, homeOf: 'owner', closed: false }])
+    h.fake.nativeSidByChat.set('chat-space', 'native-space')
+    h.fake.options.set('native-space', defaultOptions())
+    h.pushInbound('/bot "工作 助手"')
+    await h.waitForReply('已切换到 工作 助手')
+    assert.equal((await h.store.loadState()).selectedBot?.id, 'bot-space')
+    h.pushInbound('/bot 不存在的 Bot')
+    await h.waitForReply('未找到本机 Bot')
+    h.pushInbound('/bot 9')
+    await h.waitForReply('请先发送 /bot 查看本机 Bot 列表')
+    await h.coordinator.stop()
+  })
+})
+
+test('/bot switching is refused while a WeChat turn is running', async () => {
+  await withHarness(async (h) => {
+    h.pushInbound('先干活')
+    await waitFor(() => sendCalls(h)[0], { label: 'send' })
+    h.pushInbound('/bot 2')
+    await h.waitForReply('正在忙')
+    assert.equal((await h.store.loadState()).selectedBot?.id, BOT_ID)
+    completeLatestTurn(h, ['干完了'])
+    await h.waitForReply('干完了')
+    await h.coordinator.stop()
+  })
+})
+
+test('/new explains shared Home Chat, /help lists commands and /status is masked and read-only', async () => {
+  await withHarness(async (h) => {
+    const writesBefore = h.fake.calls.filter((call) => call.method.startsWith('agentSession.') && call.method !== 'agentSession.history' && call.method !== 'agentSession.options').length
+    h.pushInbound('/new')
+    const fresh = await h.waitForReply('不再新建会话')
+    assert.ok(fresh.includes('/clear'))
+    assert.ok(fresh.includes('/bot'))
+    h.pushInbound('/reset')
+    await h.waitForReply('不再新建会话', 1)
+    h.pushInbound('/help')
+    const help = await h.waitForReply('微信连接器命令')
+    for (const word of ['/bot', '/model', '/effort', '/status', '/clear', '/compact', '/stop']) {
+      assert.ok(help.includes(word), `help should mention ${word}`)
+    }
+    h.pushInbound('/status')
+    const status = await h.waitForReply('微信连接器状态')
+    assert.ok(status.includes('已登录'))
+    assert.ok(status.includes('…7766'))
+    assert.ok(status.includes('bot-…@im.bot'))
+    assert.ok(status.includes('管家'))
+    assert.ok(status.includes('Home'))
+    assert.ok(status.includes(HOME_CHAT_ID.slice(0, 8)))
+    assert.ok(status.includes('Model A'))
+    assert.ok(status.includes('空闲'))
+    assert.ok(status.includes('微信待发队列：0 条'))
+    for (const secret of [TOKEN, OWNER, ACCOUNT, HOME_CHAT_ID]) {
+      assert.ok(!status.includes(secret), `status must not include ${secret}`)
+    }
+    const writesAfter = h.fake.calls.filter((call) => call.method.startsWith('agentSession.') && call.method !== 'agentSession.history' && call.method !== 'agentSession.options').length
+    assert.equal(writesAfter, writesBefore)
+    await h.coordinator.stop()
+  })
+})
+
+// ---------------------------------------------------------------------------
+// /model, /effort (setOption)
+// ---------------------------------------------------------------------------
+
+test('/model lists models and applies setOption for model and effort with verified fingerprints', async () => {
+  await withHarness(async (h) => {
+    h.pushInbound('/model')
+    const list = await h.waitForReply('当前模型：Model A（model-a）')
+    assert.ok(list.includes('1. Model A（model-a） · 当前'))
+    assert.ok(list.includes('2. Model B（model-b）'))
+    assert.ok(list.includes('effort: low, high'))
+    assert.equal(callsOf(h, 'agentSession.setOption').length, 0)
+
+    h.pushInbound('/model 2 max')
+    await h.waitForReply('已切换模型为 Model B（model-b） · effort max')
+    const setCalls = callsOf(h, 'agentSession.setOption')
+    assert.equal(setCalls.length, 2)
+    assert.equal(setCalls[0].params.key, 'model')
+    assert.equal(setCalls[0].params.value, 'model-b')
+    assert.equal(
+      envelopeOf(setCalls[0]).payloadFingerprint,
+      payloadFingerprint('agentSession.setOption', NATIVE_SID, setOptionFingerprintFields('model', 'model-b'))
+    )
+    assert.equal(setCalls[1].params.key, 'effort')
+    assert.equal(setCalls[1].params.value, 'max')
+    assert.equal(
+      envelopeOf(setCalls[1]).payloadFingerprint,
+      payloadFingerprint('agentSession.setOption', NATIVE_SID, setOptionFingerprintFields('effort', 'max'))
+    )
+    for (const call of setCalls) {
+      assert.equal(envelopeOf(call).sessionId, NATIVE_SID)
+      assert.match(String(envelopeOf(call).clientOperationId), /^\d{13}-[0-9a-f]{32}$/)
+      assert.equal(envelopeOf(call).expectedRuntimeFence, 1)
+    }
+    assert.equal(h.coordinator.getSnapshot().model?.id, 'model-b')
+    assert.equal(h.coordinator.getSnapshot().model?.effort, 'max')
+    assert.equal(h.coordinator.getSnapshot().busyAction, null)
+
+    // Without an explicit effort the old effort (max) is invalid for model-a, so defaultEffort low is used.
+    const before = callsOf(h, 'agentSession.setOption').length
+    h.pushInbound('/model model-a')
+    await h.waitForReply('已切换模型为 Model A（model-a） · effort low')
+    const after = callsOf(h, 'agentSession.setOption').slice(before)
+    assert.deepEqual(
+      after.map((call) => [call.params.key, call.params.value]),
+      [
+        ['model', 'model-a'],
+        ['effort', 'low']
+      ]
+    )
+
+    // /effort validation and apply.
+    h.pushInbound('/effort ultra')
+    await h.waitForReply('不支持 effort「ultra」')
+    h.pushInbound('/effort high')
+    await h.waitForReply('已切换推理强度为 high')
+    assert.equal(callsOf(h, 'agentSession.setOption').at(-1)?.params.value, 'high')
+
+    h.pushInbound('/model nope')
+    await h.waitForReply('未找到模型「nope」')
+    h.pushInbound('/model 2 high')
+    await h.waitForReply('已切换模型为 Model B（model-b） · effort high')
+    await h.coordinator.stop()
+  })
+})
+
+test('/model is refused while the Home Chat is busy and reports optionRejected refusals', async () => {
+  await withHarness(async (h) => {
+    // Desktop turn running -> refused before any setOption.
+    h.fake.startDesktopTurn(NATIVE_SID)
+    h.pushInbound('/model model-b high')
+    await h.waitForReply('正在执行或排队中')
+    assert.equal(callsOf(h, 'agentSession.setOption').length, 0)
+    h.fake.completeTurn(NATIVE_SID, [])
+    await delay(20)
+
+    // Refusal code/details/message are preserved for the owner.
+    h.fake.hooks.setOption = () => ({
+      ok: false,
+      refusal: {
+        code: 'agent_session_operation_invalid',
+        details: { reason: 'optionRejected' },
+        message: 'claude has no session option named model'
+      }
+    })
+    h.pushInbound('/model model-b low')
+    const refused = await h.waitForReply('optionRejected')
+    assert.ok(refused.includes('agent_session_operation_invalid'))
+    assert.ok(refused.includes('no session option named model'))
+    h.fake.hooks.setOption = undefined
+
+    // Stale fence: retried once with a fresh fence and a new operation id.
+    let attempts = 0
+    h.fake.hooks.setOption = (params) => {
+      attempts += 1
+      if (attempts === 1) {
+        h.fake.historyFor(NATIVE_SID).fence = 5
+        return {
+          ok: false,
+          refusal: { code: 'agent_session_checkpoint_stale', details: { reason: 'fenceStale' }, message: 'stale' }
+        }
+      }
+      const value = String(params.value)
+      const options = { ...(h.fake.options.get(NATIVE_SID) ?? defaultOptions()) }
+      options.current = { ...((options.current as Record<string, unknown>) ?? {}), [String(params.key)]: value }
+      h.fake.options.set(NATIVE_SID, options)
+      return { ok: true, value: { key: params.key, value, options } }
+    }
+    const before = callsOf(h, 'agentSession.setOption').length
+    h.pushInbound('/model model-b low')
+    await h.waitForReply('已切换模型为 Model B（model-b） · effort low')
+    const retried = callsOf(h, 'agentSession.setOption').slice(before)
+    assert.deepEqual(
+      retried.map((call) => [call.params.key, call.params.value]),
+      [
+        ['model', 'model-b'],
+        ['model', 'model-b'],
+        ['effort', 'low']
+      ]
+    )
+    assert.deepEqual(
+      retried.map((call) => envelopeOf(call).expectedRuntimeFence),
+      [2, 5, 5]
+    )
+    assert.notEqual(envelopeOf(retried[0]).clientOperationId, envelopeOf(retried[1]).clientOperationId)
+    await h.coordinator.stop()
+  })
+})
+
+// ---------------------------------------------------------------------------
+// /clear and /compact
+// ---------------------------------------------------------------------------
+
+test('/clear sends conversationCommand clear, re-resolves the native session and refuses busy/unsupported', async () => {
+  await withHarness(async (h) => {
+    h.fake.hooks.conversationCommand = (params) => {
+      h.fake.nativeSidByChat.set(HOME_CHAT_ID, 'native-after-clear')
+      return { ok: true, value: { command: params.command, state: 'completed', replacementSessionId: 'native-after-clear' } }
+    }
+    h.pushInbound('/clear')
+    await h.waitForReply('已清空与桌面共享的 Home Chat 上下文')
+    const calls = callsOf(h, 'agentSession.conversationCommand')
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].params.command, 'clear')
+    assert.equal('instructions' in calls[0].params, false)
+    assert.equal(
+      envelopeOf(calls[0]).payloadFingerprint,
+      payloadFingerprint('agentSession.conversationCommand', NATIVE_SID, conversationCommandFingerprintFields('clear'))
+    )
+    assert.equal(envelopeOf(calls[0]).expectedRuntimeFence, 1)
+    await waitFor(async () => (await h.store.loadState()).homeChat?.nativeSid === 'native-after-clear', {
+      label: 'nativeSid refreshed after clear'
+    })
+
+    // Busy Home Chat -> refused.
+    h.fake.startDesktopTurn('native-after-clear')
+    h.pushInbound('/clear')
+    await h.waitForReply('仍在执行或排队中')
+    assert.equal(callsOf(h, 'agentSession.conversationCommand').length, 1)
+    h.fake.completeTurn('native-after-clear', [])
+    await delay(20)
+
+    // Unsupported by the agent -> refused without calling conversationCommand.
+    h.fake.options.set('native-after-clear', defaultOptions({ conversationCommands: [] }))
+    h.pushInbound('/clear')
+    await h.waitForReply('当前代理不支持 /clear')
+    assert.equal(callsOf(h, 'agentSession.conversationCommand').length, 1)
+
+    // Argument rejected.
+    h.pushInbound('/clear now')
+    await h.waitForReply('请直接发送 /clear')
+    await h.coordinator.stop()
+  })
+})
+
+test('/compact confirms via orca:command-turn items and maps success, skipped, error, cancellation and timeout', async () => {
+  await withHarness(async (h) => {
+    let currentOp = ''
+    let mode: 'success' | 'skipped' | 'error' | 'cancelled' | 'never' = 'success'
+    let itemPolls = 0
+    h.fake.hooks.conversationCommand = (params) => {
+      currentOp = String((params.envelope as Record<string, unknown>).clientOperationId)
+      itemPolls = 0
+      return { ok: true, value: { command: params.command, state: 'completed' } }
+    }
+    h.fake.hooks.getItem = (sessionId, itemId) => {
+      if (!currentOp || itemId !== `orca:command-turn%3A${currentOp}`) return undefined
+      if (mode === 'never') return { item: null }
+      itemPolls += 1
+      if (mode === 'success' && itemPolls < 2) return { item: null }
+      const state = h.fake.historyFor(sessionId)
+      const scoped = (presentation: string, extra: Record<string, unknown> = {}) => {
+        state.items.push({
+          itemId: `compact-item-${state.items.length + 1}`,
+          sequence: 1000 + state.items.length,
+          turnScope: { kind: 'turn', turnItemId: itemId },
+          body: { presentation, ...extra }
+        })
+      }
+      if (mode === 'success') scoped('compaction')
+      if (mode === 'skipped') scoped('compaction-skipped')
+      if (mode === 'error') scoped('status', { tone: 'error', text: 'boom' })
+      return {
+        item: {
+          itemId,
+          body: {
+            kind: 'turn',
+            turnId: `compact:${currentOp}`,
+            state: 'completed',
+            outcome: mode === 'cancelled' ? 'cancellation' : 'success'
+          }
+        }
+      }
+    }
+
+    h.pushInbound('/compact 保留要点')
+    await h.waitForReply('已压缩与桌面共享的 Home Chat 上下文')
+    let calls = callsOf(h, 'agentSession.conversationCommand')
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].params.command, 'compact')
+    assert.equal(calls[0].params.instructions, '保留要点')
+    assert.equal(
+      envelopeOf(calls[0]).payloadFingerprint,
+      payloadFingerprint(
+        'agentSession.conversationCommand',
+        NATIVE_SID,
+        conversationCommandFingerprintFields('compact', '保留要点')
+      )
+    )
+    const opId = String(envelopeOf(calls[0]).clientOperationId)
+    const itemCalls = callsOf(h, 'agentSession.item')
+    assert.ok(itemCalls.length >= 2)
+    assert.equal(itemCalls[0].params.itemId, `orca:command-turn%3A${opId}`)
+    assert.ok(callsOf(h, 'agentSession.history').some((call) => call.params.limit === 40))
+
+    mode = 'skipped'
+    h.pushInbound('/compact')
+    await h.waitForReply('Orca 跳过了压缩')
+    calls = callsOf(h, 'agentSession.conversationCommand')
+    assert.equal(calls.length, 2)
+    assert.equal('instructions' in calls[1].params, false)
+    assert.equal(
+      envelopeOf(calls[1]).payloadFingerprint,
+      payloadFingerprint('agentSession.conversationCommand', NATIVE_SID, conversationCommandFingerprintFields('compact'))
+    )
+
+    mode = 'error'
+    h.pushInbound('/compact')
+    await h.waitForReply('Orca 压缩失败：boom')
+
+    mode = 'cancelled'
+    h.pushInbound('/compact')
+    await h.waitForReply('Orca 压缩已取消')
+
+    mode = 'never'
+    h.pushInbound('/compact')
+    await h.waitForReply('未能在等待时间内确认完成')
+
+    // With instructions requires compactInstructions === true.
+    h.fake.options.set(NATIVE_SID, defaultOptions({ compactInstructions: false }))
+    const countBefore = callsOf(h, 'agentSession.conversationCommand').length
+    h.pushInbound('/compact 带说明')
+    await h.waitForReply('不支持附带说明')
+    assert.equal(callsOf(h, 'agentSession.conversationCommand').length, countBefore)
+
+    // Busy Home Chat -> refused.
+    h.fake.startDesktopTurn(NATIVE_SID)
+    h.pushInbound('/compact')
+    await h.waitForReply('仍在执行或排队中')
+    assert.equal(callsOf(h, 'agentSession.conversationCommand').length, countBefore)
+    await h.coordinator.stop()
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Crash recovery, session expiry, persistence, direct actions
+// ---------------------------------------------------------------------------
+
+test('a pendingTurn from a previous run triggers a read-only notice and is cleared without resending', async () => {
+  await withHarness(
+    async (h) => {
+      // Pre-populate Orca with the old operation's completed turn.
+      const state = h.fake.historyFor(NATIVE_SID)
+      state.submissions.push({ clientMessageId: 'old-op', dispatchState: 'accepted', providerItemId: 'provider:old-op' })
+      const started = h.fake.startTurn(state, 'provider:old-op', 'old-op')
+      h.fake.completeTurn(NATIVE_SID, ['old reply text'])
+      assert.equal(state.latestTurn?.itemId, started.itemId)
+
+      h.coordinator.start()
+      const notice = await h.waitForReply('投递结果未确认')
+      assert.ok(notice.includes('未自动重发'))
+      assert.ok(notice.includes('Home Chat'))
+      assert.ok(notice.includes('已完成'))
+      assert.ok(!h.sentTexts().some((text) => text.includes('old reply text')))
+      assert.equal(sendCalls(h).length, 0)
+      const reloaded = await h.store.loadState()
+      assert.equal(reloaded.pendingTurn, null)
+      await waitFor(() => h.getUpdatesBodies.length >= 1, { label: 'polling started' })
+      await h.coordinator.stop()
+    },
+    {
+      skipStart: true,
+      statePatch: {
+        pendingTurn: {
+          operationId: 'old-op',
+          botId: BOT_ID,
+          botName: '管家',
+          homeChatId: HOME_CHAT_ID,
+          nativeSid: NATIVE_SID,
+          queuedAt: Date.now() - 1000,
+          submittedAt: Date.now() - 1000
+        }
+      }
+    }
+  )
+})
+
+test('-14 marks the session expired, stops polling and allows a fresh QR login', async () => {
+  await withHarness(async (h) => {
+    h.setUpdatesBehavior(() => ({ body: { ret: -14, errcode: 0, errmsg: 'session expired' } }))
+    // The initial poll already succeeded with the default behavior; the next one returns -14.
+    await waitFor(() => h.snapshots.find((snapshot) => snapshot.login.state === 'expired'), {
+      label: 'expired snapshot'
+    })
+    assert.equal((await h.store.loadState()).loginState, 'expired')
+    assert.equal(h.coordinator.getSnapshot().connection.state, 'expired')
+    await delay(30)
+    const pollCount = h.getUpdatesBodies.length
+    await delay(60)
+    assert.equal(h.getUpdatesBodies.length, pollCount)
+
+    // Re-login via QR clears the expired state and resumes polling.
+    h.setUpdatesBehavior(undefined)
+    h.setQrStatuses([{ status: 'confirmed' }])
+    h.coordinator.startLogin()
+    await waitFor(
+      () => h.getUpdatesBodies.length > pollCount && h.coordinator.getSnapshot().login.state === 'logged_in',
+      { label: 'polling resumed after relogin' }
+    )
+    assert.equal((await h.store.loadState()).loginState, 'logged_in')
+    await h.coordinator.stop()
+  })
+})
+
+test('stored expired login state is reported and does not poll', async () => {
+  const h = await createHarness({ statePatch: { loginState: 'expired' } })
+  try {
+    await h.coordinator.start()
+    await delay(50)
+    assert.equal(h.getUpdatesBodies.length, 0)
+    const snapshot = h.coordinator.getSnapshot()
+    assert.equal(snapshot.login.state, 'expired')
+    assert.equal(snapshot.connection.state, 'expired')
+    assert.equal(snapshot.login.ownerMasked, '…7766')
+    await h.coordinator.stop()
+  } finally {
+    await h.close()
+  }
+})
+
+test('context tokens and the poll cursor survive a coordinator restart', async () => {
+  await withHarness(async (h) => {
+    h.pushInbound('第一条', { context_token: 'ctx-persist' })
+    await waitFor(() => sendCalls(h)[0], { label: 'first send' })
+    completeLatestTurn(h, ['回复一'])
+    await h.waitForReply('回复一')
+    await waitPendingCleared(h)
+    await waitFor(async () => (await h.store.loadSyncBuf(ACCOUNT)) === 'cursor-1', { label: 'cursor saved' })
+    await waitFor(async () => (await h.store.loadContextTokens(ACCOUNT))[OWNER] === 'ctx-persist', {
+      label: 'context token saved'
+    })
+    const pollsBeforeStop = h.getUpdatesBodies.length
+    await h.coordinator.stop()
+
+    await h.coordinator.start()
+    await waitFor(() => h.getUpdatesBodies.length > pollsBeforeStop, { label: 'polling after restart' })
+    const restartedPoll = h.getUpdatesBodies[h.getUpdatesBodies.length - 1]
+    assert.equal(restartedPoll.get_updates_buf, 'cursor-1')
+
+    h.pushInbound('第二条', { message_id: 'msg-restart', context_token: '' })
+    await waitFor(() => sendCalls(h)[1], { label: 'second send' })
+    completeLatestTurn(h, ['回复二'])
+    const replyIndex = h.sentTexts().length
+    await h.waitForReply('回复二', replyIndex)
+    const outbound = h.sentMessages[h.sentMessages.length - 1]
+    assert.equal(outbound.context_token, 'ctx-persist')
+    await h.coordinator.stop()
+  })
+})
+
+test('direct actions: sendToOwner, selectBot busy checks, setModel, clear/compact, and not-logged-in send', async () => {
+  await withHarness(async (h) => {
+    const empty = await h.coordinator.sendToOwner('   ')
+    assert.equal(empty.ok, false)
+    assert.equal(empty.kind, 'send-empty')
+    const sent = await h.coordinator.sendToOwner('面板消息')
+    assert.equal(sent.ok, true)
+    assert.equal(sent.kind, 'send-ok')
+    assert.equal(h.sentTexts().at(-1), '面板消息')
+    assert.equal(h.sentMessages.at(-1)?.to_user_id, OWNER)
+
+    const switched = await h.coordinator.selectBot(OTHER_BOT_ID)
+    assert.equal(switched.ok, true)
+    assert.equal(switched.kind, 'select-bot-ok')
+    assert.equal(h.coordinator.getSnapshot().selectedBot?.id, OTHER_BOT_ID)
+    const missing = await h.coordinator.selectBot('nope')
+    assert.equal(missing.ok, false)
+    assert.equal(missing.kind, 'missing')
+
+    const modelOk = await h.coordinator.setModel('model-a', 'low')
+    assert.equal(modelOk.ok, true)
+    assert.equal(h.coordinator.getSnapshot().model?.id, 'model-a')
+    assert.equal(h.coordinator.getSnapshot().model?.effort, 'low')
+
+    // selectBot/setModel refuse while a WeChat turn is active.
+    h.pushInbound('占住')
+    await waitFor(() => sendCalls(h)[0], { label: 'send' })
+    const busySelect = await h.coordinator.selectBot(BOT_ID)
+    assert.equal(busySelect.ok, false)
+    assert.equal(busySelect.kind, 'busy')
+    const busyModel = await h.coordinator.setModel('model-b', 'high')
+    assert.equal(busyModel.ok, false)
+    assert.equal(busyModel.kind, 'busy')
+    h.fake.completeTurn(OTHER_NATIVE_SID, ['回去了'])
+    await h.waitForReply('回去了')
+    await waitPendingCleared(h)
+    await h.coordinator.stop()
+  })
+
+  const fresh = await createHarness({ seed: false })
+  try {
+    await fresh.coordinator.start()
+    const result = await fresh.coordinator.sendToOwner('hi')
+    assert.equal(result.ok, false)
+    assert.equal(result.kind, 'send-not-logged-in')
+    await fresh.coordinator.stop()
+  } finally {
+    await fresh.close()
+  }
+})
+
+test('stop() aborts the long poll quickly and persists state', async () => {
+  const h = await createHarness()
+  try {
+    await h.start()
+    const started = Date.now()
+    await h.coordinator.stop()
+    assert.ok(Date.now() - started < 800)
+    const state = await h.store.loadState()
+    assert.equal(state.loginState, 'logged_in')
+    assert.equal(state.accountId, ACCOUNT)
+    const before = h.getUpdatesBodies.length
+    await delay(40)
+    assert.equal(h.getUpdatesBodies.length, before)
+  } finally {
+    await h.close()
+  }
+})
+
+test('runtime unavailability surfaces in the snapshot and on send without crashing', async () => {
+  await withHarness(
+    async (h) => {
+      h.fake.hooks.roster = () => {
+        throw new Error('orca is not running')
+      }
+      await h.coordinator.start()
+      await waitFor(() => h.getUpdatesBodies.length >= 1, { label: 'polling started' })
+      const snapshot = await h.coordinator.refresh()
+      assert.equal(snapshot.runtime.ok, false)
+      assert.match(String(snapshot.runtime.error), /orca is not running/)
+      assert.deepEqual(snapshot.bots, [])
+      h.pushInbound('你好')
+      await h.waitForReply('无法连接 Orca')
+      assert.equal(sendCalls(h).length, 0)
+      await h.coordinator.stop()
+    },
+    { skipStart: true }
+  )
+})
