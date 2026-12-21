@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "wechat-panel",
   "name": "WeChat Bridge Panel",
-  "version": "0.4.0",
-  "description": "An Orca sidebar panel for the local orca-im-bridge WeChat (Weixin, 微信) daemon: see daemon status and health diagnostics, send a WeChat message, start a new session, switch models, run /compact and /clear, and tail the bridge logs.",
+  "version": "0.5.0",
+  "description": "An Orca sidebar panel for the local orca-im-bridge WeChat (Weixin, 微信) daemon: see daemon status and health diagnostics, send a WeChat message, start a new session, switch models, and run /compact and /clear.",
   "author": {
     "name": "zrishen",
     "url": "https://github.com/zrishen"

@@ -3,7 +3,7 @@
 // returned to the panel or written anywhere. Failures come back as stable codes (see
 // src/protocol.ts); src/i18n.ts turns them into plain sentences in the panel's language.
 import { connect } from 'node:net'
-import { open, readFile } from 'node:fs/promises'
+import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type {
   DiagnosticProblem,
@@ -13,15 +13,12 @@ import type {
   OfflineInfo,
   PendingOperationInfo,
   WeChatDiagnostics,
-  WeChatLogs,
   WeChatSessionRow,
   WeChatSnapshot,
   WeChatStatusInfo
 } from './protocol'
 
 export const IPC_LIMIT = 256 * 1024
-export const LOG_MAX_LINES = 80
-const LOG_MAX_LINE_CHARS = 400
 const STATUS_TIMEOUT_MS = 20_000
 
 export interface BridgeEndpoint {
@@ -374,50 +371,6 @@ export function buildDiagnostics(data: unknown, peerId?: string): WeChatDiagnost
   }
 
   return { available: true, activeModel, pending, paused, retry, bindings, problems }
-}
-
-async function tailFile(file: string, maxLines: number, maxLineChars: number): Promise<string> {
-  let handle: Awaited<ReturnType<typeof open>> | undefined
-  try {
-    handle = await open(file, 'r')
-    const info = await handle.stat()
-    const tailBytes = 512 * 1024
-    const start = Math.max(0, info.size - tailBytes)
-    const length = info.size - start
-    if (length <= 0) return ''
-    const buffer = Buffer.alloc(length)
-    await handle.read(buffer, 0, length, start)
-    let text = buffer.toString('utf8')
-    if (start > 0) {
-      const firstNewline = text.indexOf('\n')
-      if (firstNewline >= 0) text = text.slice(firstNewline + 1)
-    }
-    const lines = text.split(/\r?\n/)
-    if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop()
-    return lines
-      .slice(-maxLines)
-      .map((line) => (line.length > maxLineChars ? `${line.slice(0, maxLineChars)}…` : line))
-      .join('\n')
-  } catch {
-    return ''
-  } finally {
-    if (handle) {
-      try {
-        await handle.close()
-      } catch {
-        // ignore
-      }
-    }
-  }
-}
-
-/** Tails the last `LOG_MAX_LINES` lines of logs/bridge.log and logs/bridge.error.log. */
-export async function readLogs(dataDir: string): Promise<WeChatLogs> {
-  const [bridge, error] = await Promise.all([
-    tailFile(join(dataDir, 'logs', 'bridge.log'), LOG_MAX_LINES, LOG_MAX_LINE_CHARS),
-    tailFile(join(dataDir, 'logs', 'bridge.error.log'), LOG_MAX_LINES, LOG_MAX_LINE_CHARS)
-  ])
-  return { bridge, error, maxLines: LOG_MAX_LINES }
 }
 
 function displayPath(dataDir: string): string {

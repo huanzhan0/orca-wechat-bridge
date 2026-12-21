@@ -114,12 +114,6 @@ async function seedSessions(dir: string, sessions: unknown): Promise<void> {
   await writeFile(join(dir, 'state', 'sessions.json'), JSON.stringify(sessions))
 }
 
-async function seedLogs(dir: string, bridge: string, error: string): Promise<void> {
-  await mkdir(join(dir, 'logs'), { recursive: true })
-  await writeFile(join(dir, 'logs', 'bridge.log'), bridge)
-  await writeFile(join(dir, 'logs', 'bridge.error.log'), error)
-}
-
 function statusBarCalls(host: ReturnType<typeof mockHost>): Array<Record<string, unknown>> {
   return host.callsOf('statusBar.update') as Array<Record<string, unknown>>
 }
@@ -132,18 +126,16 @@ function hasUndefined(value: unknown): boolean {
   return false
 }
 
-test('refresh reads status, sessions.json and log tails without leaking ids or the token', async () => {
+test('refresh reads status and sessions.json without leaking ids or the token', async () => {
   const bridge = await startBridge((req) => (req.action === 'status' ? statusReply() : undefined))
   const dir = await makeDir()
   await seedEndpoint(dir, bridge.port, bridge.token)
   await seedSessions(dir, sessionsFixture())
-  const bridgeLines = Array.from({ length: 100 }, (_, index) => `bridge line ${index + 1}`)
-  await seedLogs(dir, bridgeLines.join('\n'), 'error line 1\nerror line 2\n')
   try {
     const host = mockHost({ settings: { dataDir: dir, pollSeconds: 0 } })
     const worker = await mountWorker(main, { host })
 
-    const { snapshot, logs } = await worker.request('wechat.refresh')
+    const { snapshot } = await worker.request('wechat.refresh')
     assert.equal(snapshot.online, true)
     assert.equal(snapshot.dataDir, dir)
     assert.equal(snapshot.status?.ok, true)
@@ -178,13 +170,6 @@ test('refresh reads status, sessions.json and log tails without leaking ids or t
       }
     ])
 
-    assert.equal(logs.maxLines, 80)
-    const bridgeTail = logs.bridge.split('\n')
-    assert.equal(bridgeTail.length, 80)
-    assert.equal(bridgeTail[0], 'bridge line 21')
-    assert.equal(bridgeTail[79], 'bridge line 100')
-    assert.equal(logs.error, 'error line 1\nerror line 2')
-
     assert.deepEqual(
       bridge.requests.map((req) => req.action),
       ['status']
@@ -194,9 +179,8 @@ test('refresh reads status, sessions.json and log tails without leaking ids or t
 
     // The panel-facing payload never carries the IPC token, the full owner id or full session ids.
     assert.equal(hasUndefined(snapshot), false)
-    assert.equal(hasUndefined(logs), false)
     assert.equal(hasUndefined(worker.posts), false)
-    const serialized = JSON.stringify({ snapshot, logs })
+    const serialized = JSON.stringify(snapshot)
     assert.ok(!serialized.includes(bridge.token))
     assert.ok(!serialized.includes(OWNER_ID))
     assert.ok(!serialized.includes(SESSION_FULL))
@@ -225,29 +209,26 @@ test('offline when the endpoint file is missing; actions fail with a clear messa
     const host = mockHost({ settings: { dataDir: dir, pollSeconds: 0 } })
     const worker = await mountWorker(main, { host })
 
-    const { snapshot, logs } = await worker.request('wechat.refresh')
+    const { snapshot } = await worker.request('wechat.refresh')
     assert.equal(snapshot.online, false)
     assert.equal(hasUndefined(snapshot), false)
-    assert.equal(hasUndefined(logs), false)
     assert.deepEqual(snapshot.offlineReason, { code: 'endpoint_missing' })
     assert.equal(snapshot.status, undefined)
     assert.equal(snapshot.diagnostics.available, true)
     assert.equal(snapshot.diagnostics.problems.length, 0)
-    assert.equal(logs.bridge, '')
-    assert.equal(logs.error, '')
 
     const bar = statusBarCalls(host)
     assert.equal(bar.length, 1)
     assert.equal(bar[0].text, 'WeChat Bridge offline')
     assert.equal(bar[0].tone, 'danger')
-    assert.match(String(bar[0].tooltip), /bridge\.endpoint\.json/)
+    assert.match(String(bar[0].tooltip), /Install and sign in to orca-im-bridge/)
 
     const sent = await worker.request('wechat.send', { text: 'hello' })
     assert.equal(sent.ok, false)
     assert.equal(sent.kind, 'send-failed-offline')
     assert.deepEqual(sent.offline, { code: 'endpoint_missing' })
     assert.match(sent.message, /Send failed/)
-    assert.match(sent.message, /endpoint\.json/)
+    assert.match(sent.message, /Install and sign in to orca-im-bridge/)
 
     const fresh = await worker.request('wechat.newSession')
     assert.equal(fresh.ok, false)
@@ -470,12 +451,11 @@ test('shows bridge errors truthfully when an action is refused', async () => {
   }
 })
 
-test('wechat.state returns the cached snapshot and wechat.logs re-reads the logs', async () => {
+test('wechat.state returns the cached snapshot without re-reading the bridge', async () => {
   const bridge = await startBridge((req) => (req.action === 'status' ? statusReply() : undefined))
   const dir = await makeDir()
   await seedEndpoint(dir, bridge.port, bridge.token)
   await seedSessions(dir, sessionsFixture({ pending: false }))
-  await seedLogs(dir, 'first log line\n', 'first error line\n')
   try {
     const host = mockHost({ settings: { dataDir: dir, pollSeconds: 0 } })
     const worker = await mountWorker(main, { host })
@@ -487,11 +467,6 @@ test('wechat.state returns the cached snapshot and wechat.logs re-reads the logs
     const state = await worker.request('wechat.state')
     assert.deepEqual(state.snapshot, refreshed.snapshot)
     assert.equal(bridge.requests.filter((req) => req.action === 'status').length, statusCalls)
-
-    await seedLogs(dir, 'second log line\n', 'second error line\n')
-    const { logs } = await worker.request('wechat.logs')
-    assert.equal(logs.bridge, 'second log line')
-    assert.equal(logs.error, 'second error line')
 
     await worker.deactivate()
   } finally {
@@ -545,7 +520,7 @@ test('localizes the status bar from the language setting and the panel-reported 
     assert.equal(bar.length, 1)
     assert.equal(bar[0].text, '微信桥 · 离线')
     assert.equal(bar[0].tone, 'danger')
-    assert.match(String(bar[0].tooltip), /微信桥离线：没找到 state\/bridge\.endpoint\.json/)
+    assert.match(String(bar[0].tooltip), /微信桥离线：请先安装并登录 orca-im-bridge/)
     await offlineWorker.deactivate()
   } finally {
     await bridge.close()

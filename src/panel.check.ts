@@ -2,21 +2,11 @@
 // Every request the panel makes is stubbed with fake data (never the real bridge or data dir).
 // `online-pending` is rendered in zh-CN, the other two in English, so both languages are checked.
 import { defineCheck } from 'orca/testing'
-import type { WeChatLogs, WeChatSnapshot } from './protocol'
+import type { WeChatSnapshot } from './protocol'
 
 const DATA_DIR = 'C:\\Users\\demo\\AppData\\Local\\orca-im-bridge\\bot\\weixin'
 const DATA_DIR_LABEL = '%LOCALAPPDATA%\\orca-im-bridge\\bot\\weixin'
 const NOW = Date.now()
-
-const logs: WeChatLogs = {
-  bridge: [
-    '2026-12-21 12:00:04 INFO orca.im.bridge: bridge started; IPC endpoint ready',
-    '2026-12-21 12:01:50 INFO Delivered 1 async assistant segments from a1b2c3d4 to owner…9f3c',
-    '2026-12-21 12:03:11 WARNING Model verification stage=identity reason=timeout retry_s=60'
-  ].join('\n'),
-  error: '2026-12-21 12:03:11 ERROR model check failed (TimeoutError)',
-  maxLines: 80
-}
 
 const offlineSnapshot: WeChatSnapshot = {
   fetchedAt: NOW - 30_000,
@@ -104,9 +94,8 @@ function scenario(snapshot: WeChatSnapshot, language: 'zh-CN' | 'en') {
   return {
     settings: { language, pollSeconds: 0, dataDir: DATA_DIR },
     requests: {
-      'wechat.refresh': { snapshot, logs },
-      'wechat.state': { snapshot },
-      'wechat.logs': { logs }
+      'wechat.refresh': { snapshot },
+      'wechat.state': { snapshot }
     }
   }
 }

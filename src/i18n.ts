@@ -39,6 +39,8 @@ export function resolveUiLanguage(setting: LanguageSetting, hostLocale?: string)
 export interface UiStrings {
   title: string
   subtitle: string
+  /** Shown next to the updated time: the bridge is machine-wide, not per branch or workspace. */
+  metaGlobal: string
   online: string
   offline: string
   refreshLabel: string
@@ -50,7 +52,6 @@ export interface UiStrings {
   langZhTooltip: string
   langEnTooltip: string
   updatedPrefix: string
-  dataDirLabel: string
   noticeDone: string
   noticeWarning: string
   noticeFailed: string
@@ -70,25 +71,22 @@ export interface UiStrings {
   contextPresent: string
   contextNone: string
   contextHint: string
-  detailsLabel: string
-  offlineTitle: string
-  offlineFallback: string
-  offlineHint: string
+  contextInfoLabel: string
+  dataDirLabel: string
+  offlineFallbackTitle: string
   statusErrorTitle: string
   statusErrorFallback: string
   healthTitle: string
   healthSource: string
-  healthUnavailableTitle: string
   healthOkTitle: string
   healthOkDetail: string
+  healthInfoLabel: string
+  healthUnavailableTitle: string
   bindingsTitle: string
   boundSessionsPrefix: string
   currentTag: string
   listSeparator: string
   actionsTitle: string
-  groupSend: string
-  groupSession: string
-  groupModel: string
   messageLabel: string
   messagePlaceholder: string
   sendButton: string
@@ -96,30 +94,21 @@ export interface UiStrings {
   newSessionButton: string
   newSessionTooltip: string
   pendingBadge: (count: number) => string
-  pendingHintTitle: (count: number) => string
-  pendingHintDetail: string
   sessionHelp: string
-  compactButton: string
-  compactTooltip: string
-  clearButton: string
-  clearTooltip: string
-  compactLabel: string
-  compactPlaceholder: string
   modelLabelInput: string
   modelPlaceholder: string
+  modelHint: string
   modelEmpty: string
   switchModelButton: string
   switchModelTooltip: string
+  moreTitle: string
+  compactButton: string
+  compactTooltip: string
+  compactLabel: string
+  compactPlaceholder: string
+  clearButton: string
+  clearTooltip: string
   actionsOfflineHint: string
-  logsTitle: (maxLines: number) => string
-  logsLocalOnly: string
-  logTabsLabel: string
-  logBridgeTab: string
-  logErrorTab: string
-  readingLogs: string
-  emptyBridgeLog: string
-  emptyErrorLog: string
-  logsFootnote: string
   refreshFailedPrefix: string
   actionFailedPrefix: string
   timeoutMessage: string
@@ -129,11 +118,12 @@ export interface UiStrings {
 
 const ZH: UiStrings = {
   title: 'WeChat Bridge',
-  subtitle: '把微信消息接到 Orca 的后台服务（orca-im-bridge）的状态与操作面板',
+  subtitle: '把微信消息接到 Orca 的后台服务（orca-im-bridge）',
+  metaGlobal: '全局生效，与当前分支无关',
   online: '在线',
   offline: '离线',
-  refreshLabel: '刷新状态和日志',
-  refreshTooltip: '重新读取状态、健康诊断和日志',
+  refreshLabel: '刷新状态',
+  refreshTooltip: '重新读取微信桥状态和健康诊断',
   loading: '正在加载状态',
   loadingStatus: '正在读取微信桥状态…',
   langZh: '中文',
@@ -141,7 +131,6 @@ const ZH: UiStrings = {
   langZhTooltip: '切换到中文界面',
   langEnTooltip: '切换到英文界面',
   updatedPrefix: '更新于',
-  dataDirLabel: '数据目录',
   noticeDone: '完成',
   noticeWarning: '提示',
   noticeFailed: '失败',
@@ -150,7 +139,7 @@ const ZH: UiStrings = {
   daemonOnline: '在线',
   daemonOnlineStatusFailed: '在线（状态查询失败）',
   daemonOffline: '离线',
-  botNameLabel: '机器人名称',
+  botNameLabel: '机器人',
   accountLabel: '微信账号',
   ownerLabel: '绑定主人',
   ownerNotBound: '未绑定',
@@ -160,58 +149,45 @@ const ZH: UiStrings = {
   contextLabel: '上下文令牌',
   contextPresent: '已有',
   contextNone: '没有',
-  contextHint: '上下文令牌是微信桥回复微信消息时用的；没有它时，微信桥可能无法回复消息。',
-  detailsLabel: '详细信息',
-  offlineTitle: '微信桥服务离线',
-  offlineFallback: '连不上本机的微信桥服务（orca-im-bridge）。',
-  offlineHint:
-    '计划任务 com.orca.bot.im-bridge.weixin 可能没有在运行；可以在终端里运行 wx-ctl status 查看，或者看下面的日志。',
+  contextHint: '上下文令牌是微信桥把回复发回微信时用的凭证，一般由微信桥自动管理；没有它时可能发不出回复。',
+  contextInfoLabel: '上下文令牌说明',
+  dataDirLabel: '数据目录',
+  offlineFallbackTitle: '微信桥服务离线',
   statusErrorTitle: '微信桥返回了错误',
   statusErrorFallback: '查询状态失败。',
   healthTitle: '健康诊断',
   healthSource: '读取 state/sessions.json',
-  healthUnavailableTitle: '读不到对话状态',
   healthOkTitle: '一切正常',
   healthOkDetail: '没有卡住的消息、没有被暂停的模型，也没有等待重新检查的模型对话。',
+  healthInfoLabel: '健康诊断说明',
+  healthUnavailableTitle: '读不到对话状态',
   bindingsTitle: '模型与对话的对应关系',
   boundSessionsPrefix: '已绑定的对话：',
   currentTag: '（当前）',
   listSeparator: '、',
   actionsTitle: '操作',
-  groupSend: '发送消息',
-  groupSession: '会话',
-  groupModel: '模型',
-  messageLabel: '消息内容（Markdown，会以管家身份发到绑定主人的微信）',
-  messagePlaceholder: '输入要发到微信的消息…',
+  messageLabel: '消息内容（Markdown）',
+  messagePlaceholder: '会以管家身份发到绑定主人的微信…',
   sendButton: '发送',
   sendEmpty: '请先输入要发送的消息。',
   newSessionButton: '换新会话',
   newSessionTooltip: '相当于在微信里发 /new：清掉卡住的待确认，并开一段新对话',
   pendingBadge: (count) => `有 ${count} 条待确认`,
-  pendingHintTitle: (count) => `有 ${count} 条上一轮消息没确认（可能卡住了）`,
-  pendingHintDetail: '点「换新会话」就能清掉它，并开一段新对话。',
-  sessionHelp: '「换新会话」相当于在微信里发 /new：清掉卡住的待确认，并开一段新对话。',
-  compactButton: '压缩上下文 /compact',
-  compactTooltip: '把当前对话压缩成摘要，腾出上下文空间（同微信里的 /compact）',
-  clearButton: '清空上下文 /clear',
-  clearTooltip: '清空当前对话的上下文，重新开始（同微信里的 /clear）',
-  compactLabel: '压缩时要保留的重点（可不填）',
-  compactPlaceholder: '例如：保留最近的模型切换和待办',
-  modelLabelInput: '模型：填 default / claude / codex / gemini，或 agent:model[:effort]',
-  modelPlaceholder: '例如 default、claude、claude:claude-opus-4-5:high',
+  sessionHelp: '相当于在微信里发 /new：清掉卡住的待确认，并开一段新对话。',
+  modelLabelInput: '切换模型',
+  modelPlaceholder: 'default、claude、codex、gemini 或 agent:model[:effort]',
+  modelHint: '例如 claude:claude-opus-4-5:high（agent:model[:effort]）',
   modelEmpty: '请先填写要切换的模型（预设名，或 agent:model[:effort]）。',
   switchModelButton: '切换模型',
   switchModelTooltip: '切换到填写的模型（同微信里的 /model <模型>）',
-  actionsOfflineHint: '微信桥服务离线时不能操作；请先恢复计划任务或服务，然后点右上角刷新。',
-  logsTitle: (maxLines) => `日志（最近 ${maxLines} 行）`,
-  logsLocalOnly: '只在本机显示',
-  logTabsLabel: '日志文件',
-  logBridgeTab: 'bridge.log',
-  logErrorTab: '错误日志 bridge.error.log',
-  readingLogs: '正在读取日志…',
-  emptyBridgeLog: '（logs/bridge.log 不存在或为空）',
-  emptyErrorLog: '（logs/bridge.error.log 不存在或为空）',
-  logsFootnote: '日志里可能包含聊天信息，请不要公开发布。面板不会显示 IPC 令牌，也不会读取 config.json。',
+  moreTitle: '更多操作：压缩 / 清空上下文',
+  compactButton: '压缩上下文 /compact',
+  compactTooltip: '把当前对话压缩成摘要，腾出上下文空间（同微信里的 /compact）',
+  compactLabel: '压缩时要保留的重点（可不填）',
+  compactPlaceholder: '例如：保留最近的模型切换和待办',
+  clearButton: '清空上下文 /clear',
+  clearTooltip: '清空当前对话的上下文，重新开始（同微信里的 /clear）',
+  actionsOfflineHint: '微信桥服务离线时不能操作；恢复后点右上角刷新。',
   refreshFailedPrefix: '刷新失败：',
   actionFailedPrefix: '操作失败：',
   timeoutMessage: '等待微信桥响应超时；操作可能仍在桥那边执行，请稍后刷新查看结果。',
@@ -221,11 +197,12 @@ const ZH: UiStrings = {
 
 const EN: UiStrings = {
   title: 'WeChat Bridge',
-  subtitle: 'Status and actions for the background service that connects WeChat messages to Orca (orca-im-bridge)',
+  subtitle: 'Connects WeChat messages to Orca through the local orca-im-bridge service',
+  metaGlobal: 'Global, independent of the current branch',
   online: 'Online',
   offline: 'Offline',
-  refreshLabel: 'Refresh status and logs',
-  refreshTooltip: 'Re-read status, health check and logs',
+  refreshLabel: 'Refresh status',
+  refreshTooltip: 'Re-read status and health check',
   loading: 'Loading status',
   loadingStatus: 'Reading WeChat bridge status…',
   langZh: '中文',
@@ -233,7 +210,6 @@ const EN: UiStrings = {
   langZhTooltip: 'Switch to Chinese',
   langEnTooltip: 'Switch to English',
   updatedPrefix: 'Updated',
-  dataDirLabel: 'Data folder',
   noticeDone: 'Done',
   noticeWarning: 'Notice',
   noticeFailed: 'Failed',
@@ -242,7 +218,7 @@ const EN: UiStrings = {
   daemonOnline: 'Online',
   daemonOnlineStatusFailed: 'Online (status check failed)',
   daemonOffline: 'Offline',
-  botNameLabel: 'Bot name',
+  botNameLabel: 'Bot',
   accountLabel: 'WeChat account',
   ownerLabel: 'Bound owner',
   ownerNotBound: 'Not bound',
@@ -252,63 +228,45 @@ const EN: UiStrings = {
   contextLabel: 'Context token',
   contextPresent: 'Present',
   contextNone: 'None',
-  contextHint: 'The context token is what the bridge uses to reply on WeChat; without it the bridge may not be able to answer messages.',
-  detailsLabel: 'Details',
-  offlineTitle: 'Bridge service offline',
-  offlineFallback: 'Could not reach the local WeChat bridge service (orca-im-bridge).',
-  offlineHint:
-    'The scheduled task com.orca.bot.im-bridge.weixin may not be running; check with wx-ctl status in a terminal, or read the logs below.',
+  contextHint: 'The context token is what the bridge uses to reply on WeChat and is managed automatically; without it replies may not go through.',
+  contextInfoLabel: 'About the context token',
+  dataDirLabel: 'Data folder',
+  offlineFallbackTitle: 'Bridge service offline',
   statusErrorTitle: 'The bridge returned an error',
   statusErrorFallback: 'The status check failed.',
   healthTitle: 'Health check',
   healthSource: 'Reads state/sessions.json',
-  healthUnavailableTitle: "Can't read conversation state",
   healthOkTitle: 'All good',
   healthOkDetail: 'No stuck messages, no paused model and no model chat waiting for a re-check.',
+  healthInfoLabel: 'About the health check',
+  healthUnavailableTitle: "Can't read conversation state",
   bindingsTitle: 'Models and their conversations',
   boundSessionsPrefix: 'Bound chats: ',
   currentTag: ' (current)',
   listSeparator: ', ',
   actionsTitle: 'Actions',
-  groupSend: 'Send a message',
-  groupSession: 'Conversation',
-  groupModel: 'Model',
-  messageLabel: "Message (Markdown, sent to the bound owner's WeChat as the bot)",
-  messagePlaceholder: 'Type a message to send to WeChat…',
+  messageLabel: 'Message (Markdown)',
+  messagePlaceholder: "Sent to the bound owner's WeChat as the bot…",
   sendButton: 'Send',
   sendEmpty: 'Type a message to send first.',
   newSessionButton: 'New chat',
-  newSessionTooltip:
-    'Same as sending /new in WeChat: clears a stuck unconfirmed message and starts a new conversation',
+  newSessionTooltip: 'Same as sending /new in WeChat: clears a stuck unconfirmed message and starts a new conversation',
   pendingBadge: (count) => (count === 1 ? '1 unconfirmed' : `${count} unconfirmed`),
-  pendingHintTitle: (count) =>
-    count === 1
-      ? '1 message from last turn is unconfirmed (possibly stuck)'
-      : `${count} messages from last turn are unconfirmed (possibly stuck)`,
-  pendingHintDetail: 'Click "New chat" to clear it and start a new conversation.',
-  sessionHelp: '"New chat" is the same as sending /new in WeChat: it clears a stuck unconfirmed message and starts a new conversation.',
-  compactButton: 'Compact context /compact',
-  compactTooltip: 'Summarise the current conversation to free up context (same as /compact in WeChat)',
-  clearButton: 'Clear context /clear',
-  clearTooltip: 'Clear the current conversation context and start over (same as /clear in WeChat)',
-  compactLabel: 'What to keep when compacting (optional)',
-  compactPlaceholder: 'e.g. keep recent model switches and TODOs',
-  modelLabelInput: 'Model: default / claude / codex / gemini, or agent:model[:effort]',
-  modelPlaceholder: 'e.g. default, claude, claude:claude-opus-4-5:high',
+  sessionHelp: 'Same as sending /new in WeChat: clears a stuck unconfirmed message and starts a new conversation.',
+  modelLabelInput: 'Switch model',
+  modelPlaceholder: 'default, claude, codex, gemini or agent:model[:effort]',
+  modelHint: 'e.g. claude:claude-opus-4-5:high (agent:model[:effort])',
   modelEmpty: 'Enter a model to switch to (a preset name, or agent:model[:effort]).',
   switchModelButton: 'Switch model',
   switchModelTooltip: 'Switch to the model you entered (same as /model <model> in WeChat)',
-  actionsOfflineHint:
-    'Actions are unavailable while the bridge service is offline; restore the scheduled task or service, then refresh in the top-right corner.',
-  logsTitle: (maxLines) => `Logs (last ${maxLines} lines)`,
-  logsLocalOnly: 'Shown only in this local panel',
-  logTabsLabel: 'Log file',
-  logBridgeTab: 'bridge.log',
-  logErrorTab: 'Error log bridge.error.log',
-  readingLogs: 'Reading logs…',
-  emptyBridgeLog: '(logs/bridge.log is missing or empty)',
-  emptyErrorLog: '(logs/bridge.error.log is missing or empty)',
-  logsFootnote: 'Logs may contain chat metadata; do not share them publicly. The panel never shows the IPC token and never reads config.json.',
+  moreTitle: 'More actions: compact / clear context',
+  compactButton: 'Compact context /compact',
+  compactTooltip: 'Summarise the current conversation to free up context (same as /compact in WeChat)',
+  compactLabel: 'What to keep when compacting (optional)',
+  compactPlaceholder: 'e.g. keep recent model switches and TODOs',
+  clearButton: 'Clear context /clear',
+  clearTooltip: 'Clear the current conversation context and start over (same as /clear in WeChat)',
+  actionsOfflineHint: 'Actions are unavailable while the bridge service is offline; refresh in the top-right corner once it is back.',
   refreshFailedPrefix: 'Refresh failed: ',
   actionFailedPrefix: 'Action failed: ',
   timeoutMessage:
@@ -352,81 +310,141 @@ export function sessionStateText(lang: UiLanguage, raw: string): string {
   return SESSION_STATE[lang][key] ?? raw
 }
 
-/** Why the bridge could not be reached, in plain words. */
-export function offlineText(lang: UiLanguage, info: OfflineInfo | undefined): string {
-  if (!info) {
-    return lang === 'zh-CN' ? ZH.offlineFallback : EN.offlineFallback
-  }
-  const d = info.detail
+/** Short title of the offline callout: what went wrong, without the technical wording. */
+export function offlineTitle(lang: UiLanguage, info: OfflineInfo | undefined): string {
+  const code = info?.code ?? 'unknown'
   if (lang === 'zh-CN') {
-    switch (info.code) {
+    switch (code) {
       case 'endpoint_missing':
-        return '没找到 state/bridge.endpoint.json：微信桥服务可能没有在运行'
+        return '没检测到本机微信桥'
       case 'endpoint_unreadable':
-        return `读取 state/bridge.endpoint.json 失败（${d || '读取失败'}）`
+        return '读不到微信桥的连接信息'
       case 'endpoint_invalid_json':
-        return 'state/bridge.endpoint.json 内容损坏（不是合法的 JSON）'
+        return '微信桥的连接信息损坏'
       case 'endpoint_invalid':
-        return 'state/bridge.endpoint.json 内容不对（需要 127.0.0.1 的端口和令牌）'
+        return '微信桥的连接信息不对'
       case 'connection_refused':
-        return '连不上微信桥服务（连接被拒绝）：服务可能没在运行，或者端点文件已经过期'
-      case 'connection_reset':
-        return '微信桥服务中断了连接'
-      case 'connect_timeout':
-        return '连接微信桥服务超时'
       case 'connect_error':
-        return `连不上微信桥服务（${d || '未知错误'}）`
-      case 'request_too_large':
-        return '请求内容超过 256 KiB 上限'
-      case 'response_too_large':
-        return '服务返回的内容超过 256 KiB 上限'
-      case 'response_invalid_json':
-        return '服务返回的内容不是合法的 JSON'
-      case 'response_not_object':
-        return '服务返回的内容格式不对'
+        return '连不上微信桥服务'
+      case 'connection_reset':
       case 'connection_closed':
-        return '微信桥服务关闭了连接'
+        return '微信桥断开了连接'
+      case 'connect_timeout':
       case 'timeout':
-        return '等待微信桥服务回应超时'
+        return '微信桥没有回应'
+      case 'request_too_large':
+        return '要发送的内容太长'
+      case 'response_too_large':
+      case 'response_invalid_json':
+      case 'response_not_object':
+        return '微信桥返回的内容异常'
       case 'refresh_failed':
         return '刷新状态失败'
       default:
-        return `微信桥服务没有回应${d ? `（${d}）` : ''}`
+        return ZH.offlineFallbackTitle
     }
   }
-  switch (info.code) {
+  switch (code) {
     case 'endpoint_missing':
-      return 'state/bridge.endpoint.json not found: the bridge service may not be running'
+      return 'Weixin bridge not found'
     case 'endpoint_unreadable':
-      return `Could not read state/bridge.endpoint.json (${d || 'read failed'})`
+      return "Can't read the bridge connection file"
     case 'endpoint_invalid_json':
-      return 'state/bridge.endpoint.json is not valid JSON'
+      return 'Bridge connection file is damaged'
     case 'endpoint_invalid':
-      return 'state/bridge.endpoint.json is invalid (expected a 127.0.0.1 port and token)'
+      return 'Bridge connection file is not valid'
     case 'connection_refused':
-      return 'Could not connect to the bridge service (connection refused): it may not be running, or the endpoint file is stale'
-    case 'connection_reset':
-      return 'The bridge service reset the connection'
-    case 'connect_timeout':
-      return 'Connecting to the bridge service timed out'
     case 'connect_error':
-      return `Could not connect to the bridge service (${d || 'unknown error'})`
-    case 'request_too_large':
-      return 'Request exceeds the 256 KiB limit'
-    case 'response_too_large':
-      return 'Daemon response exceeds the 256 KiB limit'
-    case 'response_invalid_json':
-      return 'The bridge returned invalid JSON'
-    case 'response_not_object':
-      return 'The bridge returned a non-object response'
+      return "Can't reach the WeChat bridge"
+    case 'connection_reset':
     case 'connection_closed':
-      return 'The bridge service closed the connection'
+      return 'The bridge dropped the connection'
+    case 'connect_timeout':
     case 'timeout':
-      return 'Timed out waiting for the bridge service to respond'
+      return 'The bridge did not respond'
+    case 'request_too_large':
+      return 'The content is too large'
+    case 'response_too_large':
+    case 'response_invalid_json':
+    case 'response_not_object':
+      return 'The bridge returned an unexpected answer'
     case 'refresh_failed':
-      return 'Failed to refresh status'
+      return 'Could not refresh the status'
     default:
-      return `The bridge service did not respond${d ? ` (${d})` : ''}`
+      return EN.offlineFallbackTitle
+  }
+}
+
+/**
+ * Why the bridge could not be reached: one plain sentence plus one next step. Raw system detail
+ * (an errno code) is kept in parentheses only where it helps.
+ */
+export function offlineText(lang: UiLanguage, info: OfflineInfo | undefined): string {
+  const code = info?.code ?? 'unknown'
+  const d = info?.detail
+  if (lang === 'zh-CN') {
+    switch (code) {
+      case 'endpoint_missing':
+        return '请先安装并登录 orca-im-bridge（微信桥服务），装好后再点右上角刷新。'
+      case 'endpoint_unreadable':
+        return `读取 state/bridge.endpoint.json 失败（${d || '读取失败'}）：请检查数据目录权限，然后点右上角刷新。`
+      case 'endpoint_invalid_json':
+        return '连接信息文件坏了：请重新登录 orca-im-bridge 生成新的连接信息，然后点右上角刷新。'
+      case 'endpoint_invalid':
+        return '连接信息不对：请重新登录 orca-im-bridge 生成新的连接信息，然后点右上角刷新。'
+      case 'connection_refused':
+        return '微信桥服务可能没有在运行（比如计划任务停了）。请在终端运行 wx-ctl status 查看，恢复后点右上角刷新。'
+      case 'connection_reset':
+      case 'connection_closed':
+        return '请等几秒再点右上角刷新；如果一直这样，在终端运行 wx-ctl status 检查服务。'
+      case 'connect_timeout':
+      case 'timeout':
+        return '服务可能正忙（例如在校验模型），请等几秒再点右上角刷新。'
+      case 'connect_error':
+        return `连不上本机的微信桥服务（${d || '未知错误'}）：请确认 orca-im-bridge 正在运行，然后点右上角刷新。`
+      case 'request_too_large':
+        return '内容超过 256 KiB 上限，请缩短后重试。'
+      case 'response_too_large':
+        return '返回的内容超过 256 KiB 上限：请点右上角刷新重试。'
+      case 'response_invalid_json':
+      case 'response_not_object':
+        return '返回的内容看不懂：请点右上角刷新重试；如果一直这样，重启 orca-im-bridge 服务。'
+      case 'refresh_failed':
+        return '可能没有连上微信桥服务：请点右上角刷新重试。'
+      default:
+        return `连不上本机的微信桥服务（orca-im-bridge）${d ? `（${d}）` : ''}：请确认或重启 orca-im-bridge，然后点右上角刷新。`
+    }
+  }
+  switch (code) {
+    case 'endpoint_missing':
+      return 'Install and sign in to orca-im-bridge (the WeChat bridge service) first, then refresh in the top-right corner.'
+    case 'endpoint_unreadable':
+      return `Could not read state/bridge.endpoint.json (${d || 'read failed'}): check the data folder permissions, then refresh in the top-right corner.`
+    case 'endpoint_invalid_json':
+      return 'The connection file is damaged: sign in to orca-im-bridge again to create a new one, then refresh in the top-right corner.'
+    case 'endpoint_invalid':
+      return 'The connection file is not valid: sign in to orca-im-bridge again to create a new one, then refresh in the top-right corner.'
+    case 'connection_refused':
+      return 'The bridge service may not be running (for example its scheduled task stopped). Run wx-ctl status in a terminal, then refresh in the top-right corner.'
+    case 'connection_reset':
+    case 'connection_closed':
+      return 'Wait a few seconds and refresh in the top-right corner; if it keeps happening, run wx-ctl status to check the service.'
+    case 'connect_timeout':
+    case 'timeout':
+      return 'The service may be busy (for example verifying the model); wait a few seconds and refresh in the top-right corner.'
+    case 'connect_error':
+      return `Could not connect to the local bridge service (${d || 'unknown error'}): make sure orca-im-bridge is running, then refresh in the top-right corner.`
+    case 'request_too_large':
+      return 'The content exceeds the 256 KiB limit; shorten it and try again.'
+    case 'response_too_large':
+      return 'The answer exceeds the 256 KiB limit; refresh in the top-right corner to try again.'
+    case 'response_invalid_json':
+    case 'response_not_object':
+      return 'The answer could not be read: refresh in the top-right corner, and restart orca-im-bridge if it keeps happening.'
+    case 'refresh_failed':
+      return 'The bridge service may be unreachable; refresh in the top-right corner to try again.'
+    default:
+      return `Could not reach the local WeChat bridge service (orca-im-bridge)${d ? ` (${d})` : ''}: make sure orca-im-bridge is running, then refresh in the top-right corner.`
   }
 }
 

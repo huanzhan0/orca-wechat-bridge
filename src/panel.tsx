@@ -1,16 +1,18 @@
 // The sidebar panel (components UI). No build step: Orca strips the types and compiles the JSX
 // when the panel loads. State lives in atoms; the worker answers plugin.request and pushes
 // `wechat.state` posts. Every piece of copy comes from src/i18n.ts, so the language toggle in
-// the header re-renders the whole panel immediately.
+// the header re-renders the whole panel immediately. The layout is deliberately compact: a
+// two-column status grid, a one-line health check when all is well, and the technical details
+// folded away.
 import {
   atom,
   Badge,
+  Box,
   Button,
   Callout,
-  Card,
-  Code,
-  CodeView,
+  Collapsible,
   env,
+  Grid,
   Heading,
   IconButton,
   Input,
@@ -23,10 +25,7 @@ import {
   settings,
   Spinner,
   Stack,
-  Tab,
-  Tabs,
   Text,
-  type KeyValueItem,
   type PanelContext
 } from 'orca'
 import {
@@ -35,22 +34,18 @@ import {
   normalizeLanguageSetting,
   noticeTitle,
   offlineText,
+  offlineTitle,
   problemText,
   resolveUiLanguage,
   sessionStateText,
   uiStrings
 } from './i18n'
-import type {
-  LanguageSetting,
-  UiLanguage,
-  WeChatActionResult,
-  WeChatLogs,
-  WeChatSnapshot
-} from './protocol'
+import type { LanguageSetting, UiLanguage, WeChatActionResult, WeChatSnapshot } from './protocol'
+
+type Tone = 'neutral' | 'accent' | 'success' | 'warning' | 'danger'
 
 /** Last snapshot the worker reported; null until the first answer. */
 const snapshotAtom = atom<WeChatSnapshot | null>(null)
-const logsAtom = atom<WeChatLogs | null>(null)
 const busyAtom = atom(false)
 /** The persisted `language` setting: auto / zh-CN / en. */
 const languageAtom = atom<LanguageSetting>('auto')
@@ -59,7 +54,6 @@ const noticeAtom = atom<Notice | null>(null)
 const messageAtom = atom('')
 const modelAtom = atom('')
 const compactAtom = atom('')
-const logTabAtom = atom('bridge')
 
 type NoticeKey =
   | 'send-empty'
@@ -141,7 +135,6 @@ async function refreshAll(): Promise<void> {
       const answer = await plugin.request('wechat.refresh', { uiLang }, { timeoutMs: 60000 })
       lastReportedUiLang = uiLang
       set(snapshotAtom, answer.snapshot)
-      set(logsAtom, answer.logs)
       if (currentUiLang() === uiLang) break
     }
   } catch (err) {
@@ -264,17 +257,54 @@ function clockTime(ms: number): string {
   return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
 }
 
+/** One label/value cell of the compact two-column status grid. */
+function statusCell(
+  label: string,
+  value: string,
+  options?: {
+    tone?: Tone
+    muted?: boolean
+    truncate?: boolean
+    info?: { label: string; tooltip: string }
+  }
+) {
+  return (
+    <Stack gap="none">
+      <Row gap="xs" align="center">
+        <Text muted size="xs">
+          {label}
+        </Text>
+        {options?.info && (
+          <IconButton
+            icon="info"
+            size="xs"
+            variant="ghost"
+            label={options.info.label}
+            tooltip={options.info.tooltip}
+          />
+        )}
+      </Row>
+      <Text
+        size="sm"
+        tone={options?.tone ?? 'neutral'}
+        muted={options?.muted ?? false}
+        truncate={options?.truncate ?? true}
+      >
+        {value}
+      </Text>
+    </Stack>
+  )
+}
+
 export default function Panel() {
   const lang = currentUiLang()
   const t = uiStrings(lang)
   const snap = read(snapshotAtom)
-  const logs = read(logsAtom)
   const busy = read(busyAtom)
   const notice = read(noticeAtom)
   const message = read(messageAtom)
   const model = read(modelAtom)
   const compactFocus = read(compactAtom)
-  const logTab = read(logTabAtom)
 
   const langToggle = (
     <Row gap="xs" align="center">
@@ -301,7 +331,7 @@ export default function Panel() {
 
   if (snap === null) {
     return (
-      <Stack gap="md">
+      <Stack gap="sm">
         <Row justify="between" align="center" gap="xs" wrap>
           <Heading>{t.title}</Heading>
           <Row gap="xs" align="center">
@@ -333,78 +363,73 @@ export default function Panel() {
   const canSession = canAct && statusOk
   const sessions = statusOk && status?.sessions ? status.sessions : []
   const pendingCount = diag.pending.length
+  const offlineReason = snap.offlineReason ?? { code: 'unknown' as const }
+  const showBindings = (diag.available && diag.bindings.length > 0) || sessions.length > 1
+  const healthOk = diag.available && diag.problems.length === 0
 
-  const statusItems: KeyValueItem[] =
-    statusOk && status
-      ? [
-          { label: t.daemonLabel, value: t.daemonOnline, tone: 'success' },
-          { label: t.botNameLabel, value: status.botName || '—' },
-          { label: t.accountLabel, value: status.accountId || '—', code: true },
-          { label: t.ownerLabel, value: status.ownerMasked || t.ownerNotBound },
-          {
-            label: t.modelLabel,
-            value:
-              status.modelLabel && status.activeModel
-                ? `${status.modelLabel} · ${status.activeModel}`
-                : status.modelLabel || status.activeModel || '—'
-          },
-          {
-            label: t.sessionLabel,
-            value: status.sessionShort
-              ? `${status.sessionShort}${status.sessionState ? ` · ${sessionStateText(lang, status.sessionState)}` : ''}`
-              : t.sessionNone,
-            code: !!status.sessionShort
-          },
-          {
-            label: t.contextLabel,
-            value: status.hasContext ? t.contextPresent : t.contextNone,
-            tone: status.hasContext ? 'success' : 'neutral'
-          }
-        ]
-      : [
-          {
-            label: t.daemonLabel,
-            value: online ? t.daemonOnlineStatusFailed : t.daemonOffline,
-            tone: online ? 'warning' : 'danger'
-          },
-          {
-            label: t.detailsLabel,
-            value: online
-              ? status?.error || t.statusErrorFallback
-              : offlineText(lang, snap.offlineReason ?? { code: 'unknown' })
-          }
-        ]
+  const statusCells = statusOk && status
+    ? [
+        statusCell(t.daemonLabel, t.daemonOnline, { tone: 'success' }),
+        statusCell(t.botNameLabel, status.botName || '—'),
+        statusCell(t.accountLabel, status.accountId || '—'),
+        statusCell(t.ownerLabel, status.ownerMasked || t.ownerNotBound),
+        statusCell(
+          t.modelLabel,
+          status.modelLabel && status.activeModel
+            ? `${status.modelLabel} · ${status.activeModel}`
+            : status.modelLabel || status.activeModel || '—'
+        ),
+        statusCell(
+          t.sessionLabel,
+          status.sessionShort
+            ? `${status.sessionShort}${status.sessionState ? ` · ${sessionStateText(lang, status.sessionState)}` : ''}`
+            : t.sessionNone
+        ),
+        statusCell(t.contextLabel, status.hasContext ? t.contextPresent : t.contextNone, {
+          tone: status.hasContext ? 'success' : 'neutral',
+          info: { label: t.contextInfoLabel, tooltip: t.contextHint }
+        }),
+        statusCell(t.dataDirLabel, snap.dataDirLabel, { muted: true })
+      ]
+    : [
+        statusCell(
+          t.daemonLabel,
+          online ? t.daemonOnlineStatusFailed : t.daemonOffline,
+          { tone: online ? 'warning' : 'danger' }
+        ),
+        statusCell(t.dataDirLabel, snap.dataDirLabel, { muted: true })
+      ]
 
   return (
-    <Stack gap="md">
-      <Row justify="between" align="center" gap="xs" wrap>
-        <Row gap="sm" align="center">
-          <Heading>{t.title}</Heading>
-          <Badge tone={online ? (diag.problems.length > 0 ? 'warning' : 'success') : 'danger'}>
-            {online ? t.online : t.offline}
-          </Badge>
+    <Stack gap="sm">
+      <Stack gap="xs">
+        <Row justify="between" align="center" gap="xs" wrap>
+          <Row gap="sm" align="center">
+            <Heading>{t.title}</Heading>
+            <Badge tone={online ? (diag.problems.length > 0 ? 'warning' : 'success') : 'danger'}>
+              {online ? t.online : t.offline}
+            </Badge>
+          </Row>
+          <Row gap="xs" align="center">
+            {langToggle}
+            <IconButton
+              icon="refresh"
+              label={t.refreshLabel}
+              tooltip={t.refreshTooltip}
+              variant="ghost"
+              size="sm"
+              disabled={busy}
+              onPress={() => void refreshAll()}
+            />
+          </Row>
         </Row>
-        <Row gap="xs" align="center">
-          {langToggle}
-          <IconButton
-            icon="refresh"
-            label={t.refreshLabel}
-            tooltip={t.refreshTooltip}
-            variant="ghost"
-            size="sm"
-            disabled={busy}
-            onPress={() => void refreshAll()}
-          />
-        </Row>
-      </Row>
-
-      <Text muted size="xs">
-        {t.subtitle}
-      </Text>
-
-      <Text muted size="xs">
-        {t.updatedPrefix} {clockTime(snap.fetchedAt)} · {t.dataDirLabel} <Code>{snap.dataDirLabel}</Code>
-      </Text>
+        <Text muted size="xs">
+          {t.subtitle}
+        </Text>
+        <Text muted size="xs">
+          {t.updatedPrefix} {clockTime(snap.fetchedAt)} · {t.metaGlobal}
+        </Text>
+      </Stack>
 
       {notice && (
         <Callout tone={notice.tone} title={noticeTitle(lang, notice.tone)}>
@@ -412,46 +437,52 @@ export default function Panel() {
         </Callout>
       )}
 
-      <Card title={t.statusTitle}>
-        <Stack gap="sm">
-          {!online && (
-            <Callout tone="danger" title={t.offlineTitle} icon="warning">
-              <Text size="sm">{offlineText(lang, snap.offlineReason ?? { code: 'unknown' })}</Text>
-              <Text size="sm" muted>
-                {t.offlineHint}
-              </Text>
-            </Callout>
-          )}
-          {online && status && !status.ok && (
-            <Callout tone="warning" title={t.statusErrorTitle} icon="warning">
-              <Text size="sm">{status.error || t.statusErrorFallback}</Text>
-            </Callout>
-          )}
-          <KeyValue items={statusItems} />
-          {statusOk && (
-            <Text muted size="xs">
-              {t.contextHint}
-            </Text>
-          )}
-        </Stack>
-      </Card>
+      <Stack gap="xs">
+        <Heading level={3}>{t.statusTitle}</Heading>
+        {!online && (
+          <Callout tone="danger" title={offlineTitle(lang, offlineReason)} icon="warning">
+            <Text size="sm">{offlineText(lang, offlineReason)}</Text>
+          </Callout>
+        )}
+        {online && status && !status.ok && (
+          <Callout tone="warning" title={t.statusErrorTitle} icon="warning">
+            <Text size="sm">{status.error || t.statusErrorFallback}</Text>
+          </Callout>
+        )}
+        <Box padding="sm" border radius="md" background="card">
+          <Grid columns={2} gap="sm">
+            {statusCells}
+          </Grid>
+        </Box>
+      </Stack>
 
-      <Stack gap="sm">
-        <Row justify="between" align="center" gap="sm">
-          <Heading level={3}>{t.healthTitle}</Heading>
+      <Stack gap="xs">
+        <Row justify="between" align="center" gap="sm" wrap>
+          <Row gap="xs" align="center">
+            <Heading level={3}>{t.healthTitle}</Heading>
+            {healthOk && (
+              <>
+                <Badge tone="success">{t.healthOkTitle}</Badge>
+                <IconButton
+                  icon="info"
+                  size="xs"
+                  variant="ghost"
+                  label={t.healthInfoLabel}
+                  tooltip={t.healthOkDetail}
+                />
+              </>
+            )}
+          </Row>
           <Text muted size="xs">
             {t.healthSource}
           </Text>
         </Row>
-        {!diag.available ? (
+        {!diag.available && (
           <Callout tone="warning" title={t.healthUnavailableTitle} icon="info">
             <Text size="sm">{diagnosticsErrorText(lang, diag.error)}</Text>
           </Callout>
-        ) : diag.problems.length === 0 ? (
-          <Callout tone="success" title={t.healthOkTitle} icon="check">
-            <Text size="sm">{t.healthOkDetail}</Text>
-          </Callout>
-        ) : (
+        )}
+        {diag.available &&
           diag.problems.map((problem, index) => {
             const text = problemText(lang, problem)
             return (
@@ -459,35 +490,37 @@ export default function Panel() {
                 <Text size="sm">{text.detail}</Text>
               </Callout>
             )
-          })
-        )}
-        {diag.available && diag.bindings.length > 0 && (
-          <Card title={t.bindingsTitle}>
-            <KeyValue
-              items={diag.bindings.map((binding) => ({
-                label: binding.model,
-                value: binding.request ? `${binding.short} · ${binding.request}` : binding.short,
-                code: true
-              }))}
-            />
-          </Card>
-        )}
-        {sessions.length > 1 && (
-          <Text muted size="xs">
-            {t.boundSessionsPrefix}
-            {sessions
-              .map((row) => `${row.model}→${row.short}${row.current ? t.currentTag : ''}`)
-              .join(t.listSeparator)}
-          </Text>
+          })}
+        {showBindings && (
+          <Collapsible title={t.bindingsTitle} defaultOpen={false}>
+            <Stack gap="xs">
+              {diag.available && diag.bindings.length > 0 && (
+                <KeyValue
+                  items={diag.bindings.map((binding) => ({
+                    label: binding.model,
+                    value: binding.request ? `${binding.short} · ${binding.request}` : binding.short,
+                    code: true
+                  }))}
+                />
+              )}
+              {sessions.length > 1 && (
+                <Text muted size="xs">
+                  {t.boundSessionsPrefix}
+                  {sessions
+                    .map((row) => `${row.model}→${row.short}${row.current ? t.currentTag : ''}`)
+                    .join(t.listSeparator)}
+                </Text>
+              )}
+            </Stack>
+          </Collapsible>
         )}
       </Stack>
 
-      <Card title={t.actionsTitle}>
-        <Stack gap="md">
-          <Stack gap="xs">
-            <Text weight="semibold" size="sm">
-              {t.groupSend}
-            </Text>
+      <Stack gap="sm">
+        <Heading level={3}>{t.actionsTitle}</Heading>
+
+        <Row gap="xs" align="end">
+          <Box grow>
             <Input
               label={t.messageLabel}
               value={message}
@@ -496,54 +529,86 @@ export default function Panel() {
               onChange={(value) => set(messageAtom, value)}
               onSubmit={() => void sendMessage()}
             />
-            <Row gap="xs" wrap>
-              <Button
-                icon="next"
-                disabled={!canAct || message.trim().length === 0}
-                onPress={() => void sendMessage()}
-              >
-                {t.sendButton}
-              </Button>
-            </Row>
-          </Stack>
+          </Box>
+          <Button
+            icon="next"
+            disabled={!canAct || message.trim().length === 0}
+            onPress={() => void sendMessage()}
+          >
+            {t.sendButton}
+          </Button>
+        </Row>
 
-          <Separator />
+        <Stack gap="xs">
+          <Row gap="xs" align="center" wrap>
+            <Button
+              variant="solid"
+              icon="add"
+              tooltip={t.newSessionTooltip}
+              disabled={!canSession}
+              onPress={() => void newSession()}
+            >
+              {t.newSessionButton}
+            </Button>
+            {pendingCount > 0 && <Badge tone="danger">{t.pendingBadge(pendingCount)}</Badge>}
+          </Row>
+          <Text muted size="xs">
+            {t.sessionHelp}
+          </Text>
+        </Stack>
 
-          <Stack gap="xs">
-            <Text weight="semibold" size="sm">
-              {t.groupSession}
-            </Text>
+        <Separator />
+
+        <Stack gap="xs">
+          <Row gap="xs" align="end">
+            <Box grow>
+              <Input
+                label={t.modelLabelInput}
+                value={model}
+                placeholder={t.modelPlaceholder}
+                disabled={!canSession}
+                onChange={(value) => set(modelAtom, value)}
+                onSubmit={() => void switchModel()}
+              />
+            </Box>
+            <Button
+              variant="outline"
+              icon="branch"
+              tooltip={t.switchModelTooltip}
+              disabled={!canSession || model.trim().length === 0}
+              onPress={() => void switchModel()}
+            >
+              {t.switchModelButton}
+            </Button>
+          </Row>
+          <Text muted size="xs">
+            {t.modelHint}
+          </Text>
+        </Stack>
+
+        <Collapsible title={t.moreTitle} defaultOpen={false}>
+          <Stack gap="sm">
+            <Stack gap="xs">
+              <Row gap="xs" wrap align="center">
+                <Button
+                  variant="outline"
+                  icon="layers"
+                  tooltip={t.compactTooltip}
+                  disabled={!canSession}
+                  onPress={() => void compact()}
+                >
+                  {t.compactButton}
+                </Button>
+              </Row>
+              <Input
+                label={t.compactLabel}
+                value={compactFocus}
+                placeholder={t.compactPlaceholder}
+                disabled={!canSession}
+                onChange={(value) => set(compactAtom, value)}
+              />
+            </Stack>
             <Row gap="xs" wrap align="center">
-              <Button
-                variant="outline"
-                tone="warning"
-                icon="add"
-                tooltip={t.newSessionTooltip}
-                disabled={!canSession}
-                onPress={() => void newSession()}
-              >
-                {t.newSessionButton}
-              </Button>
-              {pendingCount > 0 && <Badge tone="danger">{t.pendingBadge(pendingCount)}</Badge>}
-            </Row>
-            {pendingCount > 0 && (
-              <Callout tone="danger" icon="warning" title={t.pendingHintTitle(pendingCount)}>
-                <Text size="sm">{t.pendingHintDetail}</Text>
-              </Callout>
-            )}
-            <Text muted size="xs">
-              {t.sessionHelp}
-            </Text>
-            <Row gap="xs" wrap>
-              <Button
-                variant="outline"
-                icon="layers"
-                tooltip={t.compactTooltip}
-                disabled={!canSession}
-                onPress={() => void compact()}
-              >
-                {t.compactButton}
-              </Button>
               <Button
                 variant="outline"
                 tone="danger"
@@ -555,87 +620,14 @@ export default function Panel() {
                 {t.clearButton}
               </Button>
             </Row>
-            <Input
-              label={t.compactLabel}
-              value={compactFocus}
-              placeholder={t.compactPlaceholder}
-              disabled={!canSession}
-              onChange={(value) => set(compactAtom, value)}
-            />
           </Stack>
+        </Collapsible>
 
-          <Separator />
-
-          <Stack gap="xs">
-            <Text weight="semibold" size="sm">
-              {t.groupModel}
-            </Text>
-            <Input
-              label={t.modelLabelInput}
-              value={model}
-              placeholder={t.modelPlaceholder}
-              disabled={!canSession}
-              onChange={(value) => set(modelAtom, value)}
-              onSubmit={() => void switchModel()}
-            />
-            <Row gap="xs" wrap>
-              <Button
-                icon="branch"
-                tooltip={t.switchModelTooltip}
-                disabled={!canSession || model.trim().length === 0}
-                onPress={() => void switchModel()}
-              >
-                {t.switchModelButton}
-              </Button>
-            </Row>
-          </Stack>
-
-          {!online && (
-            <Text muted size="xs">
-              {t.actionsOfflineHint}
-            </Text>
-          )}
-        </Stack>
-      </Card>
-
-      <Stack gap="sm">
-        <Row justify="between" align="center" gap="sm">
-          <Heading level={3}>{t.logsTitle(logs?.maxLines ?? 80)}</Heading>
+        {!online && (
           <Text muted size="xs">
-            {t.logsLocalOnly}
+            {t.actionsOfflineHint}
           </Text>
-        </Row>
-        <Tabs label={t.logTabsLabel} value={logTab} onChange={(value) => set(logTabAtom, value)}>
-          <Tab value="bridge" label={t.logBridgeTab} icon="file-text">
-            {logs === null ? (
-              <Text muted size="sm">
-                {t.readingLogs}
-              </Text>
-            ) : logs.bridge ? (
-              <CodeView code={logs.bridge} label="logs/bridge.log" wrap maxHeight="md" />
-            ) : (
-              <Text muted size="sm">
-                {t.emptyBridgeLog}
-              </Text>
-            )}
-          </Tab>
-          <Tab value="error" label={t.logErrorTab} icon="warning">
-            {logs === null ? (
-              <Text muted size="sm">
-                {t.readingLogs}
-              </Text>
-            ) : logs.error ? (
-              <CodeView code={logs.error} label="logs/bridge.error.log" wrap maxHeight="md" />
-            ) : (
-              <Text muted size="sm">
-                {t.emptyErrorLog}
-              </Text>
-            )}
-          </Tab>
-        </Tabs>
-        <Text muted size="xs">
-          {t.logsFootnote}
-        </Text>
+        )}
       </Stack>
     </Stack>
   )
