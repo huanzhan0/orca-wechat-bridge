@@ -4,14 +4,14 @@
 export {}
 
 /** One model -> Orca session entry reported by the bridge `status` action. */
-export interface WeixinSessionRow {
+export interface WeChatSessionRow {
   model: string
   short: string
   current: boolean
 }
 
 /** The safe subset of the bridge `status` answer shown in the panel. */
-export interface WeixinStatusInfo {
+export interface WeChatStatusInfo {
   ok: boolean
   error?: string
   botName?: string
@@ -23,7 +23,7 @@ export interface WeixinStatusInfo {
   sessionShort?: string
   sessionState?: string
   hasContext?: boolean
-  sessions?: WeixinSessionRow[]
+  sessions?: WeChatSessionRow[]
 }
 
 export interface PendingOperationInfo {
@@ -46,7 +46,7 @@ export interface DiagnosticProblem {
 }
 
 /** Read-only diagnosis derived from `state/sessions.json`. */
-export interface WeixinDiagnostics {
+export interface WeChatDiagnostics {
   available: boolean
   error?: string
   activeModel?: string
@@ -60,52 +60,52 @@ export interface WeixinDiagnostics {
 }
 
 /** Everything the panel needs for the status card and the health section. */
-export interface WeixinSnapshot {
+export interface WeChatSnapshot {
   /** Milliseconds since the epoch when the worker read the bridge. */
   fetchedAt: number
   /** True when the local IPC handshake with the daemon answered. */
   online: boolean
   offlineReason?: string
-  status?: WeixinStatusInfo
-  diagnostics: WeixinDiagnostics
+  status?: WeChatStatusInfo
+  diagnostics: WeChatDiagnostics
   dataDir: string
   /** `dataDir` for display: an `%LOCALAPPDATA%` prefix is shortened. */
   dataDirLabel: string
 }
 
-export interface WeixinLogs {
+export interface WeChatLogs {
   bridge: string
   error: string
   maxLines: number
 }
 
-export interface WeixinActionResult {
+export interface WeChatActionResult {
   ok: boolean
   message: string
-  snapshot: WeixinSnapshot
+  snapshot: WeChatSnapshot
 }
 
 declare module 'orca' {
   interface PluginRequests {
     /** Last snapshot without re-reading the bridge. */
-    'weixin.state': { output: { snapshot: WeixinSnapshot } }
+    'wechat.state': { output: { snapshot: WeChatSnapshot } }
     /** Re-reads the bridge status, sessions.json and both logs. */
-    'weixin.refresh': { output: { snapshot: WeixinSnapshot; logs: WeixinLogs } }
+    'wechat.refresh': { output: { snapshot: WeChatSnapshot; logs: WeChatLogs } }
     /** Re-reads only the tails of the two log files. */
-    'weixin.logs': { output: { logs: WeixinLogs } }
+    'wechat.logs': { output: { logs: WeChatLogs } }
     /** Sends Markdown text to the bound owner's WeChat (IPC `send`). */
-    'weixin.send': { input: { text: string }; output: WeixinActionResult }
+    'wechat.send': { input: { text: string }; output: WeChatActionResult }
     /** `/new`: switch_model on the active model with force_new=true; clears stuck pending. */
-    'weixin.newSession': { output: WeixinActionResult }
+    'wechat.newSession': { output: WeChatActionResult }
     /** switch_model { model, force_new: false }; `model` is a preset name or agent:model[:effort]. */
-    'weixin.switchModel': { input: { model: string }; output: WeixinActionResult }
+    'wechat.switchModel': { input: { model: string }; output: WeChatActionResult }
     /** `/compact` on the current Orca chat, with optional focus instructions. */
-    'weixin.compact': { input: { instructions?: string }; output: WeixinActionResult }
+    'wechat.compact': { input: { instructions?: string }; output: WeChatActionResult }
     /** `/clear` on the current Orca chat. */
-    'weixin.clear': { output: WeixinActionResult }
+    'wechat.clear': { output: WeChatActionResult }
   }
   interface PluginPanelEvents {
     /** Posted by the worker whenever the snapshot changes. */
-    'weixin.state': { snapshot: WeixinSnapshot }
+    'wechat.state': { snapshot: WeChatSnapshot }
   }
 }

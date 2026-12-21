@@ -1,9 +1,9 @@
 {
   "manifestVersion": 2,
-  "id": "weixin-panel",
-  "name": "Weixin Bridge Panel",
-  "version": "0.2.0",
-  "description": "An Orca sidebar panel for the local orca-im-bridge Weixin daemon: see daemon status and health diagnostics, send a WeChat message, start a new session, switch models, run /compact and /clear, and tail the bridge logs.",
+  "id": "wechat-panel",
+  "name": "WeChat Bridge Panel",
+  "version": "0.3.0",
+  "description": "An Orca sidebar panel for the local orca-im-bridge WeChat daemon: see daemon status and health diagnostics, send a WeChat message, start a new session, switch models, run /compact and /clear, and tail the bridge logs.",
   "author": {
     "name": "zrishen",
     "url": "https://github.com/zrishen"
@@ -24,8 +24,8 @@
   "contributes": {
     "panels": [
       {
-        "id": "weixin-panel",
-        "title": "Weixin Bridge",
+        "id": "wechat-panel",
+        "title": "WeChat Bridge",
         "icon": "link",
         "entry": "src/panel.tsx",
         "ui": "components"
@@ -35,7 +35,7 @@
       {
         "key": "dataDir",
         "title": "Bridge data directory",
-        "description": "Data directory of the orca-im-bridge Weixin channel (contains state/ and logs/). Leave empty to use %LOCALAPPDATA%\\orca-im-bridge\\bot\\weixin.",
+        "description": "Data directory of the orca-im-bridge WeChat channel (contains state/ and logs/). Leave empty to use %LOCALAPPDATA%\\orca-im-bridge\\bot\\weixin.",
         "type": "string",
         "default": ""
       },
@@ -51,11 +51,11 @@
     ],
     "statusBarItems": [
       {
-        "id": "weixin-status",
-        "text": "Weixin Bridge",
+        "id": "wechat-status",
+        "text": "WeChat Bridge",
         "icon": "link",
         "tone": "neutral",
-        "tooltip": "Weixin Bridge status"
+        "tooltip": "WeChat Bridge status"
       }
     ]
   }

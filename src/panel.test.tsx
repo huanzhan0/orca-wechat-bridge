@@ -4,9 +4,9 @@ import { assert, mockHost, mount, test } from 'orca/testing'
 import * as panel from './panel'
 import type {
   DiagnosticProblem,
-  WeixinActionResult,
-  WeixinLogs,
-  WeixinSnapshot
+  WeChatActionResult,
+  WeChatLogs,
+  WeChatSnapshot
 } from './protocol'
 
 const DATA_DIR = 'C:\\Users\\demo\\AppData\\Local\\orca-im-bridge\\bot\\weixin'
@@ -17,13 +17,13 @@ const COMPACT_LABEL = '/compact instructions (optional)'
 const HEALTHY_SUMMARY = 'No issues found: no stuck pending operations, no paused model and no pending model re-check.'
 const PENDING_TITLE = '1 pending operation (unconfirmed from the last turn, possibly stuck)'
 
-const logsFixture: WeixinLogs = {
+const logsFixture: WeChatLogs = {
   bridge: 'bridge log line 1\nbridge log line 2',
   error: 'bridge error line 1',
   maxLines: 80
 }
 
-function onlineSnapshot(options?: { pending?: boolean }): WeixinSnapshot {
+function onlineSnapshot(options?: { pending?: boolean }): WeChatSnapshot {
   const pending = options?.pending ?? true
   const problems: DiagnosticProblem[] = pending
     ? [
@@ -31,7 +31,7 @@ function onlineSnapshot(options?: { pending?: boolean }): WeixinSnapshot {
           tone: 'danger',
           title: PENDING_TITLE,
           detail:
-            'The bridge recorded an unconfirmed send: default session a1b2c3d4 (weixin-bot). Click "New session" (same as sending /new in WeChat) to clear the stuck pending operation and start a fresh session.'
+            'The bridge recorded an unconfirmed send: default session a1b2c3d4 (wechat-bot). Click "New session" (same as sending /new in WeChat) to clear the stuck pending operation and start a fresh session.'
         }
       ]
     : []
@@ -53,7 +53,7 @@ function onlineSnapshot(options?: { pending?: boolean }): WeixinSnapshot {
     diagnostics: {
       available: true,
       activeModel: 'default',
-      pending: pending ? [{ short: 'a1b2c3d4', model: 'default', worktree: 'weixin-bot' }] : [],
+      pending: pending ? [{ short: 'a1b2c3d4', model: 'default', worktree: 'wechat-bot' }] : [],
       paused: false,
       bindings: [{ model: 'default', short: 'a1b2c3d4', request: 'codex:gpt-5.2:high' }],
       problems,
@@ -64,7 +64,7 @@ function onlineSnapshot(options?: { pending?: boolean }): WeixinSnapshot {
   }
 }
 
-function offlineSnapshot(): WeixinSnapshot {
+function offlineSnapshot(): WeChatSnapshot {
   return {
     fetchedAt: Date.now(),
     online: false,
@@ -87,9 +87,9 @@ test('shows the online status card, pending diagnosis, bindings and logs', async
   const snapshot = onlineSnapshot({ pending: true })
   const host = mockHost({
     requests: {
-      'weixin.refresh': { snapshot, logs: logsFixture },
-      'weixin.state': { snapshot },
-      'weixin.logs': { logs: logsFixture }
+      'wechat.refresh': { snapshot, logs: logsFixture },
+      'wechat.state': { snapshot },
+      'wechat.logs': { logs: logsFixture }
     }
   })
   const view = await mount(panel, { host })
@@ -117,7 +117,7 @@ test('shows the offline state and disables the action buttons', async () => {
   const snapshot = offlineSnapshot()
   const host = mockHost({
     requests: {
-      'weixin.refresh': { snapshot, logs: { bridge: '', error: '', maxLines: 80 } }
+      'wechat.refresh': { snapshot, logs: { bridge: '', error: '', maxLines: 80 } }
     }
   })
   const view = await mount(panel, { host })
@@ -147,8 +147,8 @@ test('sends a message and clears the draft on success', async () => {
   const calls: unknown[] = []
   const host = mockHost({
     requests: {
-      'weixin.refresh': { snapshot, logs: logsFixture },
-      'weixin.send': (input): WeixinActionResult => {
+      'wechat.refresh': { snapshot, logs: logsFixture },
+      'wechat.send': (input): WeChatActionResult => {
         calls.push(input)
         return {
           ok: true,
@@ -180,23 +180,23 @@ test('sends a message and clears the draft on success', async () => {
 test('routes new session, switch model, compact and clear requests', async () => {
   const snapshot = onlineSnapshot({ pending: false })
   const seen: Record<string, unknown> = {}
-  const ok = (message: string): WeixinActionResult => ({ ok: true, message, snapshot })
+  const ok = (message: string): WeChatActionResult => ({ ok: true, message, snapshot })
   const host = mockHost({
     requests: {
-      'weixin.refresh': { snapshot, logs: logsFixture },
-      'weixin.newSession': () => {
+      'wechat.refresh': { snapshot, logs: logsFixture },
+      'wechat.newSession': () => {
         seen.newSession = true
         return ok('Started a new session: Bot default (session newnewne, created).')
       },
-      'weixin.switchModel': (input) => {
+      'wechat.switchModel': (input) => {
         seen.switchModel = input
         return ok('Switched model to Claude Opus (session ffffffff).')
       },
-      'weixin.compact': (input) => {
+      'wechat.compact': (input) => {
         seen.compact = input
         return ok('Compacted the context')
       },
-      'weixin.clear': () => {
+      'wechat.clear': () => {
         seen.clear = true
         return ok('Cleared the context')
       }
@@ -231,8 +231,8 @@ test('applies worker posts and shows bridge errors without clearing the draft', 
   const snapshot = onlineSnapshot({ pending: false })
   const host = mockHost({
     requests: {
-      'weixin.refresh': { snapshot, logs: logsFixture },
-      'weixin.send': (): WeixinActionResult => ({
+      'wechat.refresh': { snapshot, logs: logsFixture },
+      'wechat.send': (): WeChatActionResult => ({
         ok: false,
         message: 'Send failed: the current session is still running, try again later.',
         snapshot
@@ -247,7 +247,7 @@ test('applies worker posts and shows bridge errors without clearing the draft', 
   assert.equal(view.valueOf({ label: MESSAGE_LABEL }), 'draft')
 
   // A worker poll posts a new snapshot (for example the daemon went offline).
-  await view.post('weixin.state', { snapshot: offlineSnapshot() })
+  await view.post('wechat.state', { snapshot: offlineSnapshot() })
   assert.ok(view.find({ text: 'Offline' }))
   assert.ok(view.find({ text: /state\/bridge\.endpoint\.json not found: the daemon may not be running/ }))
 

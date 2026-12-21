@@ -1,6 +1,6 @@
 // The sidebar panel (components UI). No build step: Orca strips the types and compiles the JSX
 // when the panel loads. State lives in atoms; the worker answers plugin.request and pushes
-// `weixin.state` posts.
+// `wechat.state` posts.
 import {
   atom,
   Badge,
@@ -25,11 +25,11 @@ import {
   type KeyValueItem,
   type PanelContext
 } from 'orca'
-import type { WeixinActionResult, WeixinLogs, WeixinSnapshot } from './protocol'
+import type { WeChatActionResult, WeChatLogs, WeChatSnapshot } from './protocol'
 
 /** Last snapshot the worker reported; null until the first answer. */
-const snapshotAtom = atom<WeixinSnapshot | null>(null)
-const logsAtom = atom<WeixinLogs | null>(null)
+const snapshotAtom = atom<WeChatSnapshot | null>(null)
+const logsAtom = atom<WeChatLogs | null>(null)
 const busyAtom = atom(false)
 const noticeAtom = atom<{ tone: 'success' | 'danger' | 'warning'; text: string } | null>(null)
 /** Draft inputs are kept in memory only, never persisted to storage. */
@@ -42,7 +42,7 @@ function errorText(err: unknown): string {
   if (err && typeof err === 'object') {
     const e = err as { message?: string; code?: string }
     if (e.code === 'timeout') {
-      return 'Timed out waiting for the Weixin bridge; the action may still be running on the bridge side. Refresh in a moment to check.'
+      return 'Timed out waiting for the WeChat bridge; the action may still be running on the bridge side. Refresh in a moment to check.'
     }
     if (e.message) return e.message
     if (e.code) return e.code
@@ -54,7 +54,7 @@ async function refreshAll(): Promise<void> {
   if (read(busyAtom)) return
   set(busyAtom, true)
   try {
-    const answer = await plugin.request('weixin.refresh', undefined, { timeoutMs: 60000 })
+    const answer = await plugin.request('wechat.refresh', undefined, { timeoutMs: 60000 })
     set(snapshotAtom, answer.snapshot)
     set(logsAtom, answer.logs)
   } catch (err) {
@@ -64,7 +64,7 @@ async function refreshAll(): Promise<void> {
   }
 }
 
-async function perform(call: () => Promise<WeixinActionResult>, after?: () => void): Promise<void> {
+async function perform(call: () => Promise<WeChatActionResult>, after?: () => void): Promise<void> {
   if (read(busyAtom)) return
   set(busyAtom, true)
   set(noticeAtom, null)
@@ -87,13 +87,13 @@ function sendMessage(): Promise<void> {
     return Promise.resolve()
   }
   return perform(
-    () => plugin.request('weixin.send', { text }, { timeoutMs: 65000 }),
+    () => plugin.request('wechat.send', { text }, { timeoutMs: 65000 }),
     () => set(messageAtom, '')
   )
 }
 
 function newSession(): Promise<void> {
-  return perform(() => plugin.request('weixin.newSession', undefined, { timeoutMs: 65000 }))
+  return perform(() => plugin.request('wechat.newSession', undefined, { timeoutMs: 65000 }))
 }
 
 function switchModel(): Promise<void> {
@@ -102,24 +102,24 @@ function switchModel(): Promise<void> {
     set(noticeAtom, { tone: 'warning', text: 'Enter a model name or agent:model[:effort].' })
     return Promise.resolve()
   }
-  return perform(() => plugin.request('weixin.switchModel', { model }, { timeoutMs: 65000 }))
+  return perform(() => plugin.request('wechat.switchModel', { model }, { timeoutMs: 65000 }))
 }
 
 function compact(): Promise<void> {
   const instructions = read(compactAtom).trim()
   return perform(() =>
-    plugin.request('weixin.compact', instructions ? { instructions } : {}, { timeoutMs: 120000 })
+    plugin.request('wechat.compact', instructions ? { instructions } : {}, { timeoutMs: 120000 })
   )
 }
 
 function clear(): Promise<void> {
-  return perform(() => plugin.request('weixin.clear', undefined, { timeoutMs: 120000 }))
+  return perform(() => plugin.request('wechat.clear', undefined, { timeoutMs: 120000 }))
 }
 
 /** Runs once before the first render; what it pushes to `subscriptions` ends with the panel. */
 export function setup(ctx: PanelContext): void {
   ctx.subscriptions.push(
-    plugin.on('weixin.state', ({ snapshot }) => {
+    plugin.on('wechat.state', ({ snapshot }) => {
       set(snapshotAtom, snapshot)
     })
   )
@@ -151,7 +151,7 @@ export default function Panel() {
     return (
       <Stack gap="md">
         <Row justify="between" align="center">
-          <Heading>Weixin Bridge</Heading>
+          <Heading>WeChat Bridge</Heading>
           {!notice && <Spinner label="Loading status" labelHidden />}
         </Row>
         {notice ? (
@@ -160,7 +160,7 @@ export default function Panel() {
           </Callout>
         ) : (
           <Text muted size="sm">
-            Reading Weixin bridge status…
+            Reading WeChat bridge status…
           </Text>
         )}
       </Stack>
@@ -217,7 +217,7 @@ export default function Panel() {
     <Stack gap="md">
       <Row justify="between" align="center" gap="xs">
         <Row gap="sm" align="center">
-          <Heading>Weixin Bridge</Heading>
+          <Heading>WeChat Bridge</Heading>
           <Badge tone={online ? (diag.problems.length > 0 ? 'warning' : 'success') : 'danger'}>
             {online ? 'Online' : 'Offline'}
           </Badge>
@@ -247,7 +247,7 @@ export default function Panel() {
         <Stack gap="sm">
           {!online && (
             <Callout tone="danger" title="Daemon offline" icon="warning">
-              <Text size="sm">{snap.offlineReason || 'Handshake with the local Weixin bridge daemon failed.'}</Text>
+              <Text size="sm">{snap.offlineReason || 'Handshake with the local WeChat bridge daemon failed.'}</Text>
               <Text size="sm" muted>
                 The scheduled task com.orca.bot.im-bridge.weixin may not be running; check with wx-ctl status
                 in a terminal, or read the logs below.

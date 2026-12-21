@@ -1,7 +1,7 @@
 // `orca plugin check` renders the panel once per scenario, each with the worker on a fresh host.
 // Every request the panel makes is stubbed with fake data (never the real bridge or data dir).
 import { defineCheck } from 'orca/testing'
-import type { WeixinLogs, WeixinSnapshot } from './protocol'
+import type { WeChatLogs, WeChatSnapshot } from './protocol'
 
 const DATA_DIR = 'C:\\Users\\demo\\AppData\\Local\\orca-im-bridge\\bot\\weixin'
 const DATA_DIR_LABEL = '%LOCALAPPDATA%\\orca-im-bridge\\bot\\weixin'
@@ -9,9 +9,9 @@ const NOW = Date.now()
 const HEALTHY_SUMMARY = 'No issues found: no stuck pending operations, no paused model and no pending model re-check.'
 const PENDING_TITLE = '1 pending operation (unconfirmed from the last turn, possibly stuck)'
 
-const logs: WeixinLogs = {
+const logs: WeChatLogs = {
   bridge: [
-    '2026-12-21 12:00:04 INFO OrcaWeixinBridge started; IPC endpoint ready',
+    '2026-12-21 12:00:04 INFO orca.im.bridge: bridge started; IPC endpoint ready',
     '2026-12-21 12:01:50 INFO Delivered 1 async assistant segments from a1b2c3d4 to owner…9f3c',
     '2026-12-21 12:03:11 WARNING Model verification stage=identity reason=timeout retry_s=60'
   ].join('\n'),
@@ -19,7 +19,7 @@ const logs: WeixinLogs = {
   maxLines: 80
 }
 
-const offlineSnapshot: WeixinSnapshot = {
+const offlineSnapshot: WeChatSnapshot = {
   fetchedAt: NOW - 30_000,
   online: false,
   offlineReason: 'state/bridge.endpoint.json not found: the daemon may not be running',
@@ -36,7 +36,7 @@ const offlineSnapshot: WeixinSnapshot = {
   dataDirLabel: DATA_DIR_LABEL
 }
 
-const pendingSnapshot: WeixinSnapshot = {
+const pendingSnapshot: WeChatSnapshot = {
   fetchedAt: NOW - 15_000,
   online: true,
   status: {
@@ -54,7 +54,7 @@ const pendingSnapshot: WeixinSnapshot = {
   diagnostics: {
     available: true,
     activeModel: 'default',
-    pending: [{ short: 'a1b2c3d4', model: 'default', worktree: 'weixin-bot' }],
+    pending: [{ short: 'a1b2c3d4', model: 'default', worktree: 'wechat-bot' }],
     paused: false,
     bindings: [{ model: 'default', short: 'a1b2c3d4', request: 'codex:gpt-5.2:high' }],
     problems: [
@@ -62,7 +62,7 @@ const pendingSnapshot: WeixinSnapshot = {
         tone: 'danger',
         title: PENDING_TITLE,
         detail:
-          'The bridge recorded an unconfirmed send: default session a1b2c3d4 (weixin-bot). Click "New session" (same as sending /new in WeChat) to clear the stuck pending operation and start a fresh session; if you just sent a message, wait a moment and refresh.'
+          'The bridge recorded an unconfirmed send: default session a1b2c3d4 (wechat-bot). Click "New session" (same as sending /new in WeChat) to clear the stuck pending operation and start a fresh session; if you just sent a message, wait a moment and refresh.'
       }
     ],
     summary: `${PENDING_TITLE}.`
@@ -71,7 +71,7 @@ const pendingSnapshot: WeixinSnapshot = {
   dataDirLabel: DATA_DIR_LABEL
 }
 
-const healthySnapshot: WeixinSnapshot = {
+const healthySnapshot: WeChatSnapshot = {
   fetchedAt: NOW - 8_000,
   online: true,
   status: {
@@ -109,13 +109,13 @@ const healthySnapshot: WeixinSnapshot = {
   dataDirLabel: DATA_DIR_LABEL
 }
 
-function scenario(snapshot: WeixinSnapshot) {
+function scenario(snapshot: WeChatSnapshot) {
   return {
     settings: { pollSeconds: 0, dataDir: DATA_DIR },
     requests: {
-      'weixin.refresh': { snapshot, logs },
-      'weixin.state': { snapshot },
-      'weixin.logs': { logs }
+      'wechat.refresh': { snapshot, logs },
+      'wechat.state': { snapshot },
+      'wechat.logs': { logs }
     }
   }
 }

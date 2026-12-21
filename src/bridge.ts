@@ -1,4 +1,4 @@
-// Read-only access to a local orca-im-bridge (Weixin channel) data directory and its local IPC.
+// Read-only access to a local orca-im-bridge (WeChat channel) data directory and its local IPC.
 // The IPC token from state/bridge.endpoint.json is used only inside ipcCall and is never logged,
 // returned to the panel or written anywhere.
 import { connect } from 'node:net'
@@ -8,11 +8,11 @@ import type {
   DiagnosticProblem,
   ModelBindingInfo,
   PendingOperationInfo,
-  WeixinDiagnostics,
-  WeixinLogs,
-  WeixinSessionRow,
-  WeixinSnapshot,
-  WeixinStatusInfo
+  WeChatDiagnostics,
+  WeChatLogs,
+  WeChatSessionRow,
+  WeChatSnapshot,
+  WeChatStatusInfo
 } from './protocol'
 
 export const IPC_LIMIT = 256 * 1024
@@ -33,7 +33,7 @@ export interface BridgeStatusResult {
   offlineReason?: string
   /** Raw status answer, kept in the worker only (the panel never receives it). */
   raw?: Record<string, unknown>
-  status?: WeixinStatusInfo
+  status?: WeChatStatusInfo
 }
 
 type Json = Record<string, unknown>
@@ -196,13 +196,13 @@ export async function ipcCall(
   })
 }
 
-function mapStatus(resp: Json): WeixinStatusInfo {
+function mapStatus(resp: Json): WeChatStatusInfo {
   if (resp.ok !== true) {
     return { ok: false, error: asString(resp.error) ?? 'The daemon returned an unsuccessful result' }
   }
   const activeModel = asString(resp.active_model)
   const sessionsRaw = asRecord(resp.sessions) ?? {}
-  const sessions: WeixinSessionRow[] = Object.entries(sessionsRaw)
+  const sessions: WeChatSessionRow[] = Object.entries(sessionsRaw)
     .filter((entry): entry is [string, string] => typeof entry[1] === 'string' && entry[1].length > 0)
     .map(([model, sid]) => ({ model, short: sid.slice(0, 8), current: model === activeModel }))
     .sort((a, b) => Number(b.current) - Number(a.current) || a.model.localeCompare(b.model))
@@ -239,7 +239,7 @@ export async function fetchStatus(dataDir: string): Promise<BridgeStatusResult> 
   return { online: false, offlineReason: lastError }
 }
 
-function emptyDiagnostics(overrides: Partial<WeixinDiagnostics>): WeixinDiagnostics {
+function emptyDiagnostics(overrides: Partial<WeChatDiagnostics>): WeChatDiagnostics {
   return {
     available: false,
     pending: [],
@@ -251,7 +251,7 @@ function emptyDiagnostics(overrides: Partial<WeixinDiagnostics>): WeixinDiagnost
   }
 }
 
-export async function readDiagnostics(dataDir: string, peerId?: string): Promise<WeixinDiagnostics> {
+export async function readDiagnostics(dataDir: string, peerId?: string): Promise<WeChatDiagnostics> {
   const file = join(dataDir, 'state', 'sessions.json')
   let raw: string
   try {
@@ -275,7 +275,7 @@ export async function readDiagnostics(dataDir: string, peerId?: string): Promise
 }
 
 /** Pure diagnosis over the parsed sessions.json shape. No file or network access. */
-export function buildDiagnostics(data: unknown, peerId?: string): WeixinDiagnostics {
+export function buildDiagnostics(data: unknown, peerId?: string): WeChatDiagnostics {
   const root = asRecord(data)
   const peers = asRecord(root?.peers)
   if (!peers) return emptyDiagnostics({ error: 'state/sessions.json has no peers field' })
@@ -320,7 +320,7 @@ export function buildDiagnostics(data: unknown, peerId?: string): WeixinDiagnost
     .sort((a, b) => a.model.localeCompare(b.model))
 
   const paused = peer.model_paused === true
-  let retry: WeixinDiagnostics['retry']
+  let retry: WeChatDiagnostics['retry']
   const retryRaw = asRecord(peer.model_retry)
   if (retryRaw) {
     retry = { key: asString(retryRaw.key), short: shortId(retryRaw.sid) }
@@ -401,7 +401,7 @@ async function tailFile(file: string, maxLines: number, maxLineChars: number): P
 }
 
 /** Tails the last `LOG_MAX_LINES` lines of logs/bridge.log and logs/bridge.error.log. */
-export async function readLogs(dataDir: string): Promise<WeixinLogs> {
+export async function readLogs(dataDir: string): Promise<WeChatLogs> {
   const [bridge, error] = await Promise.all([
     tailFile(join(dataDir, 'logs', 'bridge.log'), LOG_MAX_LINES, LOG_MAX_LINE_CHARS),
     tailFile(join(dataDir, 'logs', 'bridge.error.log'), LOG_MAX_LINES, LOG_MAX_LINE_CHARS)
@@ -418,7 +418,7 @@ function displayPath(dataDir: string): string {
 }
 
 /** Reads status + sessions.json without touching any file or the daemon's state. */
-export async function collectSnapshot(dataDir: string): Promise<WeixinSnapshot> {
+export async function collectSnapshot(dataDir: string): Promise<WeChatSnapshot> {
   const result = await fetchStatus(dataDir)
   const peerId = asString(result.raw?.peer_id)
   const diagnostics = await readDiagnostics(dataDir, peerId)
@@ -439,35 +439,35 @@ export interface StatusBarView {
   tooltip: string
 }
 
-/** What the `weixin-status` status bar item should show. */
-export function statusBarView(snapshot: WeixinSnapshot): StatusBarView {
+/** What the `wechat-status` status bar item should show. */
+export function statusBarView(snapshot: WeChatSnapshot): StatusBarView {
   if (!snapshot.online) {
     return {
-      text: 'Weixin Bridge offline',
+      text: 'WeChat Bridge offline',
       tone: 'danger',
       tooltip: `Daemon offline: ${snapshot.offlineReason ?? 'handshake failed'}`
     }
   }
   if (snapshot.status && !snapshot.status.ok) {
     return {
-      text: 'Weixin Bridge online',
+      text: 'WeChat Bridge online',
       tone: 'warning',
       tooltip: `Daemon online, but status returned an error: ${snapshot.status.error ?? 'unknown error'}`
     }
   }
   if (snapshot.diagnostics.problems.length > 0) {
     return {
-      text: 'Weixin Bridge online',
+      text: 'WeChat Bridge online',
       tone: 'warning',
       tooltip: `Online; ${snapshot.diagnostics.summary}`
     }
   }
   if (!snapshot.diagnostics.available) {
     return {
-      text: 'Weixin Bridge online',
+      text: 'WeChat Bridge online',
       tone: 'success',
       tooltip: `Online; ${snapshot.diagnostics.error ?? 'diagnostics unavailable'}`
     }
   }
-  return { text: 'Weixin Bridge online', tone: 'success', tooltip: `Online; ${snapshot.diagnostics.summary}` }
+  return { text: 'WeChat Bridge online', tone: 'success', tooltip: `Online; ${snapshot.diagnostics.summary}` }
 }

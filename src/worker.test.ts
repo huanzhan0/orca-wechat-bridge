@@ -61,7 +61,7 @@ function statusReply(overrides?: Record<string, unknown>): Record<string, unknow
     owner_user_id: OWNER_ID,
     has_context: true,
     peer_id: OWNER_ID,
-    bot_name: 'Weixin Bot',
+    bot_name: 'WeChat Bot',
     active_model: 'default',
     model_label: 'Bot default',
     session_id: SESSION_FULL,
@@ -98,7 +98,7 @@ function sessionsFixture(options?: { pending?: boolean; paused?: boolean; retry?
 }
 
 async function makeDir(): Promise<string> {
-  return await mkdtemp(join(tmpdir(), 'weixin-panel-test-'))
+  return await mkdtemp(join(tmpdir(), 'wechat-panel-test-'))
 }
 
 async function seedEndpoint(dir: string, port: number, token: string): Promise<void> {
@@ -143,11 +143,11 @@ test('refresh reads status, sessions.json and log tails without leaking ids or t
     const host = mockHost({ settings: { dataDir: dir, pollSeconds: 0 } })
     const worker = await mountWorker(main, { host })
 
-    const { snapshot, logs } = await worker.request('weixin.refresh')
+    const { snapshot, logs } = await worker.request('wechat.refresh')
     assert.equal(snapshot.online, true)
     assert.equal(snapshot.dataDir, dir)
     assert.equal(snapshot.status?.ok, true)
-    assert.equal(snapshot.status?.botName, 'Weixin Bot')
+    assert.equal(snapshot.status?.botName, 'WeChat Bot')
     assert.equal(snapshot.status?.accountId, 'bot-account-1234')
     assert.equal(snapshot.status?.ownerMasked, '…7766')
     assert.equal(snapshot.status?.activeModel, 'default')
@@ -201,12 +201,12 @@ test('refresh reads status, sessions.json and log tails without leaking ids or t
 
     const bar = statusBarCalls(host)
     assert.equal(bar.length, 1)
-    assert.equal(bar[0].id, 'weixin-status')
-    assert.equal(bar[0].text, 'Weixin Bridge online')
+    assert.equal(bar[0].id, 'wechat-status')
+    assert.equal(bar[0].text, 'WeChat Bridge online')
     assert.equal(bar[0].tone, 'warning')
     assert.match(String(bar[0].tooltip), /pending/)
 
-    assert.equal(worker.posts.filter((post) => post.event === 'weixin.state').length, 1)
+    assert.equal(worker.posts.filter((post) => post.event === 'wechat.state').length, 1)
     assert.deepEqual(worker.refusals, [])
     await worker.deactivate()
   } finally {
@@ -222,7 +222,7 @@ test('offline when the endpoint file is missing; actions fail with a clear messa
     const host = mockHost({ settings: { dataDir: dir, pollSeconds: 0 } })
     const worker = await mountWorker(main, { host })
 
-    const { snapshot, logs } = await worker.request('weixin.refresh')
+    const { snapshot, logs } = await worker.request('wechat.refresh')
     assert.equal(snapshot.online, false)
     assert.equal(hasUndefined(snapshot), false)
     assert.equal(hasUndefined(logs), false)
@@ -236,22 +236,22 @@ test('offline when the endpoint file is missing; actions fail with a clear messa
 
     const bar = statusBarCalls(host)
     assert.equal(bar.length, 1)
-    assert.equal(bar[0].text, 'Weixin Bridge offline')
+    assert.equal(bar[0].text, 'WeChat Bridge offline')
     assert.equal(bar[0].tone, 'danger')
 
-    const sent = await worker.request('weixin.send', { text: 'hello' })
+    const sent = await worker.request('wechat.send', { text: 'hello' })
     assert.equal(sent.ok, false)
     assert.match(sent.message, /Send failed/)
     assert.match(sent.message, /daemon/)
 
-    const fresh = await worker.request('weixin.newSession')
+    const fresh = await worker.request('wechat.newSession')
     assert.equal(fresh.ok, false)
     assert.match(fresh.message, /New session failed/)
     assert.match(fresh.message, /offline/)
 
     // A second refresh with an unchanged snapshot does not post again.
-    await worker.request('weixin.refresh')
-    assert.equal(worker.posts.filter((post) => post.event === 'weixin.state').length, 1)
+    await worker.request('wechat.refresh')
+    assert.equal(worker.posts.filter((post) => post.event === 'wechat.state').length, 1)
     assert.deepEqual(worker.refusals, [])
     await worker.deactivate()
   } finally {
@@ -270,7 +270,7 @@ test('surfaces model_paused, model_retry and a status failure', async () => {
     const host = mockHost({ settings: { dataDir: dir, pollSeconds: 0 } })
     const worker = await mountWorker(main, { host })
 
-    const { snapshot } = await worker.request('weixin.refresh')
+    const { snapshot } = await worker.request('wechat.refresh')
     assert.equal(snapshot.online, true)
     assert.equal(snapshot.status?.ok, false)
     assert.equal(snapshot.status?.error, 'The current session is still running')
@@ -290,7 +290,7 @@ test('surfaces model_paused, model_retry and a status failure', async () => {
 
     const bar = statusBarCalls(host)
     assert.equal(bar.length, 1)
-    assert.equal(bar[0].text, 'Weixin Bridge online')
+    assert.equal(bar[0].text, 'WeChat Bridge online')
     assert.equal(bar[0].tone, 'warning')
     await worker.deactivate()
   } finally {
@@ -337,7 +337,7 @@ test('forwards send, newSession, switchModel, compact and clear to the bridge IP
     const host = mockHost({ settings: { dataDir: dir, pollSeconds: 0 } })
     const worker = await mountWorker(main, { host })
 
-    const sent = await worker.request('weixin.send', { text: '  hello, test  ' })
+    const sent = await worker.request('wechat.send', { text: '  hello, test  ' })
     assert.equal(sent.ok, true)
     assert.match(sent.message, /Sent to the owner/)
     const sendReq = bridge.requests.find((req) => req.action === 'send')
@@ -346,12 +346,12 @@ test('forwards send, newSession, switchModel, compact and clear to the bridge IP
     assert.equal('to' in sendReq, false)
     assert.equal(sendReq.token, bridge.token)
 
-    const empty = await worker.request('weixin.send', { text: '   ' })
+    const empty = await worker.request('wechat.send', { text: '   ' })
     assert.equal(empty.ok, false)
     assert.match(empty.message, /Message cannot be empty/)
     assert.equal(bridge.requests.filter((req) => req.action === 'send').length, 1)
 
-    const created = await worker.request('weixin.newSession')
+    const created = await worker.request('wechat.newSession')
     assert.equal(created.ok, true)
     assert.match(created.message, /Started a new session/)
     assert.match(created.message, /newnewne/)
@@ -359,7 +359,7 @@ test('forwards send, newSession, switchModel, compact and clear to the bridge IP
     assert.ok(newReq)
     assert.equal(newReq.model, 'default')
 
-    const switched = await worker.request('weixin.switchModel', {
+    const switched = await worker.request('wechat.switchModel', {
       model: 'claude:claude-opus-4-5:high'
     })
     assert.equal(switched.ok, true)
@@ -369,24 +369,24 @@ test('forwards send, newSession, switchModel, compact and clear to the bridge IP
     assert.ok(switchReq)
     assert.equal(switchReq.model, 'claude:claude-opus-4-5:high')
 
-    const blank = await worker.request('weixin.switchModel', { model: '  ' })
+    const blank = await worker.request('wechat.switchModel', { model: '  ' })
     assert.equal(blank.ok, false)
     assert.match(blank.message, /Enter a model/)
 
-    const compacted = await worker.request('weixin.compact', { instructions: 'keep the key points' })
+    const compacted = await worker.request('wechat.compact', { instructions: 'keep the key points' })
     assert.equal(compacted.ok, true)
     assert.match(compacted.message, /Compacted the context/)
     const compactReq = bridge.requests.find((req) => req.action === 'compact')
     assert.ok(compactReq)
     assert.equal(compactReq.instructions, 'keep the key points')
 
-    const compactPlain = await worker.request('weixin.compact', {})
+    const compactPlain = await worker.request('wechat.compact', {})
     assert.equal(compactPlain.ok, true)
     const plainReq = bridge.requests.filter((req) => req.action === 'compact')[1]
     assert.ok(plainReq)
     assert.equal('instructions' in plainReq, false)
 
-    const cleared = await worker.request('weixin.clear')
+    const cleared = await worker.request('wechat.clear')
     assert.equal(cleared.ok, true)
     assert.match(cleared.message, /Cleared the context/)
     assert.ok(bridge.requests.some((req) => req.action === 'clear'))
@@ -426,12 +426,12 @@ test('shows bridge errors truthfully when an action is refused', async () => {
     const host = mockHost({ settings: { dataDir: dir, pollSeconds: 0 } })
     const worker = await mountWorker(main, { host })
 
-    const cleared = await worker.request('weixin.clear')
+    const cleared = await worker.request('wechat.clear')
     assert.equal(cleared.ok, false)
     assert.match(cleared.message, /clear failed/)
     assert.match(cleared.message, /still running/)
 
-    const switched = await worker.request('weixin.switchModel', { model: 'nope' })
+    const switched = await worker.request('wechat.switchModel', { model: 'nope' })
     assert.equal(switched.ok, false)
     assert.match(switched.message, /Switch model failed/)
     assert.match(switched.message, /Unknown model: nope/)
@@ -443,7 +443,7 @@ test('shows bridge errors truthfully when an action is refused', async () => {
   }
 })
 
-test('weixin.state returns the cached snapshot and weixin.logs re-reads the logs', async () => {
+test('wechat.state returns the cached snapshot and wechat.logs re-reads the logs', async () => {
   const bridge = await startBridge((req) => (req.action === 'status' ? statusReply() : undefined))
   const dir = await makeDir()
   await seedEndpoint(dir, bridge.port, bridge.token)
@@ -453,16 +453,16 @@ test('weixin.state returns the cached snapshot and weixin.logs re-reads the logs
     const host = mockHost({ settings: { dataDir: dir, pollSeconds: 0 } })
     const worker = await mountWorker(main, { host })
 
-    const refreshed = await worker.request('weixin.refresh')
+    const refreshed = await worker.request('wechat.refresh')
     assert.equal(refreshed.snapshot.online, true)
     const statusCalls = bridge.requests.filter((req) => req.action === 'status').length
 
-    const state = await worker.request('weixin.state')
+    const state = await worker.request('wechat.state')
     assert.deepEqual(state.snapshot, refreshed.snapshot)
     assert.equal(bridge.requests.filter((req) => req.action === 'status').length, statusCalls)
 
     await seedLogs(dir, 'second log line\n', 'second error line\n')
-    const { logs } = await worker.request('weixin.logs')
+    const { logs } = await worker.request('wechat.logs')
     assert.equal(logs.bridge, 'second log line')
     assert.equal(logs.error, 'second error line')
 

@@ -1,4 +1,4 @@
-// The plugin's own worker. It reads the local orca-im-bridge Weixin data directory, performs the
+// The plugin's own worker. It reads the local orca-im-bridge WeChat data directory, performs the
 // read-only `status` IPC handshake and forwards the action buttons to the daemon's loopback IPC.
 // The IPC token never leaves this process: it is read from state/bridge.endpoint.json inside
 // src/bridge.ts and is not returned, logged or stored.
@@ -15,9 +15,9 @@ import {
   readLogs,
   statusBarView
 } from './bridge'
-import type { WeixinActionResult, WeixinSnapshot } from './protocol'
+import type { WeChatActionResult, WeChatSnapshot } from './protocol'
 
-const STATUS_BAR_ID = 'weixin-status'
+const STATUS_BAR_ID = 'wechat-status'
 const DEFAULT_POLL_SECONDS = 10
 const ACTION_TIMEOUT_MS = 60_000
 // The bridge waits up to 195 s for compact/clear; plugin.request is capped at 120 s, so the
@@ -32,7 +32,7 @@ interface WorkerState {
   intervalTimer?: ReturnType<typeof setInterval>
   lastPosted: string
   lastBar: string
-  snapshot?: WeixinSnapshot
+  snapshot?: WeChatSnapshot
   settingsSub?: { dispose(): void }
 }
 
@@ -72,7 +72,7 @@ function unrefTimer(timer: unknown): void {
   if (maybe && typeof maybe.unref === 'function') maybe.unref()
 }
 
-async function updateStatusBar(state: WorkerState, snapshot: WeixinSnapshot): Promise<void> {
+async function updateStatusBar(state: WorkerState, snapshot: WeChatSnapshot): Promise<void> {
   const view = statusBarView(snapshot)
   const key = JSON.stringify(view)
   if (key === state.lastBar) return
@@ -89,7 +89,7 @@ async function updateStatusBar(state: WorkerState, snapshot: WeixinSnapshot): Pr
   }
 }
 
-async function refreshState(state: WorkerState): Promise<WeixinSnapshot> {
+async function refreshState(state: WorkerState): Promise<WeChatSnapshot> {
   const dataDir = await dataDirOf(state.orca)
   const snapshot = await collectSnapshot(dataDir)
   state.snapshot = snapshot
@@ -97,7 +97,7 @@ async function refreshState(state: WorkerState): Promise<WeixinSnapshot> {
   if (comparable !== state.lastPosted) {
     state.lastPosted = comparable
     try {
-      state.orca.panels.post('weixin.state', { snapshot })
+      state.orca.panels.post('wechat.state', { snapshot })
     } catch {
       // No panel open right now.
     }
@@ -112,7 +112,7 @@ async function safePoll(state: WorkerState): Promise<void> {
     await refreshState(state)
   } catch (err) {
     try {
-      state.orca.log(`weixin: failed to refresh status (${errorText(err)})`)
+      state.orca.log(`wechat: failed to refresh status (${errorText(err)})`)
     } catch {
       // ignore
     }
@@ -169,8 +169,8 @@ function replyError(resp: Record<string, unknown> | undefined): string {
   return 'The daemon did not return ok'
 }
 
-async function finishAction(state: WorkerState, ok: boolean, message: string): Promise<WeixinActionResult> {
-  let snapshot: WeixinSnapshot
+async function finishAction(state: WorkerState, ok: boolean, message: string): Promise<WeChatActionResult> {
+  let snapshot: WeChatSnapshot
   try {
     snapshot = await refreshState(state)
   } catch {
@@ -185,7 +185,7 @@ async function finishAction(state: WorkerState, ok: boolean, message: string): P
         paused: false,
         bindings: [],
         problems: [],
-        summary: 'Cannot read the Weixin bridge state.'
+        summary: 'Cannot read the WeChat bridge state.'
       },
       dataDir,
       dataDirLabel: dataDir
@@ -198,23 +198,23 @@ export default function activate(orca: OrcaWorkerApi): void {
   const state: WorkerState = { orca, disposed: false, lastPosted: '', lastBar: '' }
   active = state
 
-  orca.panels.handle('weixin.state', async () => {
+  orca.panels.handle('wechat.state', async () => {
     const snapshot = state.snapshot ?? (await refreshState(state))
     return jsonSafe({ snapshot })
   })
 
-  orca.panels.handle('weixin.refresh', async () => {
+  orca.panels.handle('wechat.refresh', async () => {
     const snapshot = await refreshState(state)
     const logs = await readLogs(snapshot.dataDir)
     return jsonSafe({ snapshot, logs })
   })
 
-  orca.panels.handle('weixin.logs', async () => {
+  orca.panels.handle('wechat.logs', async () => {
     const dataDir = await dataDirOf(orca)
     return jsonSafe({ logs: await readLogs(dataDir) })
   })
 
-  orca.panels.handle('weixin.send', async (input) => {
+  orca.panels.handle('wechat.send', async (input) => {
     const body = input && typeof input.text === 'string' ? input.text.trim() : ''
     if (!body) return finishAction(state, false, 'Message cannot be empty.')
     if (body.length > MAX_MESSAGE_CHARS) {
@@ -231,7 +231,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     )
   })
 
-  orca.panels.handle('weixin.newSession', async () => {
+  orca.panels.handle('wechat.newSession', async () => {
     const dataDir = await dataDirOf(orca)
     // `/new`: switch_model on the active model with force_new=true. The active model key is in
     // state/sessions.json, so no extra status round-trip is needed to find it.
@@ -281,7 +281,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     )
   })
 
-  orca.panels.handle('weixin.switchModel', async (input) => {
+  orca.panels.handle('wechat.switchModel', async (input) => {
     const target = input && typeof input.model === 'string' ? input.model.trim() : ''
     if (!target) {
       return finishAction(state, false, 'Enter a model to switch to (a preset name, or agent:model[:effort]).')
@@ -305,7 +305,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     )
   })
 
-  orca.panels.handle('weixin.compact', async (input) => {
+  orca.panels.handle('wechat.compact', async (input) => {
     const payload: Record<string, unknown> = { action: 'compact' }
     const focus = input && typeof input.instructions === 'string' ? input.instructions.trim() : ''
     if (focus) payload.instructions = focus
@@ -316,7 +316,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     return finishAction(state, true, message)
   })
 
-  orca.panels.handle('weixin.clear', async () => {
+  orca.panels.handle('wechat.clear', async () => {
     const { resp, error } = await callBridge(state, { action: 'clear' }, CONTEXT_TIMEOUT_MS)
     if (error) return finishAction(state, false, `clear failed: ${error}`)
     if (!resp || resp.ok !== true) return finishAction(state, false, `clear failed: ${replyError(resp)}`)

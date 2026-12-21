@@ -1,8 +1,8 @@
 {
   "name": "orca-wechat-bridge",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
-  "description": "Orca plugin: a sidebar panel for the local orca-im-bridge Weixin daemon.",
+  "description": "Orca plugin: a sidebar panel for the local orca-im-bridge WeChat daemon.",
   "license": "MIT",
   "scripts": {
     "test": "orca plugin test .",
