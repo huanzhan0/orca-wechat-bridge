@@ -2,7 +2,7 @@
 
 [English](../README.md) | **简体中文**
 
-把本机的 `orca-im-bridge` 微信通道（WeChat，上游称 Weixin）从黑盒变成有界面的 Orca 侧栏面板：一眼看到守护进程是否在线、当前绑定与健康诊断，点按钮就能给主人微信发消息、换新会话（`/new`）、切换模型、`/compact`、`/clear`，并直接看桥的日志尾巴。
+把本机的 `orca-im-bridge` 微信通道（WeChat / Weixin，微信）从黑盒变成有界面的 Orca 侧栏面板：一眼看到守护进程是否在线、当前绑定与健康诊断，点按钮就能给主人微信发消息、换新会话（`/new`）、切换模型、`/compact`、`/clear`，并直接看桥的日志尾巴。
 
 ![微信桥面板截图（演示数据，非真实账号/会话）](screenshot.png)
 
@@ -20,7 +20,7 @@
 - **日志**：尾部显示 `logs/bridge.log` 与 `logs/bridge.error.log` 最近约 80 行（默认 80 行，单行超过 400 字符截断），仅在面板本地显示。
 - **状态栏项**：`WeChat Bridge online` / `WeChat Bridge offline`，有 pending / 模型暂停 / 待复查时显示警告色，tooltip 说明原因。
 - 后台每 10 秒（可调）读取一次只读状态并推送给面板和状态栏项；不每秒狂刷。
-- 面板界面为英文（v0.3.0）；英文 README 见 [README.md](../README.md)。
+- 面板界面为英文（v0.3.1）；英文 README 见 [README.md](../README.md)。
 
 ## 安装与打开
 
@@ -56,7 +56,7 @@ orca plugin open local.wechat-panel --panel wechat-panel
 
 ## 权限与授权清单
 
-`orca plugin inspect . --json` 的结果（版本 0.3.0）：
+`orca plugin inspect . --json` 的结果（版本 0.3.1）：
 
 - **执行级别**：`trusted-worker` — Runs its own code in a separate Node.js process on the Orca host, with your user account’s access to that machine.
 - **能力（capabilities）**：`settings:own` — Read and change the plugin's own settings
@@ -99,7 +99,7 @@ npm install && npx tsc -p .     # 可选：类型检查（需要 node_modules �
 
 ## 已知限制 / 未做
 
-- **未做「登录二维码 + 重新登录」**（原任务里的可选项）。重新登录需要先停掉计划任务（`schtasks /End /TN com.orca.bot.im-bridge.weixin`）→ 运行 `orca-im weixin login --open-qr`（写 `state/login-qr.png`，约 8 分钟过期自动刷新）→ 再起服务（`schtasks /Run ...`）；在面板里做这件事容易误踢掉正在使用的登录态，v0.3.0 未实现。`state/login-qr.png` 也不会被读取或显示。需要重新登录时请按上面的命令手动操作。
+- **未做「登录二维码 + 重新登录」**（原任务里的可选项）。重新登录需要先停掉计划任务（`schtasks /End /TN com.orca.bot.im-bridge.weixin`）→ 运行 `orca-im weixin login --open-qr`（写 `state/login-qr.png`，约 8 分钟过期自动刷新）→ 再起服务（`schtasks /Run ...`）；在面板里做这件事容易误踢掉正在使用的登录态，v0.3.1 未实现。`state/login-qr.png` 也不会被读取或显示。需要重新登录时请按上面的命令手动操作。
 - 模型列表：没有调用 `orca agent installed` / `orca agent models` 做下拉列表，只提供输入框（预设名或 `agent:model[:effort]`）；桥会按 `resolve(name, lookup)` 校验并如实返回 `Unknown model: ...`。
 - 只在 Windows（loopback TCP 端点）上验证过；macOS/Linux 的 Unix socket 端点（`state/bridge.sock`）不支持。
 - `dataDir` 默认取 `%LOCALAPPDATA%\orca-im-bridge\bot\weixin`；非 Windows 或无 `LOCALAPPDATA` 时回退到 `~/.orca-im/weixin`（未验证）。

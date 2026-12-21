@@ -2,7 +2,7 @@
 
 **English** | [简体中文](docs/README.zh-CN.md)
 
-An Orca sidebar panel that turns the local `orca-im-bridge` WeChat (Weixin) daemon from a black box into something you can see and operate: check whether the daemon is online, inspect model bindings and health diagnostics, send a message to the owner's WeChat, start a new session (`/new`), switch models, run `/compact` or `/clear`, and read the tail of the bridge logs.
+An Orca sidebar panel that turns the local `orca-im-bridge` WeChat (Weixin, 微信) daemon from a black box into something you can see and operate: check whether the daemon is online, inspect model bindings and health diagnostics, send a message to the owner's WeChat, start a new session (`/new`), switch models, run `/compact` or `/clear`, and read the tail of the bridge logs.
 
 ![WeChat Bridge Panel screenshot (demo data, not a real account or session)](docs/screenshot.png)
 
@@ -20,7 +20,7 @@ An Orca sidebar panel that turns the local `orca-im-bridge` WeChat (Weixin) daem
 - **Logs** — the last ~80 lines of `logs/bridge.log` and `logs/bridge.error.log` (80 lines by default; lines longer than 400 characters are truncated), shown only in the local panel.
 - **Status bar item** — `WeChat Bridge online` / `WeChat Bridge offline`; switches to a warning tone when there is a pending operation, a paused model or a model re-check, with the reason in the tooltip.
 - Polls the read-only status every 10 seconds (configurable) and pushes changes to open panels and the status bar item; it does not hammer the daemon every second.
-- The panel UI is English-only (v0.3.0). A Chinese README is available at [docs/README.zh-CN.md](docs/README.zh-CN.md).
+- The panel UI is English-only (v0.3.1). A Chinese README is available at [docs/README.zh-CN.md](docs/README.zh-CN.md).
 
 ## Install and open
 
@@ -56,7 +56,7 @@ In Orca, open Settings → Plugins → WeChat Bridge Panel:
 
 ## Permissions and approval
 
-Output of `orca plugin inspect . --json` (version 0.3.0):
+Output of `orca plugin inspect . --json` (version 0.3.1):
 
 - **Execution profile**: `trusted-worker` — Runs its own code in a separate Node.js process on the Orca host, with your user account’s access to that machine.
 - **Capabilities**: `settings:own` — Read and change the plugin's own settings
@@ -99,7 +99,7 @@ Notes on tests:
 
 ## Known limitations / not implemented
 
-- **Login QR code + re-login button are not implemented** (optional in the original scope). Re-login requires stopping the scheduled task (`schtasks /End /TN com.orca.bot.im-bridge.weixin`) → running `orca-im weixin login --open-qr` (writes `state/login-qr.png`, expires after ~8 minutes and refreshes automatically) → starting the service again (`schtasks /Run ...`). Doing that from the panel could kick out a login session in active use, so v0.3.0 leaves it out. `state/login-qr.png` is not read or shown either. Use the commands above manually when you need to re-login.
+- **Login QR code + re-login button are not implemented** (optional in the original scope). Re-login requires stopping the scheduled task (`schtasks /End /TN com.orca.bot.im-bridge.weixin`) → running `orca-im weixin login --open-qr` (writes `state/login-qr.png`, expires after ~8 minutes and refreshes automatically) → starting the service again (`schtasks /Run ...`). Doing that from the panel could kick out a login session in active use, so v0.3.1 leaves it out. `state/login-qr.png` is not read or shown either. Use the commands above manually when you need to re-login.
 - Model list: the panel does not call `orca agent installed` / `orca agent models` to build a dropdown; it only offers a text input (preset name or `agent:model[:effort]`). The bridge validates it with `resolve(name, lookup)` and returns `Unknown model: ...` as-is.
 - Only verified on Windows (loopback TCP endpoint); the Unix socket endpoint (`state/bridge.sock`) on macOS/Linux is not supported.
 - `dataDir` defaults to `%LOCALAPPDATA%\orca-im-bridge\bot\weixin`; without `LOCALAPPDATA` (or on non-Windows) it falls back to `~/.orca-im/weixin` (untested).
