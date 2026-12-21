@@ -119,12 +119,6 @@ export interface WeChatSnapshot {
   dataDirLabel: string
 }
 
-export interface WeChatLogs {
-  bridge: string
-  error: string
-  maxLines: number
-}
-
 /** What an action did, as a stable kind; the panel renders the sentence in its language. */
 export type ActionResultKind =
   | 'send-ok'
@@ -171,15 +165,13 @@ declare module 'orca' {
     /** Last snapshot without re-reading the bridge. */
     'wechat.state': { output: { snapshot: WeChatSnapshot } }
     /**
-     * Re-reads the bridge status, sessions.json and both logs. `uiLang` is the language the panel
+     * Re-reads the bridge status and state/sessions.json. `uiLang` is the language the panel
      * resolved, so the status bar can follow it while the `language` setting is `auto`.
      */
     'wechat.refresh': {
       input: { uiLang?: UiLanguage } | undefined
-      output: { snapshot: WeChatSnapshot; logs: WeChatLogs }
+      output: { snapshot: WeChatSnapshot }
     }
-    /** Re-reads only the tails of the two log files. */
-    'wechat.logs': { output: { logs: WeChatLogs } }
     /** Sends Markdown text to the bound owner's WeChat (IPC `send`). */
     'wechat.send': { input: { text: string }; output: WeChatActionResult }
     /** `/new`: switch_model on the active model with force_new=true; clears stuck pending. */

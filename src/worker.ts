@@ -12,8 +12,7 @@ import {
   jsonSafe,
   offlineFromError,
   readDiagnostics,
-  readEndpoint,
-  readLogs
+  readEndpoint
 } from './bridge'
 import { actionResultText, normalizeLanguageSetting, statusBarView } from './i18n'
 import type {
@@ -243,13 +242,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('wechat.refresh', async (input) => {
     if (input && (input.uiLang === 'zh-CN' || input.uiLang === 'en')) state.uiLang = input.uiLang
     const snapshot = await refreshState(state)
-    const logs = await readLogs(snapshot.dataDir)
-    return jsonSafe({ snapshot, logs })
-  })
-
-  orca.panels.handle('wechat.logs', async () => {
-    const dataDir = await dataDirOf(orca)
-    return jsonSafe({ logs: await readLogs(dataDir) })
+    return jsonSafe({ snapshot })
   })
 
   orca.panels.handle('wechat.send', async (input) => {

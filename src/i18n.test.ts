@@ -7,6 +7,7 @@ import {
   diagnosticsSummary,
   normalizeLanguageSetting,
   offlineText,
+  offlineTitle,
   problemText,
   resolveUiLanguage,
   sessionStateText,
@@ -63,12 +64,27 @@ test('resolveUiLanguage follows explicit settings, the host locale and navigator
   assert.equal(resolveUiLanguage('auto', ''), navLang.toLowerCase().startsWith('zh') ? 'zh-CN' : 'en')
 })
 
-test('offlineText and diagnosticsErrorText explain every code in plain words', () => {
-  assert.match(offlineText('zh-CN', { code: 'endpoint_missing' }), /没找到 state\/bridge\.endpoint\.json/)
-  assert.match(offlineText('en', { code: 'endpoint_missing' }), /state\/bridge\.endpoint\.json not found/)
-  assert.match(offlineText('zh-CN', { code: 'connection_refused' }), /连接被拒绝/)
-  assert.match(offlineText('en', { code: 'connection_refused' }), /connection refused/)
-  assert.match(offlineText('zh-CN', { code: 'timeout' }), /等待微信桥服务回应超时/)
+test('offlineTitle, offlineText and diagnosticsErrorText explain every code in plain words', () => {
+  assert.equal(offlineTitle('zh-CN', { code: 'endpoint_missing' }), '没检测到本机微信桥')
+  assert.equal(offlineTitle('en', { code: 'endpoint_missing' }), 'Weixin bridge not found')
+  assert.equal(offlineTitle('zh-CN', { code: 'connection_refused' }), '连不上微信桥服务')
+  assert.equal(offlineTitle('en', { code: 'timeout' }), 'The bridge did not respond')
+  assert.equal(offlineTitle('zh-CN', undefined), '微信桥服务离线')
+  assert.equal(offlineTitle('en', undefined), 'Bridge service offline')
+
+  // endpoint_missing is a friendly "not installed yet" message with a next step, not a raw error.
+  assert.match(offlineText('zh-CN', { code: 'endpoint_missing' }), /请先安装并登录 orca-im-bridge/)
+  assert.match(offlineText('zh-CN', { code: 'endpoint_missing' }), /点右上角刷新/)
+  assert.match(offlineText('en', { code: 'endpoint_missing' }), /Install and sign in to orca-im-bridge/)
+  assert.match(offlineText('en', { code: 'endpoint_missing' }), /refresh in the top-right corner/)
+  assert.ok(!offlineText('zh-CN', { code: 'endpoint_missing' }).includes('bridge.endpoint.json'))
+  assert.match(offlineText('zh-CN', { code: 'connection_refused' }), /微信桥服务可能没有在运行/)
+  assert.match(offlineText('zh-CN', { code: 'connection_refused' }), /wx-ctl status/)
+  assert.match(offlineText('en', { code: 'connection_refused' }), /may not be running/)
+  assert.match(offlineText('en', { code: 'connection_refused' }), /wx-ctl status/)
+  assert.match(offlineText('zh-CN', { code: 'timeout' }), /等几秒再点右上角刷新/)
+  assert.match(offlineText('en', { code: 'timeout' }), /wait a few seconds and refresh/)
+  assert.match(offlineText('zh-CN', { code: 'endpoint_invalid_json' }), /重新登录 orca-im-bridge/)
   assert.match(offlineText('zh-CN', { code: 'connect_error', detail: 'EACCES' }), /EACCES/)
   assert.match(offlineText('zh-CN', undefined), /连不上本机的微信桥服务/)
   assert.match(offlineText('en', undefined), /Could not reach the local WeChat bridge service/)
@@ -149,7 +165,7 @@ test('actionResultText renders structured kinds and keeps daemon error text as-i
       'zh-CN',
       result({ ok: false, kind: 'switch-model-failed-offline', offline: { code: 'connection_refused' } })
     ),
-    '切换模型失败：连不上微信桥服务（连接被拒绝）：服务可能没在运行，或者端点文件已经过期'
+    '切换模型失败：微信桥服务可能没有在运行（比如计划任务停了）。请在终端运行 wx-ctl status 查看，恢复后点右上角刷新。'
   )
   assert.equal(
     actionResultText('zh-CN', result({ kind: 'new-session-ok', label: 'Bot default', short: 'newnewne', created: true })),
@@ -202,8 +218,8 @@ test('statusBarView and diagnosticsSummary follow the language and the health st
   const offline = snapshot({ online: false, offlineReason: { code: 'endpoint_missing' } })
   assert.equal(statusBarView('zh-CN', offline).text, '微信桥 · 离线')
   assert.equal(statusBarView('zh-CN', offline).tone, 'danger')
-  assert.match(statusBarView('zh-CN', offline).tooltip, /微信桥离线：没找到 state\/bridge\.endpoint\.json/)
-  assert.match(statusBarView('en', offline).tooltip, /Bridge offline: state\/bridge\.endpoint\.json not found/)
+  assert.match(statusBarView('zh-CN', offline).tooltip, /微信桥离线：请先安装并登录 orca-im-bridge/)
+  assert.match(statusBarView('en', offline).tooltip, /Bridge offline: Install and sign in to orca-im-bridge/)
 
   const statusError = snapshot({ status: { ok: false, error: 'still running' } })
   const errorView = statusBarView('en', statusError)
