@@ -862,3 +862,68 @@ test('Bot rows render mascot Image when avatarAsset is valid and fall back to in
   assert.deepEqual(view.refusals, [])
   await view.unmount()
 })
+
+test('collapsed bound Bot row highlights with bound chat indicator; expanded keeps highlight on child row', async () => {
+  const homeBound = loggedInSnapshot()
+  const view = await mount(panel, { host: hostFor(homeBound) })
+
+  // Expanded state: parent row is NOT highlighted (no double highlight), child row is highlighted with green dot.
+  assert.equal(view.find({ type: 'ListItem', text: /管家/ })?.props.current, false)
+  assert.equal(view.find({ type: 'ListItem', text: /写作助手/ })?.props.current, false)
+  assert.equal(view.find({ type: 'ListItem', text: /主聊天/ })?.props.current, true)
+  assert.equal(view.find({ type: 'Text', text: '● 主聊天' }), null)
+  assert.ok(view.find({ type: 'Text', text: '●' }))
+
+  // Collapse bound Bot: parent row takes rounded highlight and shows green dot + bound chat name.
+  await view.press({ type: 'ListItem', text: /管家/ })
+  assert.equal(view.find({ type: 'List', label: '管家' }), null)
+  const collapsedParent = view.find({ type: 'ListItem', text: /管家/ })
+  assert.equal(collapsedParent?.props.current, true)
+  assert.equal(view.find({ type: 'ListItem', text: /写作助手/ })?.props.current, false)
+  const indicator = view.find({ type: 'Text', text: '● 主聊天' })
+  assert.ok(indicator)
+  assert.equal(indicator?.props.tone, 'success')
+
+  // Push a valid non-home chat binding on the same Bot while collapsed -> label updates to side chat name.
+  await view.post('wechat.state', {
+    snapshot: loggedInSnapshot({
+      homeChat: { chatId: 'chat-xiaohei', chatIdShort: 'chat-xia', title: '小黑', state: 'ok', home: false }
+    })
+  })
+  assert.equal(view.find({ type: 'ListItem', text: /管家/ })?.props.current, true)
+  const sideIndicator = view.find({ type: 'Text', text: '● 小黑' })
+  assert.ok(sideIndicator)
+  assert.equal(sideIndicator?.props.tone, 'success')
+
+  // Push a closed non-home chat binding while collapsed -> warning badge replaces green dot.
+  await view.post('wechat.state', {
+    snapshot: loggedInSnapshot({
+      homeChat: { chatId: 'chat-gone', chatIdShort: 'chat-gon', title: '小黑', state: 'closed', home: false }
+    })
+  })
+  assert.equal(view.find({ type: 'ListItem', text: /管家/ })?.props.current, true)
+  assert.equal(view.find({ type: 'Text', text: '● 小黑' }), null)
+  const closedBadge = view.find({ type: 'Badge', text: '小黑 · 已关闭' })
+  assert.ok(closedBadge)
+  assert.equal(closedBadge?.props.tone, 'warning')
+
+  // Push a missing non-home chat binding while collapsed -> danger badge.
+  await view.post('wechat.state', {
+    snapshot: loggedInSnapshot({
+      homeChat: { chatId: 'chat-gone', chatIdShort: 'chat-gon', title: '旧侧边', state: 'missing', home: false }
+    })
+  })
+  const missingBadge = view.find({ type: 'Badge', text: '旧侧边 · 不可用' })
+  assert.ok(missingBadge)
+  assert.equal(missingBadge?.props.tone, 'danger')
+
+  // Re-expand: parent drops highlight cleanly while invalid state moves back to child list.
+  await view.press({ type: 'ListItem', text: /管家/ })
+  assert.equal(view.find({ type: 'ListItem', text: /管家/ })?.props.current, false)
+  assert.equal(view.find({ type: 'Badge', text: '旧侧边 · 不可用' }), null)
+  assert.ok(view.find({ type: 'List', label: '管家' }))
+
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+  await view.unmount()
+})

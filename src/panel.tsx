@@ -728,11 +728,13 @@ function BotCard({
             const defaultExpanded = selected ? isBoundBot : botIndex === 0
             const isExpanded =
               bot.id in expandedMap ? expandedMap[bot.id] === true : defaultExpanded
-            const showInvalidChild =
+            const isCollapsedBound = isBoundBot && !isExpanded
+            const boundLabel = isBoundBot && home ? chatDisplayLabel(lang, home) : ''
+            const boundInvalid =
               isBoundBot &&
               home !== undefined &&
-              boundNonHome &&
               (home.state === 'closed' || home.state === 'missing')
+            const showInvalidChild = boundInvalid && boundNonHome
             const avatarAsset = safeAvatarAsset(bot.avatarAsset)
 
             return (
@@ -743,7 +745,10 @@ function BotCard({
                   </Box>
                 )}
                 <List label={`${bot.name} group`}>
-                  <ListItem onPress={() => toggleBotExpanded(bot.id, isExpanded)}>
+                  <ListItem
+                    current={isCollapsedBound}
+                    onPress={() => toggleBotExpanded(bot.id, isExpanded)}
+                  >
                     <Row justify="between" align="center" gap="xs">
                       <Row gap="xs" align="center">
                         <Text size="xs" muted>
@@ -786,12 +791,19 @@ function BotCard({
                           </Text>
                         ) : null}
                         {bot.paused && <Badge tone="neutral">{t.pausedBadge}</Badge>}
-                        {showInvalidChild && !isExpanded && home && (
+                        {isCollapsedBound && boundInvalid && home && (
                           <Badge tone={home.state === 'closed' ? 'warning' : 'danger'}>
-                            {home.state === 'closed'
-                              ? t.chatStatusClosed
-                              : t.chatStatusMissing}
+                            {boundLabel
+                              ? `${boundLabel} · ${home.state === 'closed' ? t.chatStatusClosed : t.chatStatusMissing}`
+                              : home.state === 'closed'
+                                ? t.chatStatusClosed
+                                : t.chatStatusMissing}
                           </Badge>
+                        )}
+                        {isCollapsedBound && !boundInvalid && boundLabel && (
+                          <Text size="xs" weight="medium" tone="success" truncate>
+                            {`● ${boundLabel}`}
+                          </Text>
                         )}
                       </Row>
                       {latestAt !== undefined ? (
@@ -843,9 +855,14 @@ function BotCard({
                                         </Text>
                                       ) : null}
                                       {isSelected ? (
-                                        <Text size="xs" weight="semibold" muted={false}>
-                                          ›
-                                        </Text>
+                                        <Row gap="xs" align="center">
+                                          <Text size="xs" tone="success">
+                                            ●
+                                          </Text>
+                                          <Text size="xs" weight="semibold" muted={false}>
+                                            ›
+                                          </Text>
+                                        </Row>
                                       ) : null}
                                     </Row>
                                   </Row>
@@ -900,9 +917,14 @@ function BotCard({
                                 </Text>
                               </Row>
                               {isBoundBot ? (
-                                <Text size="xs" weight="semibold">
-                                  ›
-                                </Text>
+                                <Row gap="xs" align="center">
+                                  <Text size="xs" tone="success">
+                                    ●
+                                  </Text>
+                                  <Text size="xs" weight="semibold">
+                                    ›
+                                  </Text>
+                                </Row>
                               ) : null}
                             </Row>
                           </ListItem>
