@@ -1042,14 +1042,9 @@ function MirrorCard({ snap, t, busy }: { snap: BridgeSnapshot; t: UiStrings; bus
         disabled={busy !== null}
         onChange={(checked) => setMirror(checked)}
       />
-      <Row gap="xs" align="center" wrap>
-        <Text size="xs" weight="medium" tone={enabled ? 'success' : undefined} muted={!enabled}>
-          {enabled ? t.mirrorOnStatus : t.mirrorOffStatus}
-        </Text>
-        <Text size="xs" muted>
-          {t.mirrorHint}
-        </Text>
-      </Row>
+      <Text size="xs" muted>
+        {t.mirrorHint}
+      </Text>
     </Box>
   )
 }

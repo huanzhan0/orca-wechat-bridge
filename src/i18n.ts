@@ -127,8 +127,6 @@ export interface UiStrings {
   boundChatMissingTitle: (title: string) => string
   boundChatMissingText: string
   mirrorLabel: string
-  mirrorOnStatus: string
-  mirrorOffStatus: string
   mirrorHint: string
 
   statusOnline: string
@@ -238,8 +236,6 @@ const ZH: UiStrings = {
   boundChatMissingTitle: (title) => `聊天「${title}」不可用`,
   boundChatMissingText: '找不到该聊天，消息不会自动切回主聊天。',
   mirrorLabel: '同步桌面聊天到微信',
-  mirrorOnStatus: '● 已开启',
-  mirrorOffStatus: '○ 已关闭',
   mirrorHint: '只镜像当前聊天之后的新消息（最终文本）；不回放旧历史，旧内容可发送 /history 查看。',
 
   statusOnline: '微信在线',
@@ -349,8 +345,6 @@ const EN: UiStrings = {
   boundChatMissingTitle: (title) => `Chat "${title}" is unavailable`,
   boundChatMissingText: 'This chat could not be found; messages will not fall back to Home.',
   mirrorLabel: 'Sync desktop chat to WeChat',
-  mirrorOnStatus: '● On',
-  mirrorOffStatus: '○ Off',
   mirrorHint: 'Only new messages in the current chat after enabling are mirrored (final text); old history is not replayed — use /history for that.',
 
   statusOnline: 'WeChat online',
