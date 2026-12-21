@@ -61,6 +61,10 @@ const busyAtom = atom<string | null>(null)
 const languageAtom = atom<LanguageSetting>('auto')
 const noticeAtom = atom<Notice | null>(null)
 const logoutConfirmAtom = atom(false)
+/** Per-Bot expand/collapse overrides; persists across refreshes until the user toggles it. */
+const botExpandedAtom = atom<Record<string, boolean>>({})
+/** Last bound Bot id seen; when it changes, that Bot is auto-expanded. */
+const lastBoundBotIdAtom = atom<string | null>(null)
 /** The UI language the worker was last told about; avoids redundant refreshes. */
 const lastReportedLangAtom = atom<UiLanguage | null>(null)
 
@@ -134,6 +138,22 @@ function setNoticeError(err: unknown): void {
 function acceptSnapshot(snap: BridgeSnapshot): void {
   set(snapshotAtom, snap)
   if (snap.login.state !== 'logged_in') set(logoutConfirmAtom, false)
+  const nextBotId = snap.selectedBot?.id ?? null
+  const prevBotId = read(lastBoundBotIdAtom)
+  if (nextBotId !== prevBotId) {
+    set(lastBoundBotIdAtom, nextBotId)
+    if (nextBotId) {
+      const current = read(botExpandedAtom)
+      if (current[nextBotId] !== true) {
+        set(botExpandedAtom, { ...current, [nextBotId]: true })
+      }
+    }
+  }
+}
+
+function toggleBotExpanded(botId: string, currentlyExpanded: boolean): void {
+  const current = read(botExpandedAtom)
+  set(botExpandedAtom, { ...current, [botId]: !currentlyExpanded })
 }
 
 async function loadLanguage(): Promise<void> {
@@ -305,6 +325,8 @@ function setMirror(enabled: boolean): void {
 
 /** Runs once before the first render; what it pushes to `subscriptions` ends with the panel. */
 export function setup(ctx: PanelContext): void {
+  set(botExpandedAtom, {})
+  set(lastBoundBotIdAtom, null)
   ctx.subscriptions.push(
     plugin.on('wechat.state', ({ snapshot }) => {
       acceptSnapshot(snapshot)
@@ -678,6 +700,7 @@ function BotCard({
   const home = snap.homeChat
   const boundNonHome = home?.home === false
   const boundTitle = home?.title || home?.chatIdShort || ''
+  const expandedMap = read(botExpandedAtom)
 
   return (
     <Stack gap="xs">
@@ -695,6 +718,9 @@ function BotCard({
             const hasChatList = Array.isArray(chats)
             const latestAt = botLatestActivity(chats)
             const isBoundBot = selected?.id === bot.id
+            const defaultExpanded = selected ? isBoundBot : botIndex === 0
+            const isExpanded =
+              bot.id in expandedMap ? expandedMap[bot.id] === true : defaultExpanded
             const showInvalidChild =
               isBoundBot &&
               home !== undefined &&
@@ -708,152 +734,161 @@ function BotCard({
                     <Separator />
                   </Box>
                 )}
-                <Box
-                  direction="row"
-                  align="center"
-                  justify="between"
-                  gap="xs"
-                  paddingX="xs"
-                  paddingY="xs"
-                >
-                  <Row gap="xs" align="center">
-                    <Box
-                      width={22}
-                      height={22}
-                      radius="md"
-                      background="muted"
-                      border
-                      align="center"
-                      justify="center"
-                      shrink={false}
-                    >
-                      <Text size="xs" weight="semibold">
-                        {botInitial(bot.name)}
-                      </Text>
-                    </Box>
-                    <Text size="sm" weight="medium" truncate>
-                      {bot.name}
-                    </Text>
-                    {bot.agent ? (
-                      <Text size="xs" muted truncate>
-                        {bot.agent}
-                      </Text>
-                    ) : null}
-                    {bot.paused && <Badge tone="neutral">{t.pausedBadge}</Badge>}
-                  </Row>
-                  {latestAt !== undefined ? (
-                    <Text size="xs" muted>
-                      <RelativeTime at={latestAt} format="short" muted />
-                    </Text>
-                  ) : null}
-                </Box>
-                <Box direction="row" gap="none">
-                  <Box width={18} shrink={false} />
-                  <Box grow>
-                    <List label={bot.name}>
-                      {hasChatList ? (
-                        <>
-                          {chats.map((chat) => {
-                            const isSelected = isBoundBot && home?.chatId === chat.id
-                            return (
-                              <ListItem
-                                key={chat.id}
-                                current={isSelected}
-                                disabled={locked || !runtimeOk}
-                                onPress={() => selectTarget(bot.id, chat.id)}
-                              >
+                <List label={`${bot.name} group`}>
+                  <ListItem onPress={() => toggleBotExpanded(bot.id, isExpanded)}>
+                    <Row justify="between" align="center" gap="xs">
+                      <Row gap="xs" align="center">
+                        <Text size="xs" muted>
+                          {isExpanded ? '▾' : '▸'}
+                        </Text>
+                        <Box
+                          width={22}
+                          height={22}
+                          radius="md"
+                          background="muted"
+                          border
+                          align="center"
+                          justify="center"
+                          shrink={false}
+                        >
+                          <Text size="xs" weight="semibold">
+                            {botInitial(bot.name)}
+                          </Text>
+                        </Box>
+                        <Text size="sm" weight="medium" truncate>
+                          {bot.name}
+                        </Text>
+                        {bot.agent ? (
+                          <Text size="xs" muted truncate>
+                            {bot.agent}
+                          </Text>
+                        ) : null}
+                        {bot.paused && <Badge tone="neutral">{t.pausedBadge}</Badge>}
+                        {showInvalidChild && !isExpanded && home && (
+                          <Badge tone={home.state === 'closed' ? 'warning' : 'danger'}>
+                            {home.state === 'closed'
+                              ? t.chatStatusClosed
+                              : t.chatStatusMissing}
+                          </Badge>
+                        )}
+                      </Row>
+                      {latestAt !== undefined ? (
+                        <Text size="xs" muted>
+                          <RelativeTime at={latestAt} format="short" muted />
+                        </Text>
+                      ) : null}
+                    </Row>
+                  </ListItem>
+                </List>
+                {isExpanded && (
+                  <Box direction="row" gap="none">
+                    <Box width={18} shrink={false} />
+                    <Box grow>
+                      <List label={bot.name}>
+                        {hasChatList ? (
+                          <>
+                            {chats.map((chat) => {
+                              const isSelected = isBoundBot && home?.chatId === chat.id
+                              return (
+                                <ListItem
+                                  key={chat.id}
+                                  current={isSelected}
+                                  disabled={locked || !runtimeOk}
+                                  onPress={() => selectTarget(bot.id, chat.id)}
+                                >
+                                  <Row justify="between" align="center" gap="xs">
+                                    <Row gap="xs" align="center">
+                                      <Text size="xs" muted={!isSelected}>
+                                        {chat.home ? '⌂' : '◦'}
+                                      </Text>
+                                      <Text
+                                        size="sm"
+                                        weight={isSelected ? 'medium' : 'regular'}
+                                        truncate
+                                      >
+                                        {chatDisplayLabel(lang, chat)}
+                                      </Text>
+                                    </Row>
+                                    <Row gap="xs" align="center">
+                                      {typeof chat.lastActivityAt === 'number' &&
+                                      chat.lastActivityAt > 0 ? (
+                                        <Text size="xs" muted>
+                                          <RelativeTime
+                                            at={chat.lastActivityAt}
+                                            format="short"
+                                            muted
+                                          />
+                                        </Text>
+                                      ) : null}
+                                      {isSelected ? (
+                                        <Text size="xs" weight="semibold" muted={false}>
+                                          ›
+                                        </Text>
+                                      ) : null}
+                                    </Row>
+                                  </Row>
+                                </ListItem>
+                              )
+                            })}
+                            {chats.length === 0 && !showInvalidChild && (
+                              <Box paddingX="sm" paddingY="xs">
+                                <Text size="xs" muted>
+                                  {t.chatNoneShort}
+                                </Text>
+                              </Box>
+                            )}
+                            {showInvalidChild && home && (
+                              <ListItem key={`invalid-${home.chatId ?? home.chatIdShort}`}>
                                 <Row justify="between" align="center" gap="xs">
                                   <Row gap="xs" align="center">
-                                    <Text size="xs" muted={!isSelected}>
-                                      {chat.home ? '⌂' : '◦'}
+                                    <Text size="xs" tone={home.state === 'closed' ? 'warning' : 'danger'}>
+                                      ◦
                                     </Text>
-                                    <Text
-                                      size="sm"
-                                      weight={isSelected ? 'medium' : 'regular'}
-                                      truncate
-                                    >
-                                      {chatDisplayLabel(lang, chat)}
+                                    <Text size="sm" muted truncate>
+                                      {boundTitle}
                                     </Text>
                                   </Row>
-                                  <Row gap="xs" align="center">
-                                    {typeof chat.lastActivityAt === 'number' &&
-                                    chat.lastActivityAt > 0 ? (
-                                      <Text size="xs" muted>
-                                        <RelativeTime
-                                          at={chat.lastActivityAt}
-                                          format="short"
-                                          muted
-                                        />
-                                      </Text>
-                                    ) : null}
-                                    {isSelected ? (
-                                      <Text size="xs" weight="semibold" muted={false}>
-                                        ›
-                                      </Text>
-                                    ) : null}
-                                  </Row>
+                                  <Badge tone={home.state === 'closed' ? 'warning' : 'danger'}>
+                                    {home.state === 'closed'
+                                      ? t.chatStatusClosed
+                                      : t.chatStatusMissing}
+                                  </Badge>
                                 </Row>
                               </ListItem>
-                            )
-                          })}
-                          {chats.length === 0 && !showInvalidChild && (
-                            <Box paddingX="sm" paddingY="xs">
-                              <Text size="xs" muted>
-                                {t.chatNoneShort}
-                              </Text>
-                            </Box>
-                          )}
-                          {showInvalidChild && home && (
-                            <ListItem key={`invalid-${home.chatId ?? home.chatIdShort}`}>
-                              <Row justify="between" align="center" gap="xs">
-                                <Row gap="xs" align="center">
-                                  <Text size="xs" tone={home.state === 'closed' ? 'warning' : 'danger'}>
-                                    ◦
-                                  </Text>
-                                  <Text size="sm" muted truncate>
-                                    {boundTitle}
-                                  </Text>
-                                </Row>
-                                <Badge tone={home.state === 'closed' ? 'warning' : 'danger'}>
-                                  {home.state === 'closed'
-                                    ? t.chatStatusClosed
-                                    : t.chatStatusMissing}
-                                </Badge>
+                            )}
+                          </>
+                        ) : (
+                          <ListItem
+                            key={`${bot.id}-home`}
+                            current={isBoundBot}
+                            disabled={locked || !runtimeOk}
+                            onPress={() => selectTarget(bot.id)}
+                          >
+                            <Row justify="between" align="center" gap="xs">
+                              <Row gap="xs" align="center">
+                                <Text size="xs" muted={!isBoundBot}>
+                                  ⌂
+                                </Text>
+                                <Text
+                                  size="sm"
+                                  weight={isBoundBot ? 'medium' : 'regular'}
+                                  truncate
+                                >
+                                  {t.homeChatTitle}
+                                </Text>
                               </Row>
-                            </ListItem>
-                          )}
-                        </>
-                      ) : (
-                        <ListItem
-                          key={`${bot.id}-home`}
-                          current={isBoundBot}
-                          disabled={locked || !runtimeOk}
-                          onPress={() => selectTarget(bot.id)}
-                        >
-                          <Row justify="between" align="center" gap="xs">
-                            <Row gap="xs" align="center">
-                              <Text size="xs" muted={!isBoundBot}>
-                                ⌂
-                              </Text>
-                              <Text
-                                size="sm"
-                                weight={isBoundBot ? 'medium' : 'regular'}
-                                truncate
-                              >
-                                {t.homeChatTitle}
-                              </Text>
+                              {isBoundBot ? (
+                                <Text size="xs" weight="semibold">
+                                  ›
+                                </Text>
+                              ) : null}
                             </Row>
-                            {isBoundBot ? (
-                              <Text size="xs" weight="semibold">
-                                ›
-                              </Text>
-                            ) : null}
-                          </Row>
-                        </ListItem>
-                      )}
-                    </List>
+                          </ListItem>
+                        )}
+                      </List>
+                    </Box>
                   </Box>
-                </Box>
+                )}
               </Stack>
             )
           })
@@ -954,17 +989,23 @@ function LogoutCard({ t, busy }: { t: UiStrings; busy: string | null }) {
 }
 
 function MirrorCard({ snap, t, busy }: { snap: BridgeSnapshot; t: UiStrings; busy: string | null }) {
+  const enabled = snap.mirror?.enabled !== false
   return (
     <Box border radius="lg" background="card" paddingX="md" paddingY="sm" gap="xs">
       <Switch
         label={t.mirrorLabel}
-        checked={snap.mirror?.enabled !== false}
+        checked={enabled}
         disabled={busy !== null}
         onChange={(checked) => setMirror(checked)}
       />
-      <Text size="xs" muted>
-        {t.mirrorHint}
-      </Text>
+      <Row gap="xs" align="center" wrap>
+        <Text size="xs" weight="medium" tone={enabled ? 'success' : undefined} muted={!enabled}>
+          {enabled ? t.mirrorOnStatus : t.mirrorOffStatus}
+        </Text>
+        <Text size="xs" muted>
+          {t.mirrorHint}
+        </Text>
+      </Row>
     </Box>
   )
 }

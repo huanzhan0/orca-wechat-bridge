@@ -1,6 +1,6 @@
 # orca-wechat-bridge v2 设计文档：Orca 原生微信连接器
 
-> 状态：已实现（插件 1.4.1，Implemented in 1.0.0；v1–v4 实施备注及 v1.0.1 / v1.1.0 / v1.2.0 / v1.3.0 / v1.3.1 / v1.4.0 / v1.4.1 备注见 §9；最初为设计 + 可行性调研）
+> 状态：已实现（插件 1.4.2，Implemented in 1.0.0；v1–v4 实施备注及 v1.0.1 / v1.1.0 / v1.2.0 / v1.3.0 / v1.3.1 / v1.4.0 / v1.4.1 / v1.4.2 备注见 §9；最初为设计 + 可行性调研）
 > 日期：2026-12-21
 > 分支：`zrishen/wechat-bridge-v2`（基于 v0.4.0 `992256c`；`main` 上已有 v0.5.0 `9b35504`（移除日志区），实施前先合并 / rebase `main`）
 > 目标版本：插件 v1.0.0（文档中按里程碑 v1 / v2 / v3 / v4 拆分）
@@ -1065,6 +1065,11 @@ export interface BridgeSnapshotV2 {
 > - **暗色模式语言切换对比度修复**：将顶栏分段式 `中文 | EN` 外层 `Box` 的 `background="muted"` 改为 `background="none"`，避免 `Button variant="solid" tone="neutral"`（`bg-secondary`）在暗色主题下与 `bg-muted` 几乎融为一体。
 > - **SDK / RPC 限制记录**：`bots.roster` 无 `avatar`/`icon`/`emoji`/`color`/`lastActivityAt`/`preview` 字段，插件 `Image` 仅允许插件目录内静态资源；声明式 `IconName` 枚举无 `home` / `message-square` / `message-circle`，故采用单色圆角首字块与排版符号 `⌂` / `◦` / `›`。版本升至 `1.4.1`。
 > - **取消「更多操作」折叠**：去掉 `Collapsible` 与 `moreActionsTitle`，将「同步桌面聊天到微信」开关卡片（沿用圆角细边框 `Box`）直接常驻在树形「绑定的聊天」下方、分隔线与「退出登录」上方。
+>
+> **v1.4.2 备注**
+> - **Bot 父行支持折叠/展开**：每个 Bot 父行改为可点击 `ListItem`（带 `▾` / `▸` chevron 指示）。当前绑定 Bot 默认展开、其余 Bot 默认收起（未选任何 Bot 时展开首个）；用户折叠/展开状态保存在面板内 `botExpandedAtom` 中，刷新/推送不重置；切换到另一个 Bot 的聊天时自动展开该 Bot。若已绑定的非主聊天关闭/不可用且所在 Bot 被手动收起，父行仍显示 `已关闭`/`不可用` Badge。
+> - **镜像开关状态提示**：Orca 原生 `Switch` 在暗色模式下 `checked` 轨道为 `bg-foreground`（亮灰）+ `bg-background`（黑圆点），插件不可改色；因此在 `MirrorCard` 内新增紧凑 `● 已开启` / `○ 已关闭`（英文 `● On` / `○ Off`）状态文案，避免误判。
+> - **`mascot:*` 头像调研结论**：`PluginDeclarativeImage` / `readPluginPanelImage` 仅接受插件目录内静态相对路径（`.png`/`.jpg`/`.jpeg`/`.webp`），拒绝 `data:` URL、绝对路径、自定义协议与 `.svg`；`bots.roster` 无 `avatar` 字段；`D:\code\orca\LICENSE` 为 MIT（`Copyright (c) 2026 Lovecast Inc.`），`src/shared/bot-mascots/` 无单独许可证，20 个 mascot 资源为 `K2.svg` / `R3.svg` 及 256px WebP。本次未复制任何 Orca 图片进本仓库，待主人拍板（上游暴露 / 保留 MIT 声明内置 256px WebP / 维持首字头像）。版本升至 `1.4.2`。
 
 ### 测试策略
 

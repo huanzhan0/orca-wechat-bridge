@@ -425,6 +425,9 @@ test('logged in: only connection status, bound chat tree, mirror switch and low-
   assert.ok(view.find({ text: '管家' }))
   assert.ok(view.find({ text: '写作助手' }))
   assert.ok(view.find({ type: 'Badge', text: '已暂停' }))
+  // Bound Bot (管家) defaults expanded; other Bot (写作助手) defaults collapsed.
+  assert.ok(view.find({ type: 'List', label: '管家' }))
+  assert.equal(view.find({ type: 'List', label: '写作助手' }), null)
   const homeItem = view.find({ type: 'ListItem', text: /主聊天/ })
   const sideItem = view.find({ type: 'ListItem', text: /小黑/ })
   assert.ok(homeItem)
@@ -432,6 +435,12 @@ test('logged in: only connection status, bound chat tree, mirror switch and low-
   assert.equal(homeItem.props.current, true)
   assert.equal(sideItem.props.current, false)
   assert.ok(view.find({ type: 'ListItem', text: /小go/ }))
+
+  // Expand the other Bot, then collapse it again.
+  await view.press({ type: 'ListItem', text: /写作助手/ })
+  assert.ok(view.find({ type: 'List', label: '写作助手' }))
+  await view.press({ type: 'ListItem', text: /写作助手/ })
+  assert.equal(view.find({ type: 'List', label: '写作助手' }), null)
 
   // Slim panel: no account/owner/time, Home Chat details, model controls, activity or send box.
   for (const hidden of ['账号', '主人', '登录时间', '当前 Home Chat', '短 id', '模型', '推理强度', '应用', '活动状态', '更多操作']) {
@@ -539,6 +548,8 @@ test('tree click sends wechat.selectBot cleanly with no success Callout and no m
   assert.equal(view.find({ text: /已切换到/ }), null)
   assert.equal(view.find({ type: 'ListItem', text: /小黑/ })?.props.current, true)
 
+  // Expand the other Bot, click its Home Chat, and verify no success Callout.
+  await view.press({ type: 'ListItem', text: /写作助手/ })
   const writerList = view.find({ type: 'List', label: '写作助手' })
   assert.ok(writerList)
   const writerItems = view.findAll({ type: 'ListItem', text: /主聊天/ })
@@ -547,6 +558,15 @@ test('tree click sends wechat.selectBot cleanly with no success Callout and no m
   assert.deepEqual(seen[1], { botId: 'bot-2', chatId: 'chat-home-2' })
   assert.equal(view.find({ type: 'Callout', label: '操作完成' }), null)
   assert.equal(view.findAll({ type: 'ListItem', text: /主聊天/ })[1]?.props.current, true)
+
+  // Manually collapsing the bound Bot survives a snapshot push for the same Bot,
+  // while switching to a different Bot via push auto-expands the newly bound Bot.
+  await view.press({ type: 'ListItem', text: /管家/ })
+  assert.equal(view.find({ type: 'List', label: '管家' }), null)
+  await view.post('wechat.state', { snapshot: afterBot })
+  assert.equal(view.find({ type: 'List', label: '管家' }), null)
+  await view.post('wechat.state', { snapshot: afterSide })
+  assert.ok(view.find({ type: 'List', label: '管家' }))
   assert.equal(view.find({ label: '模型' }), null)
   assert.equal(view.find({ label: '推理强度' }), null)
   assert.equal(view.find({ type: 'Button', text: '应用' }), null)
@@ -573,11 +593,13 @@ test('desktop mirror toggle is always visible and sends wechat.setMirror', async
   const view = await mount(panel, { host })
   assert.equal(view.find({ type: 'Collapsible' }), null)
   assert.ok(view.find({ type: 'Switch', label: '同步桌面聊天到微信' }))
+  assert.ok(view.find({ text: '● 已开启' }))
   assert.ok(view.find({ text: '只镜像当前聊天之后的新消息（最终文本）；不回放旧历史，旧内容可发送 /history 查看。' }))
   await view.toggle({ label: '同步桌面聊天到微信' })
   assert.deepEqual(seen, [{ enabled: false }])
   assert.equal(view.find({ type: 'Callout', label: '操作完成' }), null)
   assert.equal(view.valueOf({ label: '同步桌面聊天到微信' }), false)
+  assert.ok(view.find({ text: '○ 已关闭' }))
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])
   await view.unmount()

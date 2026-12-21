@@ -15,7 +15,7 @@ The connector is organised around **Orca Bots and their open chats**: messages f
 - **First-use guidance** — while signed out the login card explains the three steps: sign in with WeChat (scan the QR code and confirm on your phone), pick an existing Orca Bot and chat below, then messages sent to that WeChat go to that chat (Home by default).
 - **QR sign-in** — a WeChat login QR code rendered in the panel, automatic QR refresh (counted), "Open QR code in system viewer" (writes a standard `login-qr.png` to the data directory and opens it with the system viewer), the login link (marked "do not share"), and cancel / regenerate. The QR content lives in memory and in the login snapshot only while signing in; it is never written to `state.json`.
 - **Optional legacy sign-in import** — when signed out or expired and a readable legacy `orca-im-bridge` login is found, a button **"Import sign-in from legacy orca-im-bridge (no scan)"** appears. It copies the old login read-only into the new data directory (see [Migrating from orca-im-bridge](#migrating-from-orca-im-bridge)). The old data is never modified.
-- **Orca Bots sidebar-style minimal panel (v1.4.1)** — mirrors Orca's own Bots sidebar: a compact header with connection status pill (`已连接` / `连接中断`, or `Connected` / `Reconnecting`), a crisp segmented `中文 | EN` switch and refresh icon; a hairline-bordered **Bound chat** tree listing each local Bot (monogram avatar, name, agent, relative time) with its indented unclosed chats (`⌂` Home Chat, `◦` side chats, relative timestamps, rounded active highlight, 1-click direct switch; no Bot or chat is ever created); an always-visible **Sync desktop chat to WeChat** switch card (no extra fold); and a quiet ghost **Sign out** footer (two-step confirmation). Routine success banners (`操作完成` / `Done`) are no longer shown — only errors/warnings (and the legacy-import single-poller safety warning) appear. Closed/missing non-home chats show an inline warning row under their Bot plus a Callout with a one-click **Switch to Home** button (never falling back silently). Account / owner / sign-in time, model / effort controls and activity labels are not shown.
+- **Orca Bots sidebar-style minimal panel (v1.4.2)** — mirrors Orca's own Bots sidebar: a compact header with connection status pill (`已连接` / `连接中断`, or `Connected` / `Reconnecting`), a crisp segmented `中文 | EN` switch and refresh icon; a hairline-bordered **Bound chat** tree listing each local Bot with collapsible parent rows (`▾` / `▸`, bound Bot expanded by default, state preserved across refreshes, auto-expanded when switching to another Bot; monogram avatar, name, agent, relative time) and indented unclosed chats (`⌂` Home Chat, `◦` side chats, relative timestamps, rounded active highlight, 1-click direct switch; no Bot or chat is ever created); an always-visible **Sync desktop chat to WeChat** switch card with an explicit `● On` / `○ Off` status indicator; and a quiet ghost **Sign out** footer (two-step confirmation). Routine success banners (`操作完成` / `Done`) are not shown — only errors/warnings (and the legacy-import single-poller safety warning) appear. Closed/missing non-home chats show an inline warning row under their Bot plus a Callout with a one-click **Switch to Home** button (never falling back silently). Account / owner / sign-in time, model / effort controls and activity labels are not shown.
 - **Desktop mirror switch** — **Sync desktop chat to WeChat** (on by default) sits directly below the bound-chat tree. Context operations live in WeChat as commands: send `/compact [instructions]` or `/clear` there (see the [command table](#wechat-commands)). The panel has no context-action inputs or buttons.
 - **No direct-send box** — the panel no longer sends ad-hoc messages to WeChat; replies from the Home Chat, desktop mirroring and `[WX_FILE:]` attachments are delivered automatically. Model/effort switching and context actions (`/compact`, `/clear`) are available from WeChat with `/model` / `/effort` / `/compact` / `/clear`, or directly in Orca's chat UI.
 - **Connection and error guidance** — connection badge turns to `连接中断` with failure count, next retry time and raw error; expired sign-in with a re-login entry; "Cannot reach Orca (make sure Orca is running)"; missing/deleted Bot and missing/closed Home Chat guidance.
@@ -124,7 +124,7 @@ The bridge targets the shared Orca `agentSession.*` contract and was verified ag
 
 ## Permissions and privacy
 
-`orca-plugin inspect . --json` (version 1.4.1):
+`orca-plugin inspect . --json` (version 1.4.2):
 
 - **Execution profile**: `trusted-worker` — runs its own code in a separate Node.js process on the Orca host with your user account's access to that machine.
 - **Capabilities**: `settings:own` — read and change the plugin's own settings.
@@ -214,7 +214,7 @@ If the new bridge has a blocking problem during the observation period:
 No build step: Orca loads `.ts` / `.tsx` directly; typings under `.orca/` are generated by `orca plugin types .` (or `dev watch`) and are not committed.
 
 ```sh
-orca plugin validate .          # validate orca-plugin.json (version 1.4.1, engines.orca >= 1.4.316)
+orca plugin validate .          # validate orca-plugin.json (version 1.4.2, engines.orca >= 1.4.316)
 orca plugin test .              # run src/**/*.test.ts(x) in Node; all external services are faked
 orca plugin check .             # render every scenario in src/panel.check.ts; expect 0 issues / 0 warnings
 orca plugin inspect . --json    # contributions and access list
@@ -224,7 +224,7 @@ npm install && npx tsc -p .     # optional type check (needs @types/node and typ
 
 - **Tests never touch real WeChat / iLink, the real Orca runtime, or the real legacy data directory.** Fake loopback HTTP servers (`src/bridge/test-utils.ts`) stand in for iLink, an in-memory RPC fake stands in for Orca, and legacy-import tests build throwaway directories under the system temp directory with demo values. The real-coordinator worker smoke tests pass a non-existent `legacyDir` so the machine's old bridge directory is not even probed.
 - `src/panel.check.ts` renders nine scenarios: `logged-out`, `logged-out-legacy` (import entry), `qr-wait`, `online-idle`, `mirror-off`, `home-chat-closed`, `bound-chat-closed`, `expired` (English) and `runtime-unreachable`.
-- Test suite at 1.4.1: **12 test files, 193 tests** (`orca plugin test .`), covering multi-chat routing, `/chat`, closed/missing non-home chat refusal, v1.3.1 `state.json` compatibility, per-`(botId, chatId)` mirror isolation, the Bots sidebar tree list with relative times, and suppressed routine success banners.
+- Test suite at 1.4.2: **12 test files, 193 tests** (`orca plugin test .`), covering multi-chat routing, `/chat`, closed/missing non-home chat refusal, v1.3.1 `state.json` compatibility, per-`(botId, chatId)` mirror isolation, collapsible Bots sidebar tree with relative times, explicit mirror on/off status text, and suppressed routine success banners.
 
 ### Source layout
 
