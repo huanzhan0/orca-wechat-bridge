@@ -1,0 +1,17 @@
+{
+  "name": "orca-wechat-bridge",
+  "version": "0.2.0",
+  "private": true,
+  "description": "Orca plugin: a sidebar panel for the local orca-im-bridge Weixin daemon.",
+  "license": "MIT",
+  "scripts": {
+    "test": "orca plugin test .",
+    "check": "orca plugin check .",
+    "validate": "orca plugin validate .",
+    "typecheck": "tsc -p ."
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.6.0"
+  }
+}

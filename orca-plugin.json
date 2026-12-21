@@ -1,0 +1,62 @@
+{
+  "manifestVersion": 2,
+  "id": "weixin-panel",
+  "name": "Weixin Bridge Panel",
+  "version": "0.2.0",
+  "description": "An Orca sidebar panel for the local orca-im-bridge Weixin daemon: see daemon status and health diagnostics, send a WeChat message, start a new session, switch models, run /compact and /clear, and tail the bridge logs.",
+  "author": {
+    "name": "zrishen",
+    "url": "https://github.com/zrishen"
+  },
+  "repository": "https://github.com/zrishen/orca-wechat-bridge",
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "capabilities": [
+    {
+      "kind": "settings:own"
+    }
+  ],
+  "contributes": {
+    "panels": [
+      {
+        "id": "weixin-panel",
+        "title": "Weixin Bridge",
+        "icon": "link",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "settings": [
+      {
+        "key": "dataDir",
+        "title": "Bridge data directory",
+        "description": "Data directory of the orca-im-bridge Weixin channel (contains state/ and logs/). Leave empty to use %LOCALAPPDATA%\\orca-im-bridge\\bot\\weixin.",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "pollSeconds",
+        "title": "Polling interval (seconds)",
+        "description": "How often the worker reads the daemon status in the background and updates the status bar item. Set to 0 to disable polling.",
+        "type": "integer",
+        "default": 10,
+        "minimum": 0,
+        "maximum": 300
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "weixin-status",
+        "text": "Weixin Bridge",
+        "icon": "link",
+        "tone": "neutral",
+        "tooltip": "Weixin Bridge status"
+      }
+    ]
+  }
+}
