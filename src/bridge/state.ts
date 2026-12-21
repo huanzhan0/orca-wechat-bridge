@@ -6,6 +6,7 @@ import { chmod, mkdir, open, readFile, rename, rm } from 'node:fs/promises'
 import { homedir, userInfo } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { ILINK_BASE_URL, WEIXIN_CDN_BASE_URL } from './ilink'
+import { sanitizeCacheFileName } from './media'
 
 export const STATE_VERSION = 1
 export const BRIDGE_DIR_NAME = 'orca-wechat-bridge'
@@ -166,11 +167,12 @@ export async function ensurePrivateDir(dir: string): Promise<void> {
   }
 }
 
-// Windows refuses to replace a file that another process (a reader, an antivirus scan, the indexer)
-// has open without FILE_SHARE_DELETE. Such locks are transient, so retry the rename with backoff
-// before giving up; the temp file is complete and synced, so retrying is safe and idempotent.
+// Windows refuses to replace a file (or move a freshly written temp file) that another process
+// such as an antivirus scanner or the indexer has open without FILE_SHARE_DELETE. Such locks are
+// transient, so retry the rename with backoff before giving up; the temp file is complete and
+// synced, so retrying is safe and idempotent.
 const RENAME_RETRY_CODES = new Set(['EPERM', 'EACCES', 'EBUSY', 'ENOTEMPTY'])
-const RENAME_RETRY_DELAYS_MS = [10, 20, 40, 80, 120, 160, 240, 320]
+const RENAME_RETRY_DELAYS_MS = [10, 20, 40, 80, 120, 160, 240, 320, 400, 500, 600, 700, 800, 800, 800]
 
 function sleepMs(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
@@ -253,6 +255,8 @@ export class BridgeStateStore {
   private readonly now: () => number
   private readonly secure: boolean
   private ensured = false
+  private cacheEnsured = false
+  private readonly ensuredCacheDays = new Set<string>()
 
   constructor(options: BridgeStateStoreOptions = {}) {
     this.dataDir = options.dir ?? defaultDataDir()
@@ -262,6 +266,10 @@ export class BridgeStateStore {
 
   get accountsDir(): string {
     return join(this.dataDir, 'accounts')
+  }
+
+  get cacheDir(): string {
+    return join(this.dataDir, 'cache')
   }
 
   get statePath(): string {
@@ -397,6 +405,43 @@ export class BridgeStateStore {
   async saveContextTokens(accountId: string, tokens: Record<string, string>): Promise<void> {
     await this.prepare()
     await atomicWriteJson(this.contextTokensPath(accountId), tokens)
+  }
+
+  /**
+   * Write an inbound media payload to `cache/<YYYY-MM-DD>/<uuid hex>-<safe name>` and return
+   * the absolute path (ilink.py:978-984, attachments.py:145-161).
+   */
+  async saveCachedMedia(fileName: string, data: Buffer): Promise<string> {
+    await this.prepare()
+    const date = new Date(this.now())
+    const day = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
+    const dayDir = join(this.cacheDir, day)
+    if (this.secure) {
+      if (!this.cacheEnsured) {
+        await ensurePrivateDir(this.cacheDir)
+        this.cacheEnsured = true
+      }
+      if (!this.ensuredCacheDays.has(day)) {
+        await ensurePrivateDir(dayDir)
+        this.ensuredCacheDays.add(day)
+      }
+    } else {
+      await mkdir(dayDir, { recursive: true })
+    }
+    const safeName = sanitizeCacheFileName(fileName)
+    const dest = join(dayDir, `${randomBytes(16).toString('hex')}-${safeName}`)
+    const handle = await open(dest, 'wx', 0o600)
+    try {
+      await handle.writeFile(data)
+      await handle.sync()
+    } catch (error) {
+      await handle.close().catch(() => undefined)
+      await rm(dest, { force: true }).catch(() => undefined)
+      throw error
+    }
+    await handle.close()
+    if (process.platform !== 'win32') await chmod(dest, 0o600).catch(() => undefined)
+    return dest
   }
 
   /** UTC timestamp in `YYYY-MM-DDTHH:mm:ssZ` form (upstream saved_at format). */

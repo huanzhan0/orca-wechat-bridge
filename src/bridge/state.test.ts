@@ -2,7 +2,7 @@ import { assert, test } from 'orca/testing'
 import { spawnSync } from 'node:child_process'
 import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, sep } from 'node:path'
 import {
   BridgeStateStore,
   StateError,
@@ -132,6 +132,38 @@ test('store persists state, account, sync and context-token files atomically', a
     assert.equal(await store.loadAccount('bot-abc@im.bot'), null)
     assert.equal(await store.loadSyncBuf('bot-abc@im.bot'), '')
     assert.deepEqual(await store.loadContextTokens('bot-abc@im.bot'), {})
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('store saves inbound media under cache/<YYYY-MM-DD>/<uuid>-<safe name>', async () => {
+  const dir = await makeDir()
+  try {
+    const now = Date.UTC(2026, 11, 21, 4, 0, 0)
+    const store = new BridgeStateStore({ dir, secure: false, now: () => now })
+    await store.ensure()
+    const local = new Date(now)
+    const day = `${local.getFullYear()}-${String(local.getMonth() + 1).padStart(2, '0')}-${String(local.getDate()).padStart(2, '0')}`
+    assert.equal(store.cacheDir, join(dir, 'cache'))
+
+    const payload = Buffer.from('decrypted media bytes')
+    const saved = await store.saveCachedMedia('report.pdf', payload)
+    assert.equal(saved.startsWith(join(dir, 'cache', day) + sep), true)
+    assert.match(saved, /[0-9a-f]{32}-report\.pdf$/)
+    assert.deepEqual(await readFile(saved), payload)
+
+    // Unique names for repeated saves of the same file name.
+    const second = await store.saveCachedMedia('report.pdf', payload)
+    assert.notEqual(second, saved)
+    assert.deepEqual(await readFile(second), payload)
+
+    // Path traversal / unsafe characters are sanitized into a flat cache file name.
+    const sneaky = await store.saveCachedMedia('../../evil name?.txt', Buffer.from('x'))
+    assert.equal(sneaky.startsWith(join(dir, 'cache', day) + sep), true)
+    assert.match(sneaky, /[0-9a-f]{32}-evil_name_\.txt$/)
+    assert.ok(!sneaky.includes('..'))
+    assert.deepEqual(await readFile(sneaky), Buffer.from('x'))
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

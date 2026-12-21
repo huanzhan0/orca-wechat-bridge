@@ -925,6 +925,16 @@ export interface BridgeSnapshotV2 {
 - typing keepalive 与长轮次（30 min 超时 / 翻页）。
 - 验收：真机切模型（Home Chat `options.current` 变化，桌面同步）、文件 / 图片双向、compact/clear、并发排队场景。
 
+> **v2 实施备注（媒体 / 文件收发已落地于 `src/bridge/`，仍为模块 + 单测，未接线 worker/面板）**
+> - 新增 `src/bridge/media.ts`（AES-128-ECB + PKCS7 与容错去填充、key 解析/编码、CDN 白名单与 URL 校验、`downloadBytes`/`uploadCiphertext`、入站描述符解析、出站 image/file/video item 构造、MIME 猜测与缓存文件名清洗）与 `src/bridge/attachments.ts`（附件路径/文件安全读取）；`ilink.ts` 增加 `downloadInboundMedia` / `sendFile` 与引用/入站文本提取；`state.ts` 增加 `cacheDir` / `saveCachedMedia`；`coordinator.ts` 接通回复侧附件与入站媒体。
+> - 回复侧 `[WX_FILE:<abs path>]`：按标签顺序先逐个小包发送媒体（`client_id = orca-wx-media-<32 hex>`，同一回复内重复路径去重），再发送剩余文本；失败/路径被拒在文本里附「⚠️ 附件发送失败：<name>（<简短原因>）」（原因仅「文件不存在 / 文件过大 / 文件为空 / 路径无效 / 路径不允许 / 文件不可用 / 上传超时 / 登录已过期」等，不泄露敏感路径细节）；`NO_REPLY` + 附件时只发附件不发文本。路径安全按 §6.5 + 上游 `attachments.py`：绝对路径、≤4096、无控制字符、无 `.`/`..`/空段、Windows 盘符/段校验与敏感目录/文件名黑名单、逐级 `lstat` 拒绝符号链接/重解析点（junction）、普通文件、nlink=1、属主校验（Windows 通过 PowerShell `Get-Acl` 比较文件所有者 SID 与当前进程 token User/Owner SID，失败即拒绝；POSIX 比较 uid）、≤100 MiB、打开后 `fstat` 复核 inode/size/mtime 且读取后再次复核；解析后的真实路径不得位于本桥数据目录、默认 `%LOCALAPPDATA%\orca-wechat-bridge`、旧桥 `%LOCALAPPDATA%\orca-im-bridge`，或含 `config.json` + `state/` 的 `weixin`/`qq` 桥目录。
+> - 入站媒体：`image`/`file`/`video`/`voice` 只要 item（含一层 `ref_msg.message_item`）带 `encrypt_query_param` 或 `full_url` 即下载（超时 30/120/60/60 s、上限 101 MiB，支持 `media.aes_key` 与 `image_item.aeskey` 优先规则），解密后落 `cache/<YYYY-MM-DD>/<uuid>-<清洗文件名>`（清洗规则同上游 `_save_media_bytes`），并在发往 Home Chat 的文本末尾按 §6.3 追加「【随消息发来的微信媒体】」列表（`- 图片 (image/jpeg): \`<abs path>\`` 等）；纯媒体无文本也可投递，caption 与媒体同批合并。
+> - 入站安全上限（默认值，可在 coordinator options 覆盖）：每批最多 10 个媒体、单文件 101 MiB、总大小 200 MiB（上游仅单文件上限；数量/总大小按任务要求新增）；超限不下载并回复「⚠️ 部分微信媒体超出限制，未下载：…」；下载失败回复「⚠️ 部分微信媒体下载失败，未发送到 Home Chat。」；有可下载描述符之外的媒体（如只有 `media: {}`）且无文本时回复「暂不支持接收该微信媒体（未找到可下载的媒体内容）。」。
+> - 引用：实现上游 `_quote_lines` 的内联解析（`ref_msg.message_item.text_item.text` / `title` / 媒体引用 `媒体：<title>` / 嵌套最多 5 层前缀 `> ` / 命令引用返回「引用原文不可用」/ 引用内 `[WX_FILE:` 失效化），命令本身保持原文；**未实现** 上游 `_QuoteCache`（仅 `svr_id` 无内联原文的引用会显示「引用原文不可用」，`extractQuoteLines` 预留 lookup 参数）与切换 Bot 后的 scoped-quote 隔离。
+> - `/stop` 与生命周期：`finishTurn` 在每个附件/文本前检查停止标记，`/stop` 立即 abort 在途上传并跳过剩余附件与文本；`stop()`/`logout()` 通过 lifecycle AbortController 中止在途入站下载并快速返回。
+> - 与上游细节差异：`sendFile` 支持可选 caption 参数但回复流程不在其中使用（coordinator 仍按「先附件后文本」发送）；Windows 属主检查用 PowerShell 替代上游 ctypes，约 0.3 s/文件，失败 fail-closed；其余常量（`items` 形状、`len` 字符串、`mid_size`/`video_size` 密文长度、`aes_key = base64(hex)`、`encrypt_type=1`、`upload_full_url` 优先、`x-encrypted-param`、context_token 失效丢 token 重试一次）与上游一致。
+> - 测试：`media.test.ts`（AES 向量/往返/坏填充、key 解析、CDN 白名单、下载/上传往返与超时/中止/大小上限、item 构造、缓存文件名、入站描述符）、`attachments.test.ts`（跨平台路径校验、敏感名单、数据目录/旧桥拒绝、硬链接、junction/符号链接、大小/空/目录等）、`ilink.test.ts`（引用解析、`sendFile` 上传加密与各 item 形状、错误码与 context_token 重试、入站下载解密/上限/中止）、`coordinator.test.ts`（回复附件顺序/多文件/失败提示/过大拒绝、入站图片/文件/视频/语音注入与缓存、纯媒体、数量/单文件/总大小上限、下载失败与无来源提示、引用转发、`/stop` 中止上传、`stop()` 中止入站下载）；全部走钩子注入的假 iLink/假 CDN/假 Orca runtime，不触网。
+
 ### v3 — 面板 v2
 
 - 完整实现 §8：登录卡片（二维码 / 状态 / 过期刷新 / 系统查看器打开 PNG）、Bot 选择器、模型 / effort 选择、活动状态、发消息、compact / clear、断线重连提示；移除旧 v1 的守护进程诊断 / 日志相关代码与文案；`protocol.ts` / `i18n.ts` / 测试 / `panel.check.ts` 场景（未登录、扫码中、在线空闲、桌面忙、登录过期、runtime 不可达）；`orca plugin check .` 渲染检查与截图。

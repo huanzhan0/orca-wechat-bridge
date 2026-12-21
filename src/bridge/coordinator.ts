@@ -17,6 +17,16 @@ import type {
   QrLoginOptions
 } from './ilink'
 import { extractAssistantText } from './ilink-format'
+import { AttachmentError, attachmentShortReason } from './attachments'
+import {
+  DEFAULT_MAX_INBOUND_MEDIA_FILES,
+  DEFAULT_MAX_INBOUND_MEDIA_TOTAL_BYTES,
+  MAX_DOWNLOAD_BYTES,
+  MAX_UPLOAD_BYTES,
+  MediaError,
+  mediaKindLabel
+} from './media'
+import type { InboundMediaItem, MediaKind } from './media'
 import {
   createOperationId,
   findHomeChat,
@@ -209,8 +219,20 @@ export function parseModelArgs(args: string): { token: string; effort?: string }
 export const WX_FILE_HINT =
   '（来自微信；请直接回复正文；如需发送本地文件或图片，请在回复中写 [WX_FILE:绝对路径]）'
 
-export function composeInboundText(texts: string[]): string {
-  return `[微信·主人] ${texts.join('\n\n')}\n${WX_FILE_HINT}`
+export interface InboundMediaSummary {
+  kind: MediaKind
+  mime: string
+  path: string
+}
+
+export function composeInboundText(texts: string[], media: InboundMediaSummary[] = []): string {
+  const head = texts.length > 0 ? `[微信·主人] ${texts.join('\n\n')}` : '[微信·主人]'
+  let body = `${head}\n${WX_FILE_HINT}`
+  if (media.length > 0) {
+    const lines = media.map((item) => `- ${mediaKindLabel(item.kind)} (${item.mime}): \`${item.path}\``)
+    body += `\n\n【随消息发来的微信媒体】\n${lines.join('\n')}`
+  }
+  return body
 }
 
 export const HELP_TEXT = [
@@ -233,13 +255,19 @@ export const NEW_SESSION_TEXT =
 
 function formatBridgeError(error: unknown): string {
   if (error instanceof BridgeUserError) return error.message
-  if (error instanceof ILinkError) {
+  if (error instanceof ILinkError || error instanceof MediaError) {
     return error.message && error.message !== error.code ? `${error.code}: ${error.message}` : error.code
   }
   if (error instanceof Error) {
     return formatRuntimeError(error)
   }
   return String(error)
+}
+
+function formatByteLimit(bytes: number): string {
+  if (bytes >= 1024 * 1024) return `${Number((bytes / (1024 * 1024)).toFixed(1))} MB`
+  if (bytes >= 1024) return `${Number((bytes / 1024).toFixed(1))} KB`
+  return `${bytes} B`
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -343,6 +371,10 @@ export interface BridgeCoordinatorOptions {
   menuTtlMs?: number
   maxHistoryPages?: number
   sendReplayDelayMs?: number
+  mediaMaxFiles?: number
+  mediaMaxFileBytes?: number
+  mediaMaxTotalBytes?: number
+  attachmentMaxBytes?: number
   poll?: Partial<Omit<PollLoopOptions, 'signal'>>
   logLimit?: number
 }
@@ -353,6 +385,7 @@ interface IncomingEvent {
   text: string
   hasMedia: boolean
   mediaTypes: number[]
+  media: InboundMediaItem[]
   dedupId: string
   command: ParsedCommand | null
   synthetic?: boolean
@@ -374,6 +407,7 @@ interface ActiveTurn {
   phase: 'sending' | 'waiting'
   cancelRequested: boolean
   sendSettled: Promise<boolean>
+  abort: AbortController
   cancelPromise?: Promise<StopOutcome>
   turnItemId?: string
   turnId?: string
@@ -456,12 +490,17 @@ export class BridgeCoordinator {
   private readonly menuTtlMs: number
   private readonly maxHistoryPages: number
   private readonly sendReplayDelayMs: number
+  private readonly mediaMaxFiles: number
+  private readonly mediaMaxFileBytes: number
+  private readonly mediaMaxTotalBytes: number
+  private readonly attachmentMaxBytes: number
   private readonly pollOptions: Partial<Omit<PollLoopOptions, 'signal'>>
   private readonly logLimit: number
 
   private state: BridgeStateFile = defaultState()
   private started = false
   private stopped = false
+  private lifecycleAbort = new AbortController()
 
   private loginState: LoginPhase = 'logged_out'
   private qr?: BridgeQrView
@@ -519,6 +558,10 @@ export class BridgeCoordinator {
     this.menuTtlMs = options.menuTtlMs ?? 600_000
     this.maxHistoryPages = options.maxHistoryPages ?? 8
     this.sendReplayDelayMs = options.sendReplayDelayMs ?? 500
+    this.mediaMaxFiles = options.mediaMaxFiles ?? DEFAULT_MAX_INBOUND_MEDIA_FILES
+    this.mediaMaxFileBytes = options.mediaMaxFileBytes ?? MAX_DOWNLOAD_BYTES
+    this.mediaMaxTotalBytes = options.mediaMaxTotalBytes ?? DEFAULT_MAX_INBOUND_MEDIA_TOTAL_BYTES
+    this.attachmentMaxBytes = options.attachmentMaxBytes ?? MAX_UPLOAD_BYTES
     this.pollOptions = options.poll ?? {}
     this.logLimit = options.logLimit ?? 200
     this.dedup = new InboundDeduplicator({ now: this.now })
@@ -611,6 +654,7 @@ export class BridgeCoordinator {
     if (this.started) return
     this.started = true
     this.stopped = false
+    this.lifecycleAbort = new AbortController()
     await this.store.ensure()
     try {
       this.state = await this.store.loadState()
@@ -632,7 +676,21 @@ export class BridgeCoordinator {
     this.stopped = true
     this.cancelLogin()
     this.clearQueue()
+    const active = this.activeTurn
+    if (active) {
+      active.cancelRequested = true
+      try {
+        active.abort.abort()
+      } catch {
+        // ignore
+      }
+    }
     this.activeTurn = undefined
+    try {
+      this.lifecycleAbort.abort()
+    } catch {
+      // ignore
+    }
     if (this.pollAbort) {
       try {
         this.pollAbort.abort()
@@ -1073,6 +1131,15 @@ export class BridgeCoordinator {
     }
     const accountId = this.state.accountId
     this.clearQueue()
+    const active = this.activeTurn
+    if (active) {
+      active.cancelRequested = true
+      try {
+        active.abort.abort()
+      } catch {
+        // ignore
+      }
+    }
     this.activeTurn = undefined
     if (accountId) {
       try {
@@ -1220,6 +1287,7 @@ export class BridgeCoordinator {
       text: event.text,
       hasMedia: event.hasMedia,
       mediaTypes: event.mediaTypes,
+      media: event.media,
       dedupId: event.dedupId,
       command: nativeCommand
     }
@@ -1261,6 +1329,7 @@ export class BridgeCoordinator {
       text: body,
       hasMedia: false,
       mediaTypes: [],
+      media: [],
       dedupId: '',
       command: null,
       synthetic: true
@@ -1988,15 +2057,75 @@ export class BridgeCoordinator {
     return false
   }
 
+  private async processInboundMedia(
+    items: InboundMediaItem[]
+  ): Promise<{ files: InboundMediaSummary[]; notices: string[] }> {
+    const files: InboundMediaSummary[] = []
+    const notices: string[] = []
+    if (items.length === 0) return { files, notices }
+    const maxFiles = this.mediaMaxFiles
+    const maxFileBytes = this.mediaMaxFileBytes
+    const maxTotalBytes = this.mediaMaxTotalBytes
+    const signal = this.lifecycleAbort.signal
+    let total = 0
+    let tooMany = false
+    let tooLargeSingle = false
+    let tooLargeTotal = false
+    let failedCount = 0
+    for (let index = 0; index < items.length; index += 1) {
+      if (this.stopped || signal.aborted) break
+      const item = items[index]
+      if (index >= maxFiles) {
+        tooMany = true
+        continue
+      }
+      const remaining = maxTotalBytes - total
+      if (remaining <= 0) {
+        tooLargeTotal = true
+        continue
+      }
+      const cap = Math.min(maxFileBytes, remaining)
+      try {
+        const downloaded = await this.ilink.downloadInboundMedia(item, { maxBytes: cap, signal })
+        const savedPath = await this.store.saveCachedMedia(downloaded.fileName, downloaded.data)
+        total += downloaded.data.length
+        files.push({ kind: downloaded.kind, mime: downloaded.mime, path: savedPath })
+      } catch (error) {
+        if (isAbortError(error) || this.stopped || signal.aborted) break
+        if (error instanceof MediaError && error.code === 'media_too_large') {
+          if (cap < maxFileBytes) tooLargeTotal = true
+          else tooLargeSingle = true
+          continue
+        }
+        failedCount += 1
+        this.log('warn', `inbound media download failed (${item.kind}): ${formatBridgeError(error)}`)
+      }
+    }
+    const reasons: string[] = []
+    if (tooMany) reasons.push(`最多 ${maxFiles} 个`)
+    if (tooLargeSingle) reasons.push(`单个文件超过 ${formatByteLimit(maxFileBytes)}`)
+    if (tooLargeTotal) reasons.push(`总大小超过 ${formatByteLimit(maxTotalBytes)}`)
+    if (reasons.length > 0) {
+      notices.push(`⚠️ 部分微信媒体超出限制，未下载：${reasons.join('、')}。`)
+    }
+    if (failedCount > 0) {
+      notices.push('⚠️ 部分微信媒体下载失败，未发送到 Home Chat。')
+    }
+    return { files, notices }
+  }
+
   private async executeMessageBatch(batch: Batch): Promise<void> {
     if (this.stopped) return
     const events = batch.events
     const texts = events.map((event) => event.text.trim()).filter((text) => text.length > 0)
+    const mediaItems: InboundMediaItem[] = []
+    for (const event of events) {
+      for (const item of event.media ?? []) mediaItems.push(item)
+    }
     const hasMedia = events.some((event) => event.hasMedia)
-    if (texts.length === 0) {
-      if (hasMedia) {
-        await this.sendReply('暂不支持接收图片 / 文件 / 视频 / 语音媒体（当前版本仅支持文本与语音转文字）。')
-      }
+    if (texts.length === 0 && !hasMedia) return
+    if (texts.length === 0 && mediaItems.length === 0) {
+      await this.sendReply('暂不支持接收该微信媒体（未找到可下载的媒体内容）。')
       return
     }
     const selected = this.state.selectedBot
@@ -2050,7 +2179,16 @@ export class BridgeCoordinator {
       await this.sendReply('无法确认 Orca 会话的运行版本，请在 Orca 打开该 Home Chat 后重试。')
       return
     }
-    const homeText = composeInboundText(texts)
+    let deliveredMedia: InboundMediaSummary[] = []
+    if (mediaItems.length > 0) {
+      const processed = await this.processInboundMedia(mediaItems)
+      if (this.stopped) return
+      for (const notice of processed.notices) await this.sendReply(notice)
+      if (this.stopped) return
+      deliveredMedia = processed.files
+      if (texts.length === 0 && deliveredMedia.length === 0) return
+    }
+    const homeText = composeInboundText(texts, deliveredMedia)
     const typing = this.startTyping(this.state.ownerUserId ?? '')
     let resolveSend: (ok: boolean) => void = () => undefined
     const sendSettled = new Promise<boolean>((resolve) => {
@@ -2064,7 +2202,8 @@ export class BridgeCoordinator {
       nativeSid,
       phase: 'sending',
       cancelRequested: false,
-      sendSettled
+      sendSettled,
+      abort: new AbortController()
     }
     this.activeTurn = turn
     try {
@@ -2095,7 +2234,7 @@ export class BridgeCoordinator {
       }
       const outcome = await this.waitForTurn(turn)
       if (outcome.kind === 'stopped' || this.stopped) return
-      await this.finishTurn(outcome)
+      await this.finishTurn(outcome, turn)
     } catch (error) {
       resolveSend(false)
       if (isFenceStaleError(error)) {
@@ -2250,13 +2389,9 @@ export class BridgeCoordinator {
       const rawText = extractMessageText(body)
       if (!rawText) continue
       const parts = extractAssistantText(rawText)
-      if (parts.noReply) continue
-      let finalText = parts.text
-      if (parts.fileTags.length > 0) {
-        const names = parts.fileTags.map((tag) => basenameOfPath(tag)).join('、')
-        finalText = `${finalText ? `${finalText}\n\n` : ''}⚠️ 当前版本暂不支持发送附件：${names}（附件发送将在后续版本提供）。`
-      }
-      if (!finalText) continue
+      if (parts.noReply && parts.fileTags.length === 0) continue
+      const finalText = parts.noReply ? '' : parts.text
+      if (!finalText && parts.fileTags.length === 0) continue
       replies.push({ itemId: item.itemId, text: finalText, fileTags: parts.fileTags })
     }
     return replies
@@ -2269,14 +2404,97 @@ export class BridgeCoordinator {
     this.state.deliveredItemIds = merged.slice(-200)
   }
 
-  private async finishTurn(outcome: TurnOutcome): Promise<void> {
+  private attachmentSendFailureReason(error: unknown): string {
+    if (error instanceof AttachmentError) return attachmentShortReason(error.kind)
+    if (error instanceof ILinkError) {
+      if (error.code === 'session_expired') return '登录已过期'
+      if (error.code === 'session_not_ready') return '微信会话未就绪'
+      if (error.code === 'timeout') return '上传超时'
+      return '发送失败'
+    }
+    if (error instanceof MediaError) {
+      if (error.code === 'media_too_large') return '文件过大'
+      if (error.code === 'media_timeout' || error.code === 'media_upload_timeout') return '上传超时'
+      return '发送失败'
+    }
+    return '发送失败'
+  }
+
+  private async sendAttachment(
+    chatId: string,
+    filePath: string,
+    signal?: AbortSignal
+  ): Promise<{ ok: true } | { ok: false; cancelled?: true; name: string; reason: string }> {
+    const name = basenameOfPath(filePath) || filePath
+    const to = chatId || this.state.ownerUserId || ''
+    if (!to || !this.ilink.configuredToken) {
+      this.log('warn', 'cannot send attachment: not logged in')
+      return { ok: false, name, reason: '未登录' }
+    }
+    try {
+      await this.ilink.sendFile(to, filePath, {
+        dataDir: this.store.dataDir,
+        maxBytes: this.attachmentMaxBytes,
+        ...(signal ? { signal } : {})
+      })
+      return { ok: true }
+    } catch (error) {
+      if (isAbortError(error) || signal?.aborted) {
+        return { ok: false, cancelled: true, name, reason: '' }
+      }
+      if (error instanceof ILinkError && error.code === 'session_expired') await this.markSessionExpired()
+      if (error instanceof AttachmentError) {
+        this.log('warn', `attachment refused: ${error.kind}`)
+      } else {
+        this.log('warn', `attachment send failed: ${formatBridgeError(error)}`)
+      }
+      return { ok: false, name, reason: this.attachmentSendFailureReason(error) }
+    }
+  }
+
+  private async finishTurn(outcome: TurnOutcome, turn: ActiveTurn): Promise<void> {
     if (outcome.kind === 'done') {
       const deliveredIds: string[] = []
+      const to = this.state.ownerUserId ?? ''
+      const stopDelivery = (): boolean => this.stopped || turn.cancelRequested
       for (const reply of outcome.replies) {
-        const delivered = await this.sendReply(reply.text)
-        if (delivered) deliveredIds.push(reply.itemId)
+        if (stopDelivery()) break
+        let anyDelivered = false
+        const attachmentErrors: string[] = []
+        const sentPaths = new Set<string>()
+        for (const filePath of reply.fileTags) {
+          if (stopDelivery()) break
+          if (sentPaths.has(filePath)) continue
+          sentPaths.add(filePath)
+          const result = await this.sendAttachment(to, filePath, turn.abort.signal)
+          if (result.ok) {
+            anyDelivered = true
+            continue
+          }
+          if (result.cancelled) break
+          attachmentErrors.push(`⚠️ 附件发送失败：${result.name}${result.reason ? `（${result.reason}）` : ''}`)
+        }
+        if (stopDelivery()) {
+          if (anyDelivered) deliveredIds.push(reply.itemId)
+          break
+        }
+        const textParts: string[] = []
+        if (reply.text) textParts.push(reply.text)
+        if (attachmentErrors.length > 0) textParts.push(attachmentErrors.join('\n'))
+        const text = textParts.join('\n\n').trim()
+        if (text) {
+          const delivered = await this.sendReply(text, to || undefined)
+          if (delivered) anyDelivered = true
+        }
+        if (anyDelivered) deliveredIds.push(reply.itemId)
       }
       if (deliveredIds.length > 0) this.recordDelivered(deliveredIds)
+      if (stopDelivery()) {
+        this.pendingTurn = null
+        this.state.pendingTurn = null
+        await this.saveStateSafe()
+        return
+      }
       const success = outcome.turn.state === 'completed' && outcome.turn.outcome === 'success'
       if (!success) {
         const cancelled = outcome.turn.outcome === 'cancellation' || outcome.turn.state === 'interrupted'
@@ -2310,6 +2528,11 @@ export class BridgeCoordinator {
     const turn = this.activeTurn
     if (turn) {
       turn.cancelRequested = true
+      try {
+        turn.abort.abort()
+      } catch {
+        // ignore
+      }
       if (turn.phase === 'sending') {
         const submitted = await turn.sendSettled
         if (!submitted || this.stopped) {

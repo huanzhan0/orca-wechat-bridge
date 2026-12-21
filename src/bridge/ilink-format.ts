@@ -230,13 +230,15 @@ export interface AssistantTextParts {
 }
 
 /**
- * Prepare an assistant message for WeChat delivery: strip `[WX_FILE:...]` tags (file sending is
- * not part of v1), strip a trailing NO_REPLY marker and detect a pure NO_REPLY reply.
+ * Prepare an assistant message for WeChat delivery: extract `[WX_FILE:...]` attachment tags,
+ * strip them from the text, strip a trailing NO_REPLY marker and detect a pure NO_REPLY reply.
  */
 export function extractAssistantText(raw: string): AssistantTextParts {
   const fileTags: string[] = []
   const withoutTags = (raw ?? '').replace(WX_FILE_TAG_RE, (_match, pathRaw: string) => {
-    const path = String(pathRaw).trim()
+    const path = String(pathRaw)
+      .trim()
+      .replace(/^[\s`"']+|[\s`"']+$/g, '')
     if (path) fileTags.push(path)
     return ''
   })

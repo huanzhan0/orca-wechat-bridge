@@ -1,7 +1,8 @@
 import { assert, test } from 'orca/testing'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import {
   BridgeCoordinator,
   composeInboundText,
@@ -22,8 +23,9 @@ import {
 import type { UserMessageBody } from './orca-runtime'
 import { BridgeStateStore } from './state'
 import type { BridgeStateFile } from './state'
+import { aes128EcbDecrypt, aes128EcbEncrypt, aesKeyForApi } from './media'
 import { FakeHttpServer, FakeOrcaRpc, defaultOptions, delay, waitFor } from './test-utils'
-import type { FakeResponse } from './test-utils'
+import type { FakeResponse, RecordedRequest } from './test-utils'
 
 const OWNER = 'owner-secret-99887766'
 const ACCOUNT = 'bot-account-123456@im.bot'
@@ -54,11 +56,13 @@ interface HarnessOptions {
   seed?: boolean
   statePatch?: Partial<BridgeStateFile>
   skipStart?: boolean
+  coordinatorOptions?: Partial<BridgeCoordinatorOptions>
 }
 
 interface Harness {
   dir: string
   server: FakeHttpServer
+  cdn: FakeHttpServer
   fake: FakeOrcaRpc
   store: BridgeStateStore
   client: WeixinILinkClient
@@ -69,6 +73,15 @@ interface Harness {
   getUpdatesBodies: Array<Record<string, unknown>>
   typingRequests: Array<Record<string, unknown>>
   typingStatuses: Array<Record<string, unknown>>
+  cdnUploads: Array<{ query: Record<string, string>; rawBytes: Buffer; contentType: string | undefined }>
+  attachmentDir: string
+  writeAttachment(name: string, data: Buffer | string): Promise<string>
+  putCdnDownload(param: string, data: Buffer): void
+  setCdnUploadBehavior(fn: ((req: RecordedRequest, index: number) => FakeResponse | Promise<FakeResponse | undefined> | undefined) | undefined): void
+  setCdnDownloadBehavior(fn: ((req: RecordedRequest, index: number) => FakeResponse | Promise<FakeResponse | undefined> | undefined) | undefined): void
+  setCdnUploadDelayMs(ms: number): void
+  setCdnDownloadDelayMs(ms: number): void
+  setUploadUrlResponse(value: Record<string, unknown>): void
   setQrStatuses(statuses: Array<Record<string, unknown>>): void
   getQrFetches(): number
   setSendBehavior(fn: ((msg: Record<string, unknown>, index: number) => FakeResponse | undefined) | undefined): void
@@ -99,7 +112,8 @@ async function waitPendingCleared(h: Harness): Promise<void> {
   try {
     await waitFor(async () => ((await h.store.loadState()).pendingTurn ?? null) === null, {
       label: 'pendingTurn cleared',
-      timeoutMs: 3000
+      timeoutMs: 8000,
+      intervalMs: 10
     })
   } catch (error) {
     const pending = (await h.store.loadState()).pendingTurn ?? null
@@ -110,6 +124,7 @@ async function waitPendingCleared(h: Harness): Promise<void> {
 
 async function createHarness(options: HarnessOptions = {}): Promise<Harness> {
   const dir = await mkdtemp(join(tmpdir(), 'orca-coord-test-'))
+  const attachmentDir = await mkdtemp(join(tmpdir(), 'orca-coord-attach-'))
   const pendingUpdates: Record<string, unknown>[] = []
   const waiters = new Set<() => void>()
   let currentBuf = ''
@@ -124,6 +139,39 @@ async function createHarness(options: HarnessOptions = {}): Promise<Harness> {
   let updatesBehavior:
     | ((body: Record<string, unknown>, index: number) => FakeResponse | Promise<FakeResponse | undefined> | undefined)
     | undefined
+  let uploadUrlResponse: Record<string, unknown> = { upload_param: 'upload-param-1' }
+  let cdnUploadDelayMs = 0
+  let cdnDownloadDelayMs = 0
+  let cdnUploadBehavior:
+    | ((req: RecordedRequest, index: number) => FakeResponse | Promise<FakeResponse | undefined> | undefined)
+    | undefined
+  let cdnDownloadBehavior:
+    | ((req: RecordedRequest, index: number) => FakeResponse | Promise<FakeResponse | undefined> | undefined)
+    | undefined
+  const cdnDownloads = new Map<string, Buffer>()
+  const cdnUploads: Harness['cdnUploads'] = []
+
+  const cdn = await FakeHttpServer.start(async (req) => {
+    if (req.method === 'POST' && req.path === '/c2c/upload') {
+      cdnUploads.push({
+        query: req.query,
+        rawBytes: req.rawBytes,
+        contentType: req.headers['content-type'] as string | undefined
+      })
+      const handled = await cdnUploadBehavior?.(req, cdnUploads.length)
+      if (handled) return handled
+      const response: FakeResponse = { headers: { 'x-encrypted-param': `enc-${cdnUploads.length}` }, rawBody: '' }
+      return cdnUploadDelayMs > 0 ? { ...response, delayMs: cdnUploadDelayMs } : response
+    }
+    if (req.method === 'GET' && req.path === '/c2c/download') {
+      const handled = await cdnDownloadBehavior?.(req, cdn.requests.length)
+      if (handled) return handled
+      const data = cdnDownloads.get(req.query.encrypted_query_param ?? '')
+      if (!data) return { status: 404, rawBody: 'missing' }
+      return cdnDownloadDelayMs > 0 ? { delayMs: cdnDownloadDelayMs, rawBytes: data } : { rawBytes: data }
+    }
+    return { status: 404, body: {} }
+  })
 
   const sentMessages: Array<Record<string, unknown>> = []
   const getUpdatesBodies: Array<Record<string, unknown>> = []
@@ -209,6 +257,9 @@ async function createHarness(options: HarnessOptions = {}): Promise<Harness> {
       typingRequests.push(req.body ?? {})
       return { body: { ret: 0, errcode: 0, typing_ticket: 'ticket-1' } }
     }
+    if (req.method === 'POST' && req.path === '/ilink/bot/getuploadurl') {
+      return { body: uploadUrlResponse }
+    }
     if (req.method === 'POST' && req.path === '/ilink/bot/sendtyping') {
       typingStatuses.push(req.body ?? {})
       return { body: { ret: 0, errcode: 0 } }
@@ -235,13 +286,16 @@ async function createHarness(options: HarnessOptions = {}): Promise<Harness> {
   const store = new BridgeStateStore({ dir, secure: false })
   const client = new WeixinILinkClient({
     baseUrl: server.baseUrl,
+    cdnBaseUrl: `${cdn.baseUrl}/c2c`,
     validateBaseUrl: (value) => value,
+    validateMediaUrl: (value) => value,
     sendChunkDelayMs: 1,
     sendChunkRetries: 2,
     sendChunkRetryDelayMs: 1,
     rateLimitCooldownMs: 0,
     rateLimitRetryBaseMs: 1,
     apiTimeoutMs: 2000,
+    uploadTimeoutMs: 2000,
     configTimeoutMs: 1000,
     longPollTimeoutMs: 40,
     sleepImpl: fastSleep
@@ -284,6 +338,7 @@ async function createHarness(options: HarnessOptions = {}): Promise<Harness> {
       sleepImpl: fastSleep
     }
   }
+  Object.assign(coordinatorOptions, options.coordinatorOptions ?? {})
   const coordinator = new BridgeCoordinator(coordinatorOptions)
 
   const seedLoggedIn = async (): Promise<void> => {
@@ -331,9 +386,16 @@ async function createHarness(options: HarnessOptions = {}): Promise<Harness> {
     return message
   }
   const sentTexts = (): string[] => sentMessages.map(messageText)
+  const writeAttachment = async (name: string, data: Buffer | string): Promise<string> => {
+    const filePath = join(attachmentDir, name)
+    await mkdir(dirname(filePath), { recursive: true })
+    await writeFile(filePath, data)
+    return filePath
+  }
   const h: Harness = {
     dir,
     server,
+    cdn,
     fake,
     store,
     client,
@@ -344,6 +406,27 @@ async function createHarness(options: HarnessOptions = {}): Promise<Harness> {
     getUpdatesBodies,
     typingRequests,
     typingStatuses,
+    cdnUploads,
+    attachmentDir,
+    writeAttachment,
+    putCdnDownload: (param, data) => {
+      cdnDownloads.set(param, data)
+    },
+    setCdnUploadBehavior: (fn) => {
+      cdnUploadBehavior = fn
+    },
+    setCdnDownloadBehavior: (fn) => {
+      cdnDownloadBehavior = fn
+    },
+    setCdnUploadDelayMs: (ms) => {
+      cdnUploadDelayMs = ms
+    },
+    setCdnDownloadDelayMs: (ms) => {
+      cdnDownloadDelayMs = ms
+    },
+    setUploadUrlResponse: (value) => {
+      uploadUrlResponse = value
+    },
     setQrStatuses: (statuses) => {
       qrStatuses = statuses
       qrStatusIndex = 0
@@ -378,7 +461,9 @@ async function createHarness(options: HarnessOptions = {}): Promise<Harness> {
         // ignore
       }
       await server.close()
+      await cdn.close()
       await rm(dir, { recursive: true, force: true })
+      await rm(attachmentDir, { recursive: true, force: true })
     }
   }
   if (options.seed !== false) await seedLoggedIn()
@@ -671,7 +756,7 @@ test('duplicate message ids, unauthorized senders, groups and empty messages are
   })
 })
 
-test('assistant replies: NO_REPLY is suppressed, shortened items are refetched, WX_FILE tags are stripped with a notice, failures deliver a notice', async () => {
+test('assistant replies: NO_REPLY is suppressed, shortened items are refetched, WX_FILE tags attempt delivery and failures are reported, failures deliver a notice', async () => {
   await withHarness(async (h) => {
     // 1. NO_REPLY produces no outbound message.
     h.pushInbound('一')
@@ -701,13 +786,13 @@ test('assistant replies: NO_REPLY is suppressed, shortened items are refetched, 
     assert.deepEqual(itemCall.params, { sessionId: NATIVE_SID, itemId: 'short-1' })
     await waitPendingCleared(h)
 
-    // 3. NO_REPLY suffix + WX_FILE tag.
+    // 3. NO_REPLY suffix + WX_FILE tag for a missing file: delivery fails with a short reason.
     h.pushInbound('三')
     await waitFor(() => sendCalls(h)[2], { label: 'send 3' })
     completeLatestTurn(h, ['正文内容\n\nNO_REPLY\n[WX_FILE:C:\\tmp\\报告.pdf]'])
     const tagged = await h.waitForReply('正文内容')
-    assert.ok(tagged.includes('暂不支持发送附件'))
-    assert.ok(tagged.includes('报告.pdf'))
+    assert.ok(tagged.includes('附件发送失败：报告.pdf'))
+    assert.ok(tagged.includes('文件不存在'))
     assert.ok(!tagged.includes('[WX_FILE'))
     assert.ok(!tagged.includes('NO_REPLY'))
     await waitPendingCleared(h)
@@ -1583,4 +1668,465 @@ test('runtime unavailability surfaces in the snapshot and on send without crashi
     },
     { skipStart: true }
   )
+})
+
+// ---------------------------------------------------------------------------
+// Media: outbound [WX_FILE:] attachments and inbound media
+// ---------------------------------------------------------------------------
+
+function mediaMessages(h: Harness): Array<Record<string, unknown>> {
+  return h.sentMessages.filter((msg) => {
+    const items = Array.isArray(msg.item_list) ? msg.item_list : []
+    return items.some((item) => Number((item as Record<string, unknown>).type) !== 1)
+  })
+}
+
+function firstItem(msg: Record<string, unknown>): Record<string, unknown> {
+  const items = Array.isArray(msg.item_list) ? msg.item_list : []
+  return (items[0] ?? {}) as Record<string, unknown>
+}
+
+test('assistant [WX_FILE:] replies send the encrypted file first, then the remaining text', async () => {
+  await withHarness(async (h) => {
+    const pdfData = Buffer.from('%PDF-1.4 hello world from wechat')
+    const filePath = await h.writeAttachment('report.pdf', pdfData)
+    h.pushInbound('发我报告')
+    await waitFor(() => sendCalls(h)[0], { label: 'send' })
+    completeLatestTurn(h, [`报告在这里\n[WX_FILE:${filePath}]\nNO_REPLY`])
+    await h.waitForReply('报告在这里')
+    await waitPendingCleared(h)
+
+    assert.equal(h.sentMessages.length, 2)
+    const media = h.sentMessages[0]
+    assert.equal(media.to_user_id, OWNER)
+    assert.match(String(media.client_id), /^orca-wx-media-[0-9a-f]{32}$/)
+    assert.equal(media.context_token, 'ctx-1')
+    assert.equal(firstItem(media).type, 4)
+    const fileItem = firstItem(media).file_item as Record<string, unknown>
+    assert.equal(fileItem.file_name, 'report.pdf')
+    assert.equal(fileItem.len, String(pdfData.length))
+    const mediaInfo = fileItem.media as Record<string, unknown>
+    assert.equal(mediaInfo.encrypt_type, 1)
+    assert.equal(mediaInfo.encrypt_query_param, 'enc-1')
+
+    const textMsg = h.sentMessages[1]
+    assert.equal(firstItem(textMsg).type, 1)
+    const sentText = (firstItem(textMsg).text_item as Record<string, unknown>).text as string
+    assert.equal(sentText, '报告在这里')
+    assert.ok(!sentText.includes('[WX_FILE'))
+    assert.ok(!sentText.includes('NO_REPLY'))
+
+    const uploadUrlReq = h.server.requests.find((req) => req.path === '/ilink/bot/getuploadurl')
+    assert.ok(uploadUrlReq?.body)
+    assert.equal(uploadUrlReq.body.media_type, 3)
+    assert.equal(uploadUrlReq.body.to_user_id, OWNER)
+    assert.equal(uploadUrlReq.body.rawsize, pdfData.length)
+    assert.equal(uploadUrlReq.body.rawfilemd5, createHash('md5').update(pdfData).digest('hex'))
+    assert.equal(uploadUrlReq.body.no_need_thumb, true)
+    const aesKey = Buffer.from(String(uploadUrlReq.body.aeskey), 'hex')
+    assert.equal(h.cdnUploads.length, 1)
+    assert.equal(h.cdnUploads[0].query.encrypted_query_param, 'upload-param-1')
+    assert.equal(h.cdnUploads[0].query.filekey, String(uploadUrlReq.body.filekey))
+    assert.equal(h.cdnUploads[0].contentType, 'application/octet-stream')
+    assert.deepEqual(aes128EcbDecrypt(h.cdnUploads[0].rawBytes, aesKey), pdfData)
+    assert.equal(mediaInfo.aes_key, aesKeyForApi(aesKey))
+  })
+})
+
+test('multiple [WX_FILE:] tags send attachments in order with image/video/file types and dedupe repeats', async () => {
+  await withHarness(async (h) => {
+    const imgPath = await h.writeAttachment('photo.png', Buffer.from('pngbytes'))
+    const pdfPath = await h.writeAttachment('doc.pdf', Buffer.from('%PDF-1.4 x'))
+    const mp4Path = await h.writeAttachment('clip.mp4', Buffer.from('mp4bytes'))
+    h.pushInbound('都发我')
+    await waitFor(() => sendCalls(h)[0], { label: 'send' })
+    completeLatestTurn(h, [
+      `[WX_FILE:${imgPath}] [WX_FILE:${pdfPath}] [WX_FILE:${imgPath}] [WX_FILE:${mp4Path}]\nNO_REPLY`
+    ])
+    await waitFor(() => mediaMessages(h).length >= 3, { label: 'three media sends' })
+    await waitPendingCleared(h)
+    await delay(30)
+
+    assert.equal(h.sentMessages.length, 3)
+    assert.deepEqual(h.sentMessages.map((msg) => firstItem(msg).type), [2, 4, 5])
+    const uploadRequests = h.server.requests.filter((req) => req.path === '/ilink/bot/getuploadurl')
+    assert.deepEqual(
+      uploadRequests.map((req) => req.body?.media_type),
+      [1, 3, 2]
+    )
+    assert.deepEqual(
+      h.cdnUploads.map((upload) => upload.query.filekey),
+      uploadRequests.map((req) => String(req.body?.filekey))
+    )
+    const names = h.sentMessages.map((msg) => {
+      const item = firstItem(msg)
+      const payload = (item.file_item ?? item.image_item ?? item.video_item) as Record<string, unknown>
+      return payload.file_name ?? null
+    })
+    assert.deepEqual(names, [null, 'doc.pdf', null])
+  })
+})
+
+test('attachment failures append short notices without leaking paths and continue with the reply text', async () => {
+  await withHarness(async (h) => {
+    const goodPath = await h.writeAttachment('good.txt', 'ok')
+    const dataDirFile = join(h.dir, 'state.json')
+    const missing = join(h.attachmentDir, 'nope.pdf')
+    h.pushInbound('发文件')
+    await waitFor(() => sendCalls(h)[0], { label: 'send' })
+    completeLatestTurn(h, [
+      `文件来了\n[WX_FILE:C:\\Users\\me\\.ssh\\id_rsa]\n[WX_FILE:${dataDirFile}]\n[WX_FILE:relative.txt]\n[WX_FILE:${missing}]\n[WX_FILE:${goodPath}]`
+    ])
+    await h.waitForReply('文件来了')
+    await waitPendingCleared(h)
+
+    assert.equal(mediaMessages(h).length, 1)
+    const goodMedia = mediaMessages(h)[0]
+    assert.equal((firstItem(goodMedia).file_item as Record<string, unknown>).file_name, 'good.txt')
+    const textMsg = h.sentMessages[h.sentMessages.length - 1]
+    const text = (firstItem(textMsg).text_item as Record<string, unknown>).text as string
+    assert.ok(text.startsWith('文件来了'))
+    assert.ok(text.includes('⚠️ 附件发送失败：id_rsa（路径不允许）'))
+    assert.ok(text.includes('⚠️ 附件发送失败：state.json（路径不允许）'))
+    assert.ok(text.includes('⚠️ 附件发送失败：relative.txt（路径无效）'))
+    assert.ok(text.includes('⚠️ 附件发送失败：nope.pdf（文件不存在）'))
+    assert.ok(!text.includes('.ssh'))
+    assert.ok(!text.includes(h.dir))
+    assert.ok(!text.includes(h.attachmentDir))
+    assert.equal(h.cdnUploads.length, 1)
+  })
+})
+
+test('oversized outbound attachments are refused with a short notice and never uploaded', async () => {
+  await withHarness(
+    async (h) => {
+      const bigPath = await h.writeAttachment('big.txt', '0123456789')
+      h.pushInbound('发大文件')
+      await waitFor(() => sendCalls(h)[0], { label: 'send' })
+      completeLatestTurn(h, [`太大了吧\n[WX_FILE:${bigPath}]`])
+      const reply = await h.waitForReply('太大了吧')
+      await waitPendingCleared(h)
+      assert.ok(reply.includes('⚠️ 附件发送失败：big.txt（文件过大）'))
+      assert.equal(h.cdnUploads.length, 0)
+      assert.equal(mediaMessages(h).length, 0)
+      assert.equal(h.server.requests.filter((req) => req.path === '/ilink/bot/getuploadurl').length, 0)
+    },
+    { coordinatorOptions: { attachmentMaxBytes: 4 } }
+  )
+})
+
+test('inbound image messages are decrypted into cache/<day>/<uuid>-<name> and injected into the Home Chat text', async () => {
+  await withHarness(async (h) => {
+    const key = Buffer.from('00112233445566778899aabbccddeeff', 'hex')
+    const imageBytes = Buffer.from('fake png image bytes')
+    h.putCdnDownload('img-q', aes128EcbEncrypt(imageBytes, key))
+    h.pushRaw({
+      from_user_id: OWNER,
+      to_user_id: ACCOUNT,
+      message_id: 'img-msg-1',
+      msg_type: 1,
+      context_token: 'ctx-1',
+      item_list: [
+        { type: 1, text_item: { text: '看看这张图' } },
+        { type: 2, image_item: { media: { encrypt_query_param: 'img-q' }, aeskey: key.toString('hex') } }
+      ]
+    })
+    await waitFor(() => sendCalls(h)[0], { label: 'send with media' })
+    const body = sendCalls(h)[0].params.body as UserMessageBody
+    const text = body.blocks[0].text
+    assert.ok(text.includes('[微信·主人] 看看这张图'))
+    assert.ok(text.includes('（来自微信；请直接回复正文'))
+    assert.ok(text.includes('【随消息发来的微信媒体】'))
+    const match = /- 图片 \(image\/jpeg\): `([^`]+)`/.exec(text)
+    assert.ok(match)
+    const savedPath = match[1]
+    assert.ok(savedPath.startsWith(join(h.dir, 'cache')))
+    assert.match(savedPath, /[/\\]cache[/\\]\d{4}-\d{2}-\d{2}[/\\][0-9a-f]{32}-image\.jpg$/)
+    assert.deepEqual(await readFile(savedPath), imageBytes)
+    assert.equal(h.cdn.requests.filter((req) => req.path === '/c2c/download').length, 1)
+
+    completeLatestTurn(h, ['看到了'])
+    await h.waitForReply('看到了')
+    await waitPendingCleared(h)
+  })
+})
+
+test('inbound file/video/voice media are saved with safe names and pure media messages are delivered', async () => {
+  await withHarness(async (h) => {
+    const key = Buffer.from('ffeeddccbbaa99887766554433221100', 'hex')
+    const fileBytes = Buffer.from('pdf content')
+    const voiceBytes = Buffer.from('silk audio')
+    h.putCdnDownload('file-q', aes128EcbEncrypt(fileBytes, key))
+    h.putCdnDownload('vid-q', Buffer.from('raw video'))
+    h.putCdnDownload('voice-q', aes128EcbEncrypt(voiceBytes, key))
+    h.pushRaw({
+      from_user_id: OWNER,
+      to_user_id: ACCOUNT,
+      message_id: 'media-msg-1',
+      msg_type: 1,
+      context_token: 'ctx-1',
+      item_list: [
+        {
+          type: 4,
+          file_item: {
+            media: { encrypt_query_param: 'file-q', aes_key: aesKeyForApi(key) },
+            file_name: '../../报告 final?.pdf',
+            len: String(fileBytes.length)
+          }
+        },
+        { type: 5, video_item: { media: { encrypt_query_param: 'vid-q' } } },
+        {
+          type: 3,
+          voice_item: {
+            media: { encrypt_query_param: 'voice-q', aes_key: aesKeyForApi(key) },
+            text: '语音转文字'
+          }
+        }
+      ]
+    })
+    await waitFor(() => sendCalls(h)[0], { label: 'media send' })
+    const text = (sendCalls(h)[0].params.body as UserMessageBody).blocks[0].text
+    assert.ok(text.includes('[微信·主人] [微信语音转文字]: 语音转文字'))
+    assert.ok(text.includes('【随消息发来的微信媒体】'))
+    const paths = [...text.matchAll(/- [^\n]+: `([^`]+)`/g)].map((match) => match[1])
+    assert.equal(paths.length, 3)
+    for (const savedPath of paths) {
+      assert.ok(savedPath.startsWith(join(h.dir, 'cache')))
+      assert.ok(!savedPath.includes('..'))
+      assert.equal((await stat(savedPath)).isFile(), true)
+    }
+    assert.match(paths[0], /[0-9a-f]{32}-报告_final_\.pdf$/)
+    assert.deepEqual(await readFile(paths[0]), fileBytes)
+    assert.deepEqual(await readFile(paths[1]), Buffer.from('raw video'))
+    assert.deepEqual(await readFile(paths[2]), voiceBytes)
+    assert.ok(text.includes(`- 文件 (application/pdf): \`${paths[0]}\``))
+    assert.ok(text.includes(`- 视频 (video/mp4): \`${paths[1]}\``))
+    assert.ok(text.includes(`- 语音 (audio/silk): \`${paths[2]}\``))
+
+    completeLatestTurn(h, ['媒体收到'])
+    await h.waitForReply('媒体收到')
+    await waitPendingCleared(h)
+
+    // Pure media (no caption text) is still delivered to Home Chat.
+    h.putCdnDownload('pure-img-q', Buffer.from('pure image'))
+    h.pushRaw({
+      from_user_id: OWNER,
+      to_user_id: ACCOUNT,
+      message_id: 'media-msg-2',
+      msg_type: 1,
+      context_token: 'ctx-1',
+      item_list: [{ type: 2, image_item: { media: { encrypt_query_param: 'pure-img-q' } } }]
+    })
+    await waitFor(() => sendCalls(h)[1], { label: 'pure media send' })
+    const pureText = (sendCalls(h)[1].params.body as UserMessageBody).blocks[0].text
+    assert.ok(pureText.startsWith('[微信·主人]\n'))
+    assert.ok(pureText.includes('【随消息发来的微信媒体】'))
+    const pureMatch = /- 图片 \(image\/jpeg\): `([^`]+)`/.exec(pureText)
+    assert.ok(pureMatch)
+    assert.deepEqual(await readFile(pureMatch[1]), Buffer.from('pure image'))
+  })
+})
+
+test('inbound media respects the per-file size limit and replies with a notice', async () => {
+  await withHarness(
+    async (h) => {
+      h.putCdnDownload('big-q', Buffer.alloc(64, 1))
+      h.pushRaw({
+        from_user_id: OWNER,
+        to_user_id: ACCOUNT,
+        message_id: 'big-1',
+        msg_type: 1,
+        context_token: 'ctx-1',
+        item_list: [{ type: 2, image_item: { media: { encrypt_query_param: 'big-q' } } }]
+      })
+      const notice = await h.waitForReply('超出限制')
+      assert.ok(notice.includes('单个文件超过'))
+      await delay(30)
+      assert.equal(sendCalls(h).length, 0)
+      await h.coordinator.stop()
+    },
+    { coordinatorOptions: { mediaMaxFileBytes: 16 } }
+  )
+})
+
+test('inbound media respects the file-count and total-size limits', async () => {
+  await withHarness(
+    async (h) => {
+      h.putCdnDownload('a-q', Buffer.from('aaaa'))
+      h.putCdnDownload('b-q', Buffer.from('bbbb'))
+      h.pushRaw({
+        from_user_id: OWNER,
+        to_user_id: ACCOUNT,
+        message_id: 'many-1',
+        msg_type: 1,
+        context_token: 'ctx-1',
+        item_list: [
+          { type: 2, image_item: { media: { encrypt_query_param: 'a-q' } } },
+          { type: 2, image_item: { media: { encrypt_query_param: 'b-q' } } }
+        ]
+      })
+      const notice = await h.waitForReply('超出限制')
+      assert.ok(notice.includes('最多 1 个'))
+      await waitFor(() => sendCalls(h)[0], { label: 'first media delivered' })
+      const text = (sendCalls(h)[0].params.body as UserMessageBody).blocks[0].text
+      assert.equal(text.split('\n').filter((line) => line.startsWith('- 图片')).length, 1)
+      completeLatestTurn(h, ['好'])
+      await h.waitForReply('好')
+      await waitPendingCleared(h)
+      await h.coordinator.stop()
+    },
+    { coordinatorOptions: { mediaMaxFiles: 1 } }
+  )
+
+  await withHarness(
+    async (h) => {
+      h.putCdnDownload('a-q', Buffer.alloc(10, 1))
+      h.putCdnDownload('b-q', Buffer.alloc(10, 2))
+      h.pushRaw({
+        from_user_id: OWNER,
+        to_user_id: ACCOUNT,
+        message_id: 'total-1',
+        msg_type: 1,
+        context_token: 'ctx-1',
+        item_list: [
+          { type: 2, image_item: { media: { encrypt_query_param: 'a-q' } } },
+          { type: 2, image_item: { media: { encrypt_query_param: 'b-q' } } }
+        ]
+      })
+      const notice = await h.waitForReply('超出限制')
+      assert.ok(notice.includes('总大小超过'))
+      await waitFor(() => sendCalls(h)[0], { label: 'first media delivered' })
+      const text = (sendCalls(h)[0].params.body as UserMessageBody).blocks[0].text
+      assert.equal(text.split('\n').filter((line) => line.startsWith('- 图片')).length, 1)
+      completeLatestTurn(h, ['好'])
+      await h.waitForReply('好')
+      await waitPendingCleared(h)
+      await h.coordinator.stop()
+    },
+    { coordinatorOptions: { mediaMaxFileBytes: 100, mediaMaxTotalBytes: 15 } }
+  )
+})
+
+test('inbound media download failures and media without a CDN source produce short notices', async () => {
+  await withHarness(async (h) => {
+    h.pushRaw({
+      from_user_id: OWNER,
+      to_user_id: ACCOUNT,
+      message_id: 'fail-1',
+      msg_type: 1,
+      context_token: 'ctx-1',
+      item_list: [{ type: 2, image_item: { media: { encrypt_query_param: 'missing' } } }]
+    })
+    await h.waitForReply('下载失败')
+    await delay(30)
+    assert.equal(sendCalls(h).length, 0)
+
+    h.pushRaw({
+      from_user_id: OWNER,
+      to_user_id: ACCOUNT,
+      message_id: 'nosrc-1',
+      msg_type: 1,
+      context_token: 'ctx-1',
+      item_list: [{ type: 2, image_item: { media: {} } }]
+    })
+    await h.waitForReply('暂不支持接收该微信媒体')
+    await delay(30)
+    assert.equal(sendCalls(h).length, 0)
+
+    h.pushRaw({
+      from_user_id: OWNER,
+      to_user_id: ACCOUNT,
+      message_id: 'cap-fail-1',
+      msg_type: 1,
+      context_token: 'ctx-1',
+      item_list: [
+        { type: 1, text_item: { text: '图没下载下来' } },
+        { type: 2, image_item: { media: { encrypt_query_param: 'missing-2' } } }
+      ]
+    })
+    await waitFor(() => sendCalls(h)[0], { label: 'caption delivered' })
+    const text = (sendCalls(h)[0].params.body as UserMessageBody).blocks[0].text
+    assert.ok(text.includes('[微信·主人] 图没下载下来'))
+    assert.ok(!text.includes('【随消息发来的微信媒体】'))
+    completeLatestTurn(h, ['明白'])
+    await h.waitForReply('明白')
+    await waitPendingCleared(h)
+    await h.coordinator.stop()
+  })
+})
+
+test('quoted inbound messages are forwarded to Home Chat with quote context', async () => {
+  await withHarness(async (h) => {
+    h.pushRaw({
+      from_user_id: OWNER,
+      to_user_id: ACCOUNT,
+      message_id: 'quote-1',
+      msg_type: 1,
+      context_token: 'ctx-1',
+      item_list: [
+        {
+          type: 1,
+          text_item: { text: '我刚才说什么？' },
+          ref_msg: {
+            title: '旧消息',
+            message_item: { type: 1, text_item: { text: '明天下午三点开会' } }
+          }
+        }
+      ]
+    })
+    await waitFor(() => sendCalls(h)[0], { label: 'quote send' })
+    const text = (sendCalls(h)[0].params.body as UserMessageBody).blocks[0].text
+    assert.ok(text.includes('[微信引用，仅作上下文]'))
+    assert.ok(text.includes('> 原文：明天下午三点开会'))
+    assert.ok(text.includes('[本次消息]'))
+    assert.ok(text.includes('我刚才说什么？'))
+    completeLatestTurn(h, ['是明天下午三点开会'])
+    await h.waitForReply('是明天下午三点开会')
+    await waitPendingCleared(h)
+  })
+})
+
+test('/stop during attachment delivery aborts the in-flight upload and skips remaining files and text', async () => {
+  await withHarness(async (h) => {
+    const first = await h.writeAttachment('first.pdf', Buffer.from('%PDF first'))
+    const second = await h.writeAttachment('second.pdf', Buffer.from('%PDF second'))
+    h.setCdnUploadDelayMs(3000)
+    h.pushInbound('发两个文件')
+    await waitFor(() => sendCalls(h)[0], { label: 'send' })
+    completeLatestTurn(h, [`文件来了\n[WX_FILE:${first}]\n[WX_FILE:${second}]`])
+    await waitFor(() => h.cdnUploads.length >= 1, { label: 'first upload started' })
+    const started = Date.now()
+    h.pushInbound('/stop')
+    await h.waitForReply('本轮已结束，无需停止')
+    await waitPendingCleared(h)
+    assert.ok(Date.now() - started < 1500)
+    await delay(50)
+    assert.equal(h.cdnUploads.length, 1)
+    assert.ok(!h.sentTexts().some((text) => text.includes('文件来了')))
+    assert.ok(!h.sentTexts().some((text) => text.includes('附件发送失败')))
+    assert.equal(mediaMessages(h).length, 0)
+  })
+})
+
+test('stop() aborts an in-flight inbound media download promptly', async () => {
+  const h = await createHarness()
+  try {
+    await h.start()
+    h.putCdnDownload('slow-q', Buffer.from('slow-bytes'))
+    h.setCdnDownloadDelayMs(3000)
+    h.pushRaw({
+      from_user_id: OWNER,
+      to_user_id: ACCOUNT,
+      message_id: 'slow-1',
+      msg_type: 1,
+      context_token: 'ctx-1',
+      item_list: [{ type: 2, image_item: { media: { encrypt_query_param: 'slow-q' } } }]
+    })
+    await waitFor(() => h.cdn.requests.some((req) => req.path === '/c2c/download'), { label: 'download started' })
+    const started = Date.now()
+    await h.coordinator.stop()
+    assert.ok(Date.now() - started < 1500)
+  } finally {
+    await h.close()
+  }
 })

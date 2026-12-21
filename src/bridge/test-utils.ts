@@ -10,6 +10,7 @@ export interface RecordedRequest {
   query: Record<string, string>
   headers: Record<string, string | string[] | undefined>
   rawBody: string
+  rawBytes: Buffer
   body: Record<string, unknown> | null
 }
 
@@ -18,6 +19,7 @@ export interface FakeResponse {
   headers?: Record<string, string>
   body?: unknown
   rawBody?: string
+  rawBytes?: Uint8Array
   delayMs?: number
 }
 
@@ -52,7 +54,8 @@ export class FakeHttpServer {
       const chunks: Buffer[] = []
       req.on('data', (chunk: Buffer) => chunks.push(chunk))
       req.on('end', () => {
-        const rawBody = Buffer.concat(chunks).toString('utf8')
+        const rawBytes = Buffer.concat(chunks)
+        const rawBody = rawBytes.toString('utf8')
         const url = new URL(req.url ?? '/', 'http://127.0.0.1')
         const query: Record<string, string> = {}
         url.searchParams.forEach((value, key) => {
@@ -64,6 +67,7 @@ export class FakeHttpServer {
           query,
           headers: req.headers,
           rawBody,
+          rawBytes,
           body: parseJsonObject(rawBody)
         }
         this.requests.push(recorded)
@@ -91,7 +95,7 @@ export class FakeHttpServer {
             res.statusCode = result.status ?? 200
             const headers: Record<string, string> = { 'content-type': 'application/json', ...(result.headers ?? {}) }
             for (const [key, value] of Object.entries(headers)) res.setHeader(key, value)
-            res.end(result.rawBody ?? JSON.stringify(result.body ?? {}))
+            res.end(result.rawBytes ?? result.rawBody ?? JSON.stringify(result.body ?? {}))
           } catch (error) {
             if (!res.headersSent && !res.destroyed) {
               res.statusCode = 500

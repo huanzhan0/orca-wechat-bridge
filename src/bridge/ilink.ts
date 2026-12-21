@@ -3,7 +3,34 @@
 // references in comments point at that read-only reference. Constants are centralized and the
 // base URLs are configurable so tests can drive a fake loopback server.
 import { createHash, randomBytes } from 'node:crypto'
+import { readAttachment } from './attachments'
 import { MAX_MESSAGE_LENGTH, splitWeixinChunks } from './ilink-format'
+import {
+  INBOUND_MEDIA_TIMEOUT_MS,
+  ITEM_VOICE,
+  MAX_DOWNLOAD_BYTES,
+  MEDIA_ITEM_TYPES,
+  MEDIA_TYPE_FILE,
+  MEDIA_TYPE_IMAGE,
+  MEDIA_TYPE_VIDEO,
+  UPLOAD_TIMEOUT_MS,
+  aes128EcbDecrypt,
+  aes128EcbEncrypt,
+  aesKeyForApi,
+  buildOutboundMediaItem,
+  downloadBytes,
+  mediaKindForMime,
+  parseInboundMediaItems,
+  resolveDownloadUrl,
+  resolveInboundAesKey,
+  resolveUploadUrl,
+  uploadCiphertext,
+  validateWeixinCdnUrl
+} from './media'
+import type { InboundMediaItem, MediaKind, OutboundMediaKind } from './media'
+
+export { ITEM_FILE, ITEM_IMAGE, ITEM_VIDEO, ITEM_VOICE, MEDIA_ITEM_TYPES } from './media'
+export type { InboundMediaItem, MediaKind } from './media'
 
 export const ILINK_BASE_URL = 'https://ilinkai.weixin.qq.com'
 export const WEIXIN_CDN_BASE_URL = 'https://novac2c.cdn.weixin.qq.com/c2c'
@@ -34,11 +61,6 @@ export const FALLBACK_DEDUP_TTL_MS = 7_000
 export const DEDUP_MAX_ENTRIES = 2048
 
 export const ITEM_TEXT = 1
-export const ITEM_IMAGE = 2
-export const ITEM_VOICE = 3
-export const ITEM_FILE = 4
-export const ITEM_VIDEO = 5
-export const MEDIA_ITEM_TYPES: readonly number[] = [ITEM_IMAGE, ITEM_VOICE, ITEM_FILE, ITEM_VIDEO]
 export const MSG_TYPE_BOT = 2
 export const MSG_STATE_FINISH = 2
 export const TYPING_START = 1
@@ -236,7 +258,7 @@ export interface RequestJsonOptions {
 export class ILinkHttp {
   readonly baseUrl: string
   readonly cdnBaseUrl: string
-  private readonly fetchImpl: typeof fetch
+  readonly fetchImpl: typeof fetch
 
   constructor(options: ILinkHttpOptions = {}) {
     this.baseUrl = (options.baseUrl ?? ILINK_BASE_URL).replace(/\/+$/, '')
@@ -493,6 +515,88 @@ export function extractInboundText(items: Record<string, unknown>[]): string {
   return ''
 }
 
+export const QUOTE_HEADER = '[微信引用，仅作上下文]'
+export const MAX_QUOTE_DEPTH = 5
+const SWITCH_COMMAND_RE = /^\s*\/(?:m|models?|new|reset|b|bot)(?:\s|$)/i
+const COMMAND_TEXT_RE = /^\/[a-zA-Z][a-zA-Z0-9_-]*(?:\s|$)/
+
+export type QuoteLookup = (ids: string[]) => string | undefined
+
+/**
+ * Extract quoted-message lines from `ref_msg` chains (ilink.py:689-737). Inline reference text
+ * and titles are used directly; `lookup` may resolve `svr_id`-only references from a quote cache.
+ */
+export function extractQuoteLines(
+  items: Record<string, unknown>[],
+  lookup?: QuoteLookup
+): string[] {
+  const quotes: Array<{ depth: number; kind: string; value: string }> = []
+  const coveredTitles = new Set<string>()
+  for (const root of items) {
+    let item: Record<string, unknown> = root
+    for (let depth = 1; depth <= MAX_QUOTE_DEPTH; depth += 1) {
+      const rawRef = item.ref_msg
+      if (!rawRef || typeof rawRef !== 'object' || Array.isArray(rawRef)) break
+      const ref = rawRef as Record<string, unknown>
+      const title = typeof ref.title === 'string' ? ref.title.trim() : ''
+      const messageItem = asRecord(ref.message_item)
+      item = messageItem
+      const textItem = asRecord(messageItem.text_item)
+      const originalRaw = typeof textItem.text === 'string' ? textItem.text : undefined
+      if (SWITCH_COMMAND_RE.test(title) || (typeof originalRaw === 'string' && SWITCH_COMMAND_RE.test(originalRaw))) {
+        quotes.push({ depth, kind: '引用原文不可用', value: '' })
+        break
+      }
+      if (MEDIA_ITEM_TYPES.includes(Number(messageItem.type))) {
+        quotes.push({ depth, kind: '媒体', value: title })
+        coveredTitles.add(title)
+        continue
+      }
+      let original = typeof originalRaw === 'string' && originalRaw.trim() ? originalRaw : undefined
+      if (!original && lookup) {
+        const ids = serverIds(ref.svr_id, messageItem.msg_id)
+        original = ids.length > 0 ? lookup(ids) : undefined
+      }
+      if (original) {
+        const trimmed = original.trim()
+        quotes.push({ depth, kind: '原文', value: trimmed })
+        coveredTitles.add(title)
+        coveredTitles.add(trimmed)
+      } else if (title) {
+        quotes.push({ depth, kind: '摘要', value: title })
+      } else if ('svr_id' in ref || 'msg_id' in messageItem) {
+        quotes.push({ depth, kind: '引用原文不可用', value: '' })
+      }
+    }
+  }
+  const lines: string[] = []
+  const seen = new Set<string>()
+  for (const { depth, kind, value } of quotes) {
+    if (seen.has(`${kind}\u0000${value}`)) continue
+    if (kind === '摘要' && coveredTitles.has(value)) continue
+    seen.add(`${kind}\u0000${value}`)
+    const safeValue = value.replaceAll('[WX_FILE:', '［WX_FILE:')
+    const prefix = '>'.repeat(depth) + ' '
+    const label = safeValue ? `${kind}：${safeValue}` : kind
+    for (const line of label.split(/\r?\n/)) lines.push(prefix + line)
+  }
+  return lines
+}
+
+/**
+ * Inbound text with quote context wrapping (ilink.py:755-767): commands and media-free empty
+ * messages are returned verbatim; otherwise quote lines are prepended with `[微信引用，仅作上下文]`.
+ */
+export function extractInboundContent(items: Record<string, unknown>[], lookup?: QuoteLookup): string {
+  const text = extractInboundText(items)
+  if (COMMAND_TEXT_RE.test(text.trimStart())) return text
+  const hasMediaItem = items.some((item) => MEDIA_ITEM_TYPES.includes(Number(item.type)))
+  if (!text && !hasMediaItem) return text
+  const quotes = extractQuoteLines(items, lookup)
+  if (quotes.length === 0) return text
+  return [QUOTE_HEADER, ...quotes, '', '[本次消息]', text].join('\n').trim()
+}
+
 function serverIds(...values: unknown[]): string[] {
   const result: string[] = []
   for (const value of values) {
@@ -519,6 +623,7 @@ export interface ParsedInboundMessage {
   text: string
   hasMedia: boolean
   mediaTypes: number[]
+  media: InboundMediaItem[]
   contextToken?: string
   receivedAt: number
 }
@@ -546,12 +651,20 @@ export function parseInboundMessage(raw: unknown, options: InboundParseOptions):
 
   const rawItems = Array.isArray(message.item_list) ? message.item_list : []
   const items = rawItems.map((item) => asRecord(item)).filter((item) => Object.keys(item).length > 0)
-  const text = extractInboundText(items)
+  const text = extractInboundContent(items)
   const mediaTypes: number[] = []
   for (const item of items) {
-    const type = Number(item.type)
-    if (MEDIA_ITEM_TYPES.includes(type) && !mediaTypes.includes(type)) mediaTypes.push(type)
+    const candidates: Record<string, unknown>[] = [item]
+    const refItem = asRecord(item.ref_msg).message_item
+    if (refItem && typeof refItem === 'object' && !Array.isArray(refItem)) {
+      candidates.push(asRecord(refItem))
+    }
+    for (const candidate of candidates) {
+      const type = Number(candidate.type)
+      if (MEDIA_ITEM_TYPES.includes(type) && !mediaTypes.includes(type)) mediaTypes.push(type)
+    }
   }
+  const media = parseInboundMediaItems(items)
   const hasMedia = mediaTypes.length > 0
   if (!text && !hasMedia) return { kind: 'ignored', reason: 'no_content' }
 
@@ -575,6 +688,7 @@ export function parseInboundMessage(raw: unknown, options: InboundParseOptions):
       text,
       hasMedia,
       mediaTypes,
+      media,
       ...(contextToken ? { contextToken } : {}),
       receivedAt: options.now ?? Date.now()
     }
@@ -673,6 +787,23 @@ export interface WeixinILinkClientOptions extends ILinkHttpOptions {
   maxMessageLength?: number
   /** Validation for the API base URL (defaults to validateIlinkHost; tests inject identity). */
   validateBaseUrl?: (value: string) => string
+  /** Validation for CDN upload/download URLs (defaults to validateWeixinCdnUrl; tests inject identity). */
+  validateMediaUrl?: (value: string) => string
+  uploadTimeoutMs?: number
+}
+
+export interface SendFileOptions {
+  /** Bridge data directory: attachment reads inside it are refused (design §6.5). */
+  dataDir: string
+  signal?: AbortSignal
+  /** Maximum plaintext size in bytes (defaults to 100 MiB). */
+  maxBytes?: number
+  caption?: string
+}
+
+export interface DownloadInboundMediaOptions {
+  signal?: AbortSignal
+  maxBytes?: number
 }
 
 export interface Credentials {
@@ -704,6 +835,8 @@ export class WeixinILinkClient {
   private readonly configTimeoutMs: number
   private readonly maxMessageLength: number
   private readonly validateBaseUrl: (value: string) => string
+  private readonly validateMediaUrl: (value: string) => string
+  private readonly uploadTimeoutMs: number
   private sendLock: Promise<void> = Promise.resolve()
   private rateLimitUntil = 0
   longPollTimeoutMs: number
@@ -725,6 +858,8 @@ export class WeixinILinkClient {
     this.configTimeoutMs = options.configTimeoutMs ?? CONFIG_TIMEOUT_MS
     this.maxMessageLength = options.maxMessageLength ?? MAX_MESSAGE_LENGTH
     this.validateBaseUrl = options.validateBaseUrl ?? validateIlinkHost
+    this.validateMediaUrl = options.validateMediaUrl ?? validateWeixinCdnUrl
+    this.uploadTimeoutMs = options.uploadTimeoutMs ?? UPLOAD_TIMEOUT_MS
     this.longPollTimeoutMs = options.longPollTimeoutMs ?? LONG_POLL_TIMEOUT_MS
     if (options.accountId !== undefined) this.accountId = options.accountId
     if (options.token !== undefined) this.token = options.token
@@ -884,7 +1019,8 @@ export class WeixinILinkClient {
     to: string,
     itemList: Array<Record<string, unknown>>,
     contextToken: string | undefined,
-    clientId: string
+    clientId: string,
+    signal?: AbortSignal
   ): Promise<Record<string, unknown>> {
     const message: Record<string, unknown> = {
       from_user_id: '',
@@ -898,7 +1034,7 @@ export class WeixinILinkClient {
     return await this.http.postJson(
       EP_SEND_MESSAGE,
       { msg: message },
-      { token: this.token, timeoutMs: this.apiTimeoutMs, baseUrl: this.baseUrl }
+      { token: this.token, timeoutMs: this.apiTimeoutMs, baseUrl: this.baseUrl, signal }
     )
   }
 
@@ -998,6 +1134,145 @@ export class WeixinILinkClient {
       }
       return ids
     })
+  }
+
+  // --- media (ilink.py:978-1024, 1325-1406) --------------------------------
+
+  /** Download (and decrypt when keyed) an inbound CDN media descriptor. */
+  async downloadInboundMedia(
+    item: InboundMediaItem,
+    options: DownloadInboundMediaOptions = {}
+  ): Promise<{ data: Buffer; fileName: string; mime: string; kind: MediaKind }> {
+    if (options.signal?.aborted) throw new AbortError()
+    const url = resolveDownloadUrl({
+      cdnBaseUrl: this.cdnBaseUrl,
+      ...(item.encryptQueryParam ? { encryptedQueryParam: item.encryptQueryParam } : {}),
+      ...(item.fullUrl ? { fullUrl: item.fullUrl } : {}),
+      validateUrl: this.validateMediaUrl
+    })
+    const raw = await downloadBytes({
+      url,
+      timeoutMs: INBOUND_MEDIA_TIMEOUT_MS[item.kind],
+      maxBytes: options.maxBytes ?? MAX_DOWNLOAD_BYTES,
+      fetchImpl: this.http.fetchImpl,
+      signal: options.signal
+    })
+    const key = resolveInboundAesKey(item)
+    const data = key ? aes128EcbDecrypt(raw, key) : raw
+    return { data, fileName: item.fileName, mime: item.mime, kind: item.kind }
+  }
+
+  /**
+   * Validate/read a local file, encrypt it, upload to the CDN and send an image/file/video item
+   * to the owner. Returns the outbound `client_id`.
+   */
+  async sendFile(chatId: string, filePath: string, options: SendFileOptions): Promise<string> {
+    if (!this.isDmAllowed(chatId)) {
+      throw new ILinkError('destination_refused', 'Destination refused')
+    }
+    if (options.signal?.aborted) throw new AbortError()
+    const attachment = await readAttachment({
+      path: filePath,
+      dataDir: options.dataDir,
+      ...(options.maxBytes !== undefined ? { maxBytes: options.maxBytes } : {})
+    })
+    const kind: OutboundMediaKind = mediaKindForMime(attachment.mime)
+    const mediaType =
+      kind === 'image' ? MEDIA_TYPE_IMAGE : kind === 'video' ? MEDIA_TYPE_VIDEO : MEDIA_TYPE_FILE
+    const filekey = randomBytes(16).toString('hex')
+    const aesKey = randomBytes(16)
+    const plaintext = attachment.data
+    const ciphertext = aes128EcbEncrypt(plaintext, aesKey)
+    const rawfilemd5 = createHash('md5').update(plaintext).digest('hex')
+    if (options.signal?.aborted) throw new AbortError()
+    const uploadResponse = await this.http.postJson(
+      EP_GET_UPLOAD_URL,
+      {
+        filekey,
+        media_type: mediaType,
+        to_user_id: chatId,
+        rawsize: plaintext.length,
+        rawfilemd5,
+        filesize: ciphertext.length,
+        no_need_thumb: true,
+        aeskey: aesKey.toString('hex')
+      },
+      { token: this.token, timeoutMs: this.apiTimeoutMs, baseUrl: this.baseUrl, signal: options.signal }
+    )
+    const uploadRet = uploadResponse.ret
+    const uploadErcode = uploadResponse.errcode
+    if (isRetryableRet(uploadRet, uploadErcode)) {
+      const errmsg = responseErrmsg(uploadResponse)
+      if (isStaleSessionRet(uploadRet, uploadErcode, errmsg)) {
+        throw new ILinkError('session_not_ready', 'iLink session not ready; the user must message the bot first')
+      }
+      if (isSessionExpiredResponse(uploadResponse, uploadRet, uploadErcode)) {
+        throw new ILinkError(
+          'session_expired',
+          `iLink session expired (ret=${String(uploadRet)} errcode=${String(uploadErcode)})`
+        )
+      }
+      throw new ILinkError(
+        'upload_url_failed',
+        `getUploadUrl failed: ret=${String(uploadRet)} errcode=${String(uploadErcode)} errmsg=${errmsg ?? ''}`
+      )
+    }
+    const uploadUrl = resolveUploadUrl({
+      cdnBaseUrl: this.cdnBaseUrl,
+      filekey,
+      uploadParam: asString(uploadResponse.upload_param),
+      uploadFullUrl: asString(uploadResponse.upload_full_url),
+      validateUrl: this.validateMediaUrl
+    })
+    const encryptedQueryParam = await uploadCiphertext({
+      uploadUrl,
+      ciphertext,
+      timeoutMs: this.uploadTimeoutMs,
+      fetchImpl: this.http.fetchImpl,
+      signal: options.signal
+    })
+    const item = buildOutboundMediaItem({
+      kind,
+      encryptQueryParam: encryptedQueryParam,
+      aesKeyForApi: aesKeyForApi(aesKey),
+      ciphertextSize: ciphertext.length,
+      plaintextSize: plaintext.length,
+      filename: attachment.name,
+      rawfilemd5
+    })
+    if (options.caption?.trim()) {
+      await this.sendText(chatId, options.caption.trim())
+    }
+    const clientId = `orca-wx-media-${randomBytes(16).toString('hex')}`
+    let contextToken = this.getContextToken(chatId)
+    let retriedWithoutToken = false
+    for (;;) {
+      if (options.signal?.aborted) throw new AbortError()
+      const response = await this.sendItemsRaw(chatId, [item], contextToken, clientId, options.signal)
+      const ret = response.ret
+      const errcode = response.errcode
+      if (!isRetryableRet(ret, errcode)) return clientId
+      const errmsg = responseErrmsg(response)
+      if (isSessionExpiredResponse(response, ret, errcode) && !retriedWithoutToken && contextToken) {
+        retriedWithoutToken = true
+        contextToken = undefined
+        this.popContextToken(chatId)
+        continue
+      }
+      if (isStaleSessionRet(ret, errcode, errmsg)) {
+        throw new ILinkError('session_not_ready', 'iLink session not ready; the user must message the bot first')
+      }
+      if (isSessionExpiredResponse(response, ret, errcode)) {
+        throw new ILinkError(
+          'session_expired',
+          `iLink session expired (ret=${String(ret)} errcode=${String(errcode)})`
+        )
+      }
+      throw new ILinkError(
+        'media_send_failed',
+        `iLink media send failed: ret=${String(ret)} errcode=${String(errcode)} errmsg=${errmsg ?? ''}`
+      )
+    }
   }
 }
 

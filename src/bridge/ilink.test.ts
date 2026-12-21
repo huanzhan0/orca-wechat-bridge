@@ -1,4 +1,8 @@
 import { assert, test } from 'orca/testing'
+import { createHash } from 'node:crypto'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import {
   AbortError,
   CHANNEL_VERSION,
@@ -7,8 +11,11 @@ import {
   ILinkError,
   ILinkHttp,
   WeixinILinkClient,
+  QUOTE_HEADER,
   buildPostHeaders,
+  extractInboundContent,
   extractInboundText,
+  extractQuoteLines,
   guessChatType,
   isSessionExpiredResponse,
   isStaleSessionRet,
@@ -18,6 +25,17 @@ import {
   validateIlinkHost
 } from './ilink'
 import type { PollStatus } from './ilink'
+import { AttachmentError } from './attachments'
+import {
+  ITEM_FILE,
+  ITEM_IMAGE,
+  ITEM_VIDEO,
+  MediaError,
+  aes128EcbDecrypt,
+  aes128EcbEncrypt,
+  aesKeyForApi,
+  parseAesKey
+} from './media'
 import { FakeHttpServer, delay, waitFor } from './test-utils'
 
 const OWNER = 'owner-1'
@@ -1102,5 +1120,582 @@ test('typing fetches and caches a ticket from getconfig, sends start/stop and ne
     assert.equal(typingRequests().length, before)
   } finally {
     await server.close()
+  }
+})
+
+// ---------------------------------------------------------------------------
+// Quotes, outbound media and inbound media download
+// ---------------------------------------------------------------------------
+
+test('quoted messages wrap the original text with [微信引用，仅作上下文]', () => {
+  const quoted = parseInboundMessage(
+    dmMessage({
+      item_list: [
+        {
+          type: 1,
+          text_item: { text: '现在的话' },
+          ref_msg: {
+            title: '旧标题',
+            message_item: { type: 1, text_item: { text: '原来的话' } }
+          }
+        }
+      ]
+    }),
+    { accountId: ACCOUNT, ownerUserId: OWNER }
+  )
+  assert.equal(quoted.kind, 'message')
+  if (quoted.kind === 'message') {
+    assert.equal(
+      quoted.event.text,
+      [QUOTE_HEADER, '> 原文：原来的话', '', '[本次消息]', '现在的话'].join('\n')
+    )
+    assert.equal(quoted.event.media.length, 0)
+  }
+
+  // Title-only fallback, multi-line quoted text, media reference and nested depth.
+  const lines = extractQuoteLines([
+    { type: 1, text_item: { text: 'now' }, ref_msg: { title: '摘要标题', message_item: {} } },
+    {
+      type: 1,
+      text_item: { text: 'x' },
+      ref_msg: {
+        title: '标题',
+        message_item: {
+          type: 1,
+          text_item: { text: '第一行\n第二行' },
+          ref_msg: { title: '图片', message_item: { type: 2, image_item: { media: {} } } }
+        }
+      }
+    },
+    {
+      type: 1,
+      text_item: { text: 'y' },
+      ref_msg: { title: '媒体标题', message_item: { type: 2, image_item: { media: {} } } }
+    },
+    { type: 1, text_item: { text: 'z' }, ref_msg: { title: '引用原文不可用?', message_item: {} } }
+  ])
+  assert.ok(lines.includes('> 摘要：摘要标题'))
+  assert.ok(lines.includes('> 原文：第一行'))
+  assert.ok(lines.includes('> 第二行'))
+  assert.ok(lines.includes('>> 媒体：图片'))
+  assert.ok(lines.includes('> 媒体：媒体标题'))
+  assert.ok(lines.includes('> 摘要：引用原文不可用?'))
+
+  // No inline text, only svr_id: resolved through an optional lookup or marked unavailable.
+  const svrOnly = [
+    { type: 1, text_item: { text: 'reply' }, ref_msg: { svr_id: 's-1', title: '', message_item: { msg_id: 'm-1' } } }
+  ]
+  assert.deepEqual(extractQuoteLines(svrOnly), ['> 引用原文不可用'])
+  assert.deepEqual(
+    extractQuoteLines(svrOnly, (ids) => (ids.includes('s-1') ? '缓存原文' : undefined)),
+    ['> 原文：缓存原文']
+  )
+
+  // Switching commands quoted back are not treated as context; commands themselves stay raw.
+  const switchQuote = extractQuoteLines([
+    { type: 1, text_item: { text: 'hi' }, ref_msg: { title: '/bot 2', message_item: { type: 1, text_item: { text: '/bot 2' } } } }
+  ])
+  assert.deepEqual(switchQuote, ['> 引用原文不可用'])
+  const commandWithQuote = parseInboundMessage(
+    dmMessage({
+      item_list: [
+        {
+          type: 1,
+          text_item: { text: '/clear' },
+          ref_msg: { title: 'old', message_item: { type: 1, text_item: { text: 'previous message' } } }
+        }
+      ]
+    }),
+    { accountId: ACCOUNT, ownerUserId: OWNER }
+  )
+  assert.equal(commandWithQuote.kind, 'message')
+  if (commandWithQuote.kind === 'message') assert.equal(commandWithQuote.event.text, '/clear')
+
+  // Echoed attachment tags inside quotes are defanged; quoted media is collected for download.
+  const quotedMedia = parseInboundMessage(
+    dmMessage({
+      item_list: [
+        {
+          type: 1,
+          text_item: { text: '看看这张图' },
+          ref_msg: {
+            title: '图',
+            message_item: {
+              type: 2,
+              image_item: { media: { encrypt_query_param: 'ref-q' } }
+            }
+          }
+        }
+      ]
+    }),
+    { accountId: ACCOUNT, ownerUserId: OWNER }
+  )
+  assert.equal(quotedMedia.kind, 'message')
+  if (quotedMedia.kind === 'message') {
+    assert.ok(quotedMedia.event.text.includes('> 媒体：图'))
+    assert.equal(quotedMedia.event.hasMedia, true)
+    assert.deepEqual(quotedMedia.event.media.map((item) => [item.kind, item.encryptQueryParam, item.fromQuote]), [
+      ['image', 'ref-q', true]
+    ])
+  }
+  const defanged = extractQuoteLines([
+    { type: 1, text_item: { text: 'x' }, ref_msg: { title: '', message_item: { type: 1, text_item: { text: '[WX_FILE:C:\\secret.txt]' } } } }
+  ])
+  assert.deepEqual(defanged, ['> 原文：［WX_FILE:C:\\secret.txt]'])
+  assert.ok(!defanged.join('\n').includes('[WX_FILE:'))
+  assert.equal(
+    extractInboundContent([{ type: 1, text_item: { text: 'plain' } }]),
+    'plain'
+  )
+})
+
+interface MediaEnv {
+  root: string
+  dataDir: string
+  workDir: string
+  api: FakeHttpServer
+  cdn: FakeHttpServer
+  client: WeixinILinkClient
+  uploads: Array<{ query: Record<string, string>; rawBytes: Buffer; contentType: string | undefined }>
+  sendMessages: Array<Record<string, unknown>>
+  downloads: Map<string, Buffer>
+  setUploadUrlResponse(value: Record<string, unknown>): void
+  setSendResponse(fn: (msg: Record<string, unknown>, index: number) => Record<string, unknown>): void
+  setUploadDelayMs(ms: number): void
+  setDownloadDelayMs(ms: number): void
+  cleanup(): Promise<void>
+}
+
+async function createMediaEnv(options: { contextTokens?: Record<string, string> } = {}): Promise<MediaEnv> {
+  const root = await mkdtemp(join(tmpdir(), 'orca-ilink-media-'))
+  const dataDir = join(root, 'data')
+  const workDir = join(root, 'work')
+  await mkdir(dataDir)
+  await mkdir(workDir)
+  const uploads: MediaEnv['uploads'] = []
+  const sendMessages: MediaEnv['sendMessages'] = []
+  const downloads = new Map<string, Buffer>()
+  let uploadUrlResponse: Record<string, unknown> = { upload_param: 'up-param-1' }
+  let sendResponse: (msg: Record<string, unknown>, index: number) => Record<string, unknown> = () => ({
+    ret: 0,
+    errcode: 0,
+    message_id: 'srv-media-1'
+  })
+  let uploadDelayMs = 0
+  let downloadDelayMs = 0
+  const cdn = await FakeHttpServer.start((req) => {
+    if (req.method === 'POST' && req.path === '/c2c/upload') {
+      uploads.push({
+        query: req.query,
+        rawBytes: req.rawBytes,
+        contentType: req.headers['content-type'] as string | undefined
+      })
+      const response = { headers: { 'x-encrypted-param': 'enc-1' }, rawBody: '' }
+      return uploadDelayMs > 0 ? { ...response, delayMs: uploadDelayMs } : response
+    }
+    if (req.method === 'GET' && req.path === '/c2c/download') {
+      const data = downloads.get(req.query.encrypted_query_param ?? '')
+      if (!data) return { status: 404, rawBody: 'missing' }
+      return downloadDelayMs > 0 ? { delayMs: downloadDelayMs, rawBytes: data } : { rawBytes: data }
+    }
+    return { status: 404, body: {} }
+  })
+  const api = await FakeHttpServer.start((req) => {
+    if (req.method === 'POST' && req.path === '/ilink/bot/getuploadurl') return { body: uploadUrlResponse }
+    if (req.method === 'POST' && req.path === '/ilink/bot/sendmessage') {
+      const msg = (req.body?.msg ?? {}) as Record<string, unknown>
+      sendMessages.push(msg)
+      return { body: sendResponse(msg, sendMessages.length) }
+    }
+    return { status: 404, body: {} }
+  })
+  const client = new WeixinILinkClient({
+    accountId: ACCOUNT,
+    token: 'tok-media',
+    ownerUserId: OWNER,
+    baseUrl: api.baseUrl,
+    cdnBaseUrl: `${cdn.baseUrl}/c2c`,
+    validateBaseUrl: (value) => value,
+    validateMediaUrl: (value) => value,
+    ...(options.contextTokens ? { contextTokens: options.contextTokens } : {}),
+    apiTimeoutMs: 2000,
+    uploadTimeoutMs: 2000
+  })
+  return {
+    root,
+    dataDir,
+    workDir,
+    api,
+    cdn,
+    client,
+    uploads,
+    sendMessages,
+    downloads,
+    setUploadUrlResponse(value) {
+      uploadUrlResponse = value
+    },
+    setSendResponse(fn) {
+      sendResponse = fn
+    },
+    setUploadDelayMs(ms) {
+      uploadDelayMs = ms
+    },
+    setDownloadDelayMs(ms) {
+      downloadDelayMs = ms
+    },
+    cleanup: async () => {
+      await api.close()
+      await cdn.close()
+      await rm(root, { recursive: true, force: true })
+    }
+  }
+}
+
+test('sendFile encrypts, uploads to the CDN and sends image/file/video items', async () => {
+  const env = await createMediaEnv({ contextTokens: { [OWNER]: 'ctx-1' } })
+  try {
+    const png = join(env.workDir, 'photo.png')
+    const pngData = Buffer.from('fake png bytes')
+    await writeFile(png, pngData)
+    const pngId = await env.client.sendFile(OWNER, png, { dataDir: env.dataDir })
+    assert.match(pngId, /^orca-wx-media-[0-9a-f]{32}$/)
+
+    const uploadUrlRequest = env.api.requests.find((req) => req.path === '/ilink/bot/getuploadurl')
+    assert.ok(uploadUrlRequest?.body)
+    const uploadPayload = uploadUrlRequest.body
+    assert.match(String(uploadPayload.filekey), /^[0-9a-f]{32}$/)
+    assert.equal(uploadPayload.media_type, 1)
+    assert.equal(uploadPayload.to_user_id, OWNER)
+    assert.equal(uploadPayload.rawsize, pngData.length)
+    assert.equal(uploadPayload.rawfilemd5, createHash('md5').update(pngData).digest('hex'))
+    assert.equal(Number(uploadPayload.filesize) % 16, 0)
+    assert.equal(uploadPayload.no_need_thumb, true)
+    assert.match(String(uploadPayload.aeskey), /^[0-9a-f]{32}$/)
+    assert.deepEqual(uploadPayload.base_info, { channel_version: CHANNEL_VERSION })
+
+    assert.equal(env.uploads.length, 1)
+    const upload = env.uploads[0]
+    assert.equal(upload.contentType, 'application/octet-stream')
+    assert.deepEqual(upload.query, {
+      encrypted_query_param: 'up-param-1',
+      filekey: String(uploadPayload.filekey)
+    })
+    const aesKey = Buffer.from(String(uploadPayload.aeskey), 'hex')
+    assert.deepEqual(aes128EcbDecrypt(upload.rawBytes, aesKey), pngData)
+    assert.equal(env.cdn.requests[0].path, '/c2c/upload')
+    assert.equal(env.cdn.requests[0].method, 'POST')
+
+    const mediaMsg = env.sendMessages[0]
+    assert.equal(mediaMsg.to_user_id, OWNER)
+    assert.equal(mediaMsg.client_id, pngId)
+    assert.equal(mediaMsg.context_token, 'ctx-1')
+    assert.equal(mediaMsg.message_type, 2)
+    assert.equal(mediaMsg.message_state, 2)
+    assert.deepEqual(mediaMsg.item_list, [
+      {
+        type: ITEM_IMAGE,
+        image_item: {
+          media: {
+            encrypt_query_param: 'enc-1',
+            aes_key: aesKeyForApi(aesKey),
+            encrypt_type: 1
+          },
+          mid_size: upload.rawBytes.length
+        }
+      }
+    ])
+
+    // PDF -> file item with string len and the plaintext size.
+    const pdf = join(env.workDir, 'report.pdf')
+    const pdfData = Buffer.from('%PDF-1.4 report body')
+    await writeFile(pdf, pdfData)
+    const pdfId = await env.client.sendFile(OWNER, pdf, { dataDir: env.dataDir })
+    assert.match(pdfId, /^orca-wx-media-[0-9a-f]{32}$/)
+    const pdfUpload = env.api.requests.filter((req) => req.path === '/ilink/bot/getuploadurl')[1]
+    assert.equal(pdfUpload?.body?.media_type, 3)
+    const pdfMsg = env.sendMessages[1]
+    assert.deepEqual((pdfMsg.item_list as Array<Record<string, unknown>>)[0], {
+      type: ITEM_FILE,
+      file_item: {
+        media: {
+          encrypt_query_param: 'enc-1',
+          aes_key: aesKeyForApi(Buffer.from(String(pdfUpload?.body?.aeskey), 'hex')),
+          encrypt_type: 1
+        },
+        file_name: 'report.pdf',
+        len: String(pdfData.length)
+      }
+    })
+
+    // MP4 -> video item.
+    const mp4 = join(env.workDir, 'clip.mp4')
+    const mp4Data = Buffer.from('fake mp4 bytes 123')
+    await writeFile(mp4, mp4Data)
+    await env.client.sendFile(OWNER, mp4, { dataDir: env.dataDir })
+    const mp4Upload = env.api.requests.filter((req) => req.path === '/ilink/bot/getuploadurl')[2]
+    assert.equal(mp4Upload?.body?.media_type, 2)
+    const mp4Msg = env.sendMessages[2]
+    const mp4Item = (mp4Msg.item_list as Array<Record<string, unknown>>)[0]
+    assert.equal(mp4Item.type, ITEM_VIDEO)
+    const videoItem = mp4Item.video_item as Record<string, unknown>
+    assert.equal(videoItem.video_size, env.uploads[2].rawBytes.length)
+    assert.equal(videoItem.play_length, 0)
+    assert.equal(videoItem.video_md5, createHash('md5').update(mp4Data).digest('hex'))
+    assert.equal((videoItem.media as Record<string, unknown>).encrypt_type, 1)
+
+    // upload_full_url wins over upload_param.
+    env.setUploadUrlResponse({ upload_full_url: `${env.cdn.baseUrl}/c2c/upload?custom=1` })
+    await env.client.sendFile(OWNER, pdf, { dataDir: env.dataDir })
+    assert.deepEqual(env.uploads[3].query, { custom: '1' })
+
+    await assert.rejects(
+      env.client.sendFile(OWNER, join(env.workDir, 'missing.pdf'), { dataDir: env.dataDir }),
+      (error: unknown) => error instanceof AttachmentError && error.kind === 'not_found'
+    )
+    await assert.rejects(
+      env.client.sendFile('stranger', png, { dataDir: env.dataDir }),
+      (error: unknown) => error instanceof ILinkError && error.code === 'destination_refused'
+    )
+
+    // Default CDN URL validator rejects non-allowlisted upload_full_url values.
+    env.setUploadUrlResponse({ upload_full_url: 'http://127.0.0.1:9/c2c/upload' })
+    const strict = new WeixinILinkClient({
+      accountId: ACCOUNT,
+      token: 'tok-media',
+      ownerUserId: OWNER,
+      baseUrl: env.api.baseUrl,
+      cdnBaseUrl: `${env.cdn.baseUrl}/c2c`,
+      validateBaseUrl: (value) => value,
+      apiTimeoutMs: 2000
+    })
+    const uploadsBefore = env.uploads.length
+    await assert.rejects(
+      strict.sendFile(OWNER, png, { dataDir: env.dataDir }),
+      (error: unknown) => error instanceof MediaError && error.code === 'invalid_media_url'
+    )
+    assert.equal(env.uploads.length, uploadsBefore)
+  } finally {
+    await env.cleanup()
+  }
+})
+
+test('sendFile maps getuploadurl/sendmessage errors and retries tokenless after context-token expiry', async () => {
+  const env = await createMediaEnv({ contextTokens: { [OWNER]: 'ctx-1' } })
+  try {
+    const file = join(env.workDir, 'a.txt')
+    await writeFile(file, 'hello')
+
+    env.setUploadUrlResponse({ ret: -14, errcode: 0 })
+    await assert.rejects(
+      env.client.sendFile(OWNER, file, { dataDir: env.dataDir }),
+      (error: unknown) => error instanceof ILinkError && error.code === 'session_expired'
+    )
+    env.setUploadUrlResponse({ ret: -2, errcode: -2, errmsg: 'unknown error' })
+    await assert.rejects(
+      env.client.sendFile(OWNER, file, { dataDir: env.dataDir }),
+      (error: unknown) => error instanceof ILinkError && error.code === 'session_not_ready'
+    )
+    env.setUploadUrlResponse({ ret: 7, errcode: 0, errmsg: 'bad upload' })
+    await assert.rejects(
+      env.client.sendFile(OWNER, file, { dataDir: env.dataDir }),
+      (error: unknown) => error instanceof ILinkError && error.code === 'upload_url_failed'
+    )
+    env.setUploadUrlResponse({ upload_param: 'up-param-1' })
+
+    // First sendmessage expires the context token: retried once tokenless.
+    env.setSendResponse((_msg, index) => (index === 1 ? { ret: -14, errcode: 0 } : { ret: 0, errcode: 0 }))
+    const clientId = await env.client.sendFile(OWNER, file, { dataDir: env.dataDir })
+    assert.match(clientId, /^orca-wx-media-/)
+    assert.equal(env.sendMessages.length, 2)
+    assert.equal(env.sendMessages[0].context_token, 'ctx-1')
+    assert.equal('context_token' in env.sendMessages[1], false)
+    assert.equal(env.client.getContextToken(OWNER), undefined)
+
+    // Tokenless session expiry / stale session / generic errors map to readable codes.
+    env.setSendResponse(() => ({ ret: -14, errcode: 0 }))
+    await assert.rejects(
+      env.client.sendFile(OWNER, file, { dataDir: env.dataDir }),
+      (error: unknown) => error instanceof ILinkError && error.code === 'session_expired'
+    )
+    env.setSendResponse(() => ({ ret: -2, errcode: -2, errmsg: 'prepare failed' }))
+    await assert.rejects(
+      env.client.sendFile(OWNER, file, { dataDir: env.dataDir }),
+      (error: unknown) => error instanceof ILinkError && error.code === 'session_not_ready'
+    )
+    env.setSendResponse(() => ({ ret: 9, errcode: 0, errmsg: 'nope' }))
+    await assert.rejects(
+      env.client.sendFile(OWNER, file, { dataDir: env.dataDir }),
+      (error: unknown) => error instanceof ILinkError && error.code === 'media_send_failed'
+    )
+
+    // Aborting during the CDN upload cancels promptly.
+    env.setSendResponse(() => ({ ret: 0, errcode: 0 }))
+    env.setUploadDelayMs(2000)
+    const controller = new AbortController()
+    const before = env.uploads.length
+    const pending = env.client.sendFile(OWNER, file, { dataDir: env.dataDir, signal: controller.signal })
+    await waitFor(() => env.uploads.length > before, { label: 'upload started' })
+    const started = Date.now()
+    controller.abort()
+    await assert.rejects(pending, (error: unknown) => error instanceof Error && error.name === 'AbortError')
+    assert.ok(Date.now() - started < 1000)
+  } finally {
+    await env.cleanup()
+  }
+})
+
+test('downloadInboundMedia resolves CDN sources, decrypts keyed media and enforces limits/abort', async () => {
+  const env = await createMediaEnv()
+  try {
+    const plain = Buffer.from('decrypted inbound payload')
+    const key = Buffer.from('00112233445566778899aabbccddeeff', 'hex')
+    env.downloads.set('img-q', aes128EcbEncrypt(plain, key))
+
+    const parsed = parseInboundMessage(
+      dmMessage({
+        item_list: [
+          {
+            type: 2,
+            image_item: { media: { encrypt_query_param: 'img-q', aes_key: aesKeyForApi(key) } }
+          }
+        ]
+      }),
+      { accountId: ACCOUNT, ownerUserId: OWNER }
+    )
+    assert.equal(parsed.kind, 'message')
+    if (parsed.kind !== 'message') return
+    const image = await env.client.downloadInboundMedia(parsed.event.media[0])
+    assert.deepEqual(image.data, plain)
+    assert.equal(image.fileName, 'image.jpg')
+    assert.equal(image.mime, 'image/jpeg')
+    assert.equal(image.kind, 'image')
+    assert.equal(env.cdn.requests[0].path, '/c2c/download')
+    assert.equal(env.cdn.requests[0].query.encrypted_query_param, 'img-q')
+
+    // image_item.aeskey (hex) wins over media.aes_key.
+    const hexKey = Buffer.from('ffeeddccbbaa99887766554433221100', 'hex')
+    env.downloads.set('img-q2', aes128EcbEncrypt(plain, hexKey))
+    const withHex = await env.client.downloadInboundMedia({
+      itemType: 2,
+      kind: 'image',
+      fileName: 'image.jpg',
+      mime: 'image/jpeg',
+      encryptQueryParam: 'img-q2',
+      aesKeyB64: aesKeyForApi(key),
+      imageAesKeyHex: hexKey.toString('hex')
+    })
+    assert.deepEqual(withHex.data, plain)
+
+    // File item with a base64(hex) aes_key and its own file name / MIME.
+    env.downloads.set('file-q', aes128EcbEncrypt(plain, key))
+    const file = await env.client.downloadInboundMedia({
+      itemType: 4,
+      kind: 'file',
+      fileName: '合同.pdf',
+      mime: 'application/pdf',
+      encryptQueryParam: 'file-q',
+      aesKeyB64: parseAesKey(aesKeyForApi(key)).toString('base64')
+    })
+    assert.deepEqual(file.data, plain)
+    assert.equal(file.fileName, '合同.pdf')
+    assert.equal(file.mime, 'application/pdf')
+
+    // Unencrypted media is returned as-is.
+    const raw = Buffer.from('raw video bytes')
+    env.downloads.set('raw-q', raw)
+    const video = await env.client.downloadInboundMedia({
+      itemType: 5,
+      kind: 'video',
+      fileName: 'video.mp4',
+      mime: 'video/mp4',
+      encryptQueryParam: 'raw-q'
+    })
+    assert.deepEqual(video.data, raw)
+
+    // full_url goes through the media URL validator.
+    env.downloads.set('full-q', raw)
+    const viaFullUrl = await env.client.downloadInboundMedia({
+      itemType: 4,
+      kind: 'file',
+      fileName: 'a.bin',
+      mime: 'application/octet-stream',
+      fullUrl: `${env.cdn.baseUrl}/c2c/download?encrypted_query_param=full-q`
+    })
+    assert.deepEqual(viaFullUrl.data, raw)
+
+    const strict = new WeixinILinkClient({
+      accountId: ACCOUNT,
+      token: 'tok-media',
+      ownerUserId: OWNER,
+      baseUrl: env.api.baseUrl,
+      cdnBaseUrl: `${env.cdn.baseUrl}/c2c`,
+      validateBaseUrl: (value) => value
+    })
+    await assert.rejects(
+      strict.downloadInboundMedia({
+        itemType: 2,
+        kind: 'image',
+        fileName: 'image.jpg',
+        mime: 'image/jpeg',
+        fullUrl: 'http://127.0.0.1:9/c2c/download'
+      }),
+      (error: unknown) => error instanceof MediaError && error.code === 'invalid_media_url'
+    )
+
+    await assert.rejects(
+      env.client.downloadInboundMedia({
+        itemType: 2,
+        kind: 'image',
+        fileName: 'image.jpg',
+        mime: 'image/jpeg'
+      }),
+      (error: unknown) => error instanceof MediaError && error.code === 'media_no_source'
+    )
+    await assert.rejects(
+      env.client.downloadInboundMedia({
+        itemType: 2,
+        kind: 'image',
+        fileName: 'image.jpg',
+        mime: 'image/jpeg',
+        encryptQueryParam: 'missing'
+      }),
+      (error: unknown) => error instanceof MediaError && error.code === 'media_http'
+    )
+    env.downloads.set('big-q', aes128EcbEncrypt(Buffer.alloc(200), key))
+    await assert.rejects(
+      env.client.downloadInboundMedia(
+        {
+          itemType: 2,
+          kind: 'image',
+          fileName: 'image.jpg',
+          mime: 'image/jpeg',
+          encryptQueryParam: 'big-q',
+          aesKeyB64: aesKeyForApi(key)
+        },
+        { maxBytes: 100 }
+      ),
+      (error: unknown) => error instanceof MediaError && error.code === 'media_too_large'
+    )
+
+    env.setDownloadDelayMs(2000)
+    const controller = new AbortController()
+    const pending = env.client.downloadInboundMedia(
+      {
+        itemType: 2,
+        kind: 'image',
+        fileName: 'image.jpg',
+        mime: 'image/jpeg',
+        encryptQueryParam: 'img-q',
+        aesKeyB64: aesKeyForApi(key)
+      },
+      { signal: controller.signal }
+    )
+    await delay(20)
+    const started = Date.now()
+    controller.abort()
+    await assert.rejects(pending, (error: unknown) => error instanceof Error && error.name === 'AbortError')
+    assert.ok(Date.now() - started < 1000)
+  } finally {
+    await env.cleanup()
   }
 })
