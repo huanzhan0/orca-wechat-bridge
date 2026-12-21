@@ -198,6 +198,7 @@ export class FakeOrcaRpc {
     show?: (params: Record<string, unknown>, fake: FakeOrcaRpc) => unknown | Promise<unknown>
     roster?: () => unknown | Promise<unknown>
     historyRead?: (sessionId: string, params: Record<string, unknown>, fake: FakeOrcaRpc) => void
+    history?: (sessionId: string, params: Record<string, unknown>, fake: FakeOrcaRpc) => unknown | Promise<unknown>
   } = {}
 
   historyFor(sessionId: string): FakeHistory {
@@ -402,6 +403,10 @@ export class FakeOrcaRpc {
     }
     if (method === 'agentSession.history') {
       const sessionId = String(params.sessionId ?? '')
+      if (this.hooks.history) {
+        const hooked = await this.hooks.history(sessionId, params, this)
+        if (hooked !== undefined) return hooked as unknown as Record<string, unknown>
+      }
       const state = this.historyFor(sessionId)
       this.hooks.historyRead?.(sessionId, params, this)
       const page = this.buildPage(state)

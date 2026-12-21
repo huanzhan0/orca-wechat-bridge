@@ -1,6 +1,6 @@
 # orca-wechat-bridge v2 设计文档：Orca 原生微信连接器
 
-> 状态：已实现（插件 1.0.1，Implemented in 1.0.0；v1–v4 实施备注及 v1.0.1 小修见 §9；最初为设计 + 可行性调研）
+> 状态：已实现（插件 1.1.0，Implemented in 1.0.0；v1–v4 实施备注及 v1.0.1 / v1.1.0 备注见 §9；最初为设计 + 可行性调研）
 > 日期：2026-12-21
 > 分支：`zrishen/wechat-bridge-v2`（基于 v0.4.0 `992256c`；`main` 上已有 v0.5.0 `9b35504`（移除日志区），实施前先合并 / rebase `main`）
 > 目标版本：插件 v1.0.0（文档中按里程碑 v1 / v2 / v3 / v4 拆分）
@@ -663,6 +663,7 @@ Orca 对同一 chat 的发送是**串行排队**的：`agentSession.send` 带 `d
 | `/clear` | `conversationCommand clear`（见 §5.8）；提示「已清空与桌面共享的 Home Chat 上下文」；有 `working` / `actionablePromptIds` 时拒绝 |
 | `/compact [说明]` | `conversationCommand compact`（带说明前检查 `compactInstructions === true`）；后台执行，完成后回复结果（已压缩 / 无需压缩 / 失败）；有 `working` 时拒绝 |
 | `/stop` | 清空本地待发队列；若当前微信轮次在跑（或排队在 Orca）则 `cancel` / `queuedMessageDelete`（只针对本 worker 的 operation）；否则若 Home Chat 在跑桌面轮次则说明不中断桌面任务 |
+| `/history [N]`、`/hist` | 只读查看当前 Bot 主聊天最近 N 条文字消息（默认 10、范围 1–30，超范围回用法提示）；tail 分页读取 `agentSession.history`，只保留 message 角色 user/assistant 的文本块，`shortened` 用 `agentSession.item` 取全文；去掉 `[微信·主人]` 前缀/提示行/媒体列表，`【你】` / `【Bot】` 标识，单条 >800 字符截断为 `…（已截断）`；Home Chat `working` 时仍可读，全部为空回「还没有可显示的文字聊天记录。」 |
 | `/new`、`/reset` | 回复说明：不再新建会话，请用 `/clear` 或 `/bot` |
 | `/help`、`/start` | 帮助文本（v2 版） |
 | 其它 `/...` | 按普通文本发给 Home Chat（或直接当文本；避免误拦截未知斜杠命令） |
@@ -1000,6 +1001,9 @@ export interface BridgeSnapshotV2 {
 > - 状态栏项 `wechat-status`：文案去掉「桥」——中文 `微信在线` / `微信未登录` / `微信登录中` / `微信登录过期` / `微信重连中`，英文 `WeChat online` / `WeChat not signed in` / `WeChat signing in` / `WeChat sign-in expired` / `WeChat reconnecting`；`statusBarView` 的 `tone` 一律为 `neutral`（不再按状态使用 success / warning / danger，与其它状态栏项一致）；tooltip 前缀改为 `微信 · …` / `WeChat · …`，保留 Bot / 模型详情；面板内 Badge 颜色与状态栏图标不变。`src/i18n.ts`、`src/i18n.test.ts`、`src/worker.test.ts` 已更新。
 > - `maskOwnerId`：含 `@` 的 owner id 保留域名并只显示本地部分末 4 位（`o9cq80xSECRETowner1234@im.wechat` → `…1234@im.wechat`；本地部分 ≤4 位 → `****@im.wechat`）；无 `@` 时维持 `…1234` / `****`。`maskAccountId` 不变。`state.test.ts`、面板 / i18n / worker fixture 更新为 `…1234@im.wechat`，`docs/screenshot.png` 以新演示数据重拍。
 > - 版本：`orca-plugin.json`、`package.json`、`package-lock.json` 升至 `1.0.1`；manifest 描述 / engines / id / 设置项与其余功能不变。README 中状态栏、掩码示例与版本号同步更新。
+>
+> **v1.1.0 备注**
+> - 新增微信命令 `/history [N]`（别名 `/hist`），只读拉取当前 Bot 主聊天最近 N 条文字对话：默认 10、范围 1–30（非法/越界回用法提示）；`direction: 'tail'` 起读并按 `hasOlder` + cursor 翻页，`shortened` 项经 `agentSession.item` 取全文；只保留 `body.kind === 'message'` 的 user/assistant 文本块，跳过 reasoning/tool-call/tool-result/turn；user 消息去掉 `[微信·主人]` 前缀、桥提示行与媒体列表，空消息跳过；输出 `— <标题或主聊天> · 最近 <k> 条 —`，每条 `【你】` / `【<Bot>】`，单条 >800 字符截断为 `…（已截断）`；空记录回「还没有可显示的文字聊天记录。」；Home Chat 为 `working` 时仍可读，且不打开/不持久化 Home Chat。解析 Bot/Home Chat 失败时回与普通消息一致的 `/bot` 提示。`/help`、README 与命令表同步更新。版本升至 `1.1.0`，测试 174 项（含 `/history` 单测与集成测试）。
 
 ### 测试策略
 

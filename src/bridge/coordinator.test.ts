@@ -5,10 +5,18 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import {
   BridgeCoordinator,
+  HISTORY_DEFAULT_COUNT,
+  HISTORY_EMPTY_TEXT,
+  HISTORY_MAX_COUNT,
+  HISTORY_USAGE_TEXT,
+  cleanUserHistoryText,
   composeInboundText,
+  formatHistoryDigest,
   parseBotArgs,
   parseCommand,
-  parseModelArgs
+  parseHistoryCount,
+  parseModelArgs,
+  truncateHistoryMessage
 } from './coordinator'
 import type { BridgeCoordinatorOptions, BridgeLogEntry, BridgeSnapshotV2 } from './coordinator'
 import { WeixinILinkClient } from './ilink'
@@ -482,6 +490,75 @@ async function withHarness(run: (h: Harness) => Promise<void>, options: HarnessO
 
 async function completeLatestTurn(h: Harness, texts: Array<string | { text: string; shortened?: boolean; itemId?: string }> = [], opts: { state?: string; outcome?: string } = {}): Promise<void> {
   h.fake.completeTurn(NATIVE_SID, texts, opts)
+}
+
+// ---------------------------------------------------------------------------
+// /history fixtures
+// ---------------------------------------------------------------------------
+
+function historyMessageItem(
+  itemId: string,
+  sequence: number,
+  role: string,
+  blocks: Array<Record<string, unknown>>,
+  extra: Record<string, unknown> = {}
+): Record<string, unknown> {
+  return {
+    itemId,
+    sequence,
+    body: { kind: 'message', role, blocks },
+    ...extra
+  }
+}
+
+function historyTextItem(
+  itemId: string,
+  sequence: number,
+  role: 'user' | 'assistant',
+  ...texts: string[]
+): Record<string, unknown> {
+  return historyMessageItem(
+    itemId,
+    sequence,
+    role,
+    texts.map((text) => ({ type: 'text', text }))
+  )
+}
+
+function historyOtherItem(itemId: string, sequence: number, kind: string): Record<string, unknown> {
+  return { itemId, sequence, body: { kind, role: 'assistant', blocks: [{ type: 'text', text: `${kind} should be hidden` }] } }
+}
+
+function historyWirePage(
+  sessionId: string,
+  items: Array<Record<string, unknown>>,
+  opts: { hasOlder?: boolean; working?: boolean; oldestSeq?: number } = {}
+): Record<string, unknown> {
+  return {
+    ok: true,
+    page: {
+      actionablePromptIds: [],
+      direction: 'tail',
+      fence: 1,
+      hasNewer: false,
+      hasOlder: opts.hasOlder === true,
+      items,
+      latestTurn: null,
+      queuedMessages: [],
+      removedItemIds: [],
+      sessionId,
+      submissions: [],
+      ...(opts.oldestSeq !== undefined
+        ? {
+            window: {
+              oldest: { epoch: 'epoch-1', sequence: opts.oldestSeq },
+              newest: { epoch: 'epoch-1', sequence: opts.oldestSeq + 100 }
+            }
+          }
+        : {}),
+      working: opts.working === true
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1167,7 +1244,7 @@ test('/new explains shared Home Chat, /help lists commands and /status is masked
     await h.waitForReply('不再新建会话', 1)
     h.pushInbound('/help')
     const help = await h.waitForReply('微信连接器命令')
-    for (const word of ['/bot', '/model', '/effort', '/status', '/clear', '/compact', '/stop']) {
+    for (const word of ['/bot', '/model', '/effort', '/status', '/clear', '/compact', '/stop', '/history']) {
       assert.ok(help.includes(word), `help should mention ${word}`)
     }
     h.pushInbound('/status')
@@ -2381,4 +2458,246 @@ test('importLegacy surfaces an expired legacy token as login expired on the firs
     if (h) await h.close()
     await rm(legacyDir, { recursive: true, force: true })
   }
+})
+
+// ---------------------------------------------------------------------------
+// /history
+// ---------------------------------------------------------------------------
+
+test('/history helpers parse counts, clean WeChat wrappers and format digests', () => {
+  assert.equal(HISTORY_DEFAULT_COUNT, 10)
+  assert.equal(HISTORY_MAX_COUNT, 30)
+  assert.equal(parseHistoryCount(''), 10)
+  assert.equal(parseHistoryCount('   '), 10)
+  assert.equal(parseHistoryCount('1'), 1)
+  assert.equal(parseHistoryCount('30'), 30)
+  assert.equal(parseHistoryCount('0'), null)
+  assert.equal(parseHistoryCount('31'), null)
+  assert.equal(parseHistoryCount('-3'), null)
+  assert.equal(parseHistoryCount('abc'), null)
+  assert.equal(parseHistoryCount('3.5'), null)
+  assert.equal(parseHistoryCount('1 2'), null)
+  assert.equal(parseHistoryCount('999999999999999999999'), null)
+
+  assert.equal(cleanUserHistoryText(composeInboundText(['你好'])), '你好')
+  assert.equal(cleanUserHistoryText(composeInboundText(['第一行\n第二行'])), '第一行\n第二行')
+  assert.equal(
+    cleanUserHistoryText(composeInboundText(['看图'], [{ kind: 'image', mime: 'image/png', path: 'C:\\demo\\a.png' }])),
+    '看图'
+  )
+  assert.equal(cleanUserHistoryText('[微信·主人]\n（来自微信；请直接回复正文）'), '')
+  assert.equal(cleanUserHistoryText('桌面直接输入'), '桌面直接输入')
+
+  assert.equal(truncateHistoryMessage('短消息'), '短消息')
+  const exact = '字'.repeat(800)
+  assert.equal(truncateHistoryMessage(exact), exact)
+  const long = '字'.repeat(801)
+  assert.equal(truncateHistoryMessage(long), `${exact}…（已截断）`)
+  // Unicode code points count as one character each.
+  assert.equal(Array.from(truncateHistoryMessage('😀'.repeat(801))).length, 800 + Array.from('…（已截断）').length)
+
+  const digest = formatHistoryDigest('', '', [
+    { role: 'user', text: '一问' },
+    { role: 'assistant', text: '一答' }
+  ])
+  assert.equal(digest, ['— 主聊天 · 最近 2 条 —', '【你】一问', '【Bot】一答'].join('\n'))
+  assert.equal(
+    formatHistoryDigest('Home', '管家', [{ role: 'assistant', text: '回答' }]),
+    ['— Home · 最近 1 条 —', '【管家】回答'].join('\n')
+  )
+})
+
+test('/history filters non-message items, concatenates text blocks, strips WeChat wrappers, keeps order and stays read-only while working', async () => {
+  await withHarness(async (h) => {
+    const hookCalls: Array<Record<string, unknown>> = []
+    const items = [
+      historyOtherItem('turn-1', 1, 'turn'),
+      historyOtherItem('reason-1', 2, 'reasoning'),
+      historyMessageItem('user-1', 3, 'user', [
+        { type: 'text', text: composeInboundText(['你好']) },
+        { type: 'image', path: 'ignored.png' }
+      ]),
+      historyOtherItem('tool-call-1', 4, 'tool_call'),
+      historyTextItem('assistant-1', 5, 'assistant', '思考工具后', '正式回答'),
+      historyOtherItem('tool-result-1', 6, 'tool_result'),
+      historyTextItem('user-empty', 7, 'user', composeInboundText([])),
+      historyMessageItem('assistant-2', 8, 'assistant', [
+        { type: 'image', path: 'ignored.png' },
+        { type: 'text', text: '看图结果' }
+      ]),
+      historyMessageItem('system-1', 9, 'system', [{ type: 'text', text: '系统消息不应显示' }]),
+      historyTextItem('user-2', 10, 'user', '桌面输入')
+    ]
+    h.fake.hooks.history = (sessionId, params) => {
+      if (sessionId !== NATIVE_SID || params.limit !== 60) return undefined
+      hookCalls.push(params)
+      return historyWirePage(NATIVE_SID, items, { working: true })
+    }
+    const stateBefore = JSON.stringify(await h.store.loadState())
+    h.pushInbound('/history')
+    const reply = await h.waitForReply('— Home · 最近 4 条 —')
+    assert.ok(reply.includes('【你】你好\n【管家】思考工具后\n正式回答'))
+    assert.ok(reply.indexOf('【你】你好') < reply.indexOf('【管家】思考工具后\n正式回答'))
+    assert.ok(reply.includes('【管家】看图结果'))
+    assert.ok(reply.includes('【你】桌面输入'))
+    for (const hidden of ['turn should be hidden', 'reasoning should be hidden', 'tool_call should be hidden', 'tool_result should be hidden', '系统消息不应显示', '来自微信', 'WX_FILE', '随消息发来的微信媒体']) {
+      assert.ok(!reply.includes(hidden), `history reply must not include ${hidden}`)
+    }
+    assert.ok(!reply.includes('【你】\n'), 'empty user messages are skipped')
+    assert.equal(hookCalls.length, 1)
+    assert.deepEqual(hookCalls[0], { sessionId: NATIVE_SID, direction: 'tail', limit: 60 })
+    assert.equal(sendCalls(h).length, 0, '/history must not send to Home Chat')
+    assert.equal(callsOf(h, 'bots.chats.open').length, 0)
+    assert.equal(JSON.stringify(await h.store.loadState()), stateBefore)
+    await h.coordinator.stop()
+  })
+})
+
+test('/history uses default 10, honors N and /hist alias, and rejects out-of-range counts with usage', async () => {
+  await withHarness(async (h) => {
+    const items = Array.from({ length: 35 }, (_, index) =>
+      historyTextItem(`msg-${index + 1}`, index + 1, 'user', `第${index + 1}条`)
+    )
+    h.fake.hooks.history = (sessionId, params) => {
+      if (sessionId !== NATIVE_SID || params.limit !== 60) return undefined
+      return historyWirePage(NATIVE_SID, items)
+    }
+    h.pushInbound('/history')
+    const ten = await h.waitForReply('— Home · 最近 10 条 —')
+    assert.ok(ten.includes('【你】第26条'))
+    assert.ok(ten.includes('【你】第35条'))
+    assert.ok(!ten.includes('【你】第25条'))
+
+    h.pushInbound('/hist 3')
+    const three = await h.waitForReply('— Home · 最近 3 条 —', h.sentTexts().length)
+    assert.ok(three.includes('【你】第33条'))
+    assert.ok(three.includes('【你】第35条'))
+    assert.ok(!three.includes('【你】第32条'))
+
+    h.pushInbound('/history 30')
+    const thirty = await h.waitForReply('— Home · 最近 30 条 —', h.sentTexts().length)
+    assert.ok(thirty.includes('【你】第6条'))
+    assert.ok(thirty.includes('【你】第35条'))
+    assert.ok(!thirty.includes('【你】第5条'))
+
+    for (const command of ['/history 0', '/history 31', '/history abc', '/history 2 3']) {
+      const before = h.sentTexts().length
+      h.pushInbound(command)
+      await h.waitForReply(HISTORY_USAGE_TEXT, before)
+    }
+    assert.equal(sendCalls(h).length, 0)
+    await h.coordinator.stop()
+  })
+})
+
+test('/history pages backwards from the tail and refetches shortened items for full text', async () => {
+  await withHarness(async (h) => {
+    const historyCalls: Array<Record<string, unknown>> = []
+    const itemCalls: Array<Record<string, unknown>> = []
+    h.fake.hooks.history = (sessionId, params) => {
+      if (sessionId !== NATIVE_SID) return undefined
+      historyCalls.push(params)
+      if (params.direction === 'tail') {
+        return historyWirePage(
+          NATIVE_SID,
+          [
+            historyMessageItem('assistant-short', 5, 'assistant', [{ type: 'text', text: '截断…' }], { shortened: true }),
+            historyTextItem('user-new', 6, 'user', '最近')
+          ],
+          { hasOlder: true, oldestSeq: 5 }
+        )
+      }
+      if (params.direction === 'before') {
+        return historyWirePage(NATIVE_SID, [
+          historyTextItem('user-old', 3, 'user', '较早一'),
+          historyTextItem('assistant-old', 4, 'assistant', '较早二')
+        ])
+      }
+      return undefined
+    }
+    h.fake.hooks.getItem = (sessionId, itemId) => {
+      itemCalls.push({ sessionId, itemId })
+      if (itemId !== 'assistant-short') return undefined
+      return {
+        item: historyMessageItem('assistant-short', 5, 'assistant', [{ type: 'text', text: '完整回答（来自 item）' }])
+      }
+    }
+    h.pushInbound('/history 4')
+    const reply = await h.waitForReply('— Home · 最近 4 条 —')
+    assert.ok(reply.includes('【你】较早一'))
+    assert.ok(reply.includes('【管家】较早二'))
+    assert.ok(reply.includes('【管家】完整回答（来自 item）'))
+    assert.ok(reply.includes('【你】最近'))
+    assert.ok(!reply.includes('截断…'))
+    assert.ok(
+      reply.indexOf('【你】较早一') < reply.indexOf('【管家】完整回答（来自 item）') &&
+        reply.indexOf('【管家】完整回答（来自 item）') < reply.indexOf('【你】最近')
+    )
+    assert.equal(historyCalls.length, 2)
+    assert.deepEqual(historyCalls[0], { sessionId: NATIVE_SID, direction: 'tail', limit: 60 })
+    assert.deepEqual(historyCalls[1], {
+      sessionId: NATIVE_SID,
+      direction: 'before',
+      cursor: { epoch: 'epoch-1', sequence: 5 },
+      limit: 60
+    })
+    assert.deepEqual(itemCalls, [{ sessionId: NATIVE_SID, itemId: 'assistant-short' }])
+    await h.coordinator.stop()
+  })
+})
+
+test('/history reports empty history and missing bot readably', async () => {
+  await withHarness(async (h) => {
+    let reads = 0
+    h.fake.hooks.history = (sessionId, params) => {
+      if (sessionId !== NATIVE_SID || params.limit !== 60) return undefined
+      reads += 1
+      return historyWirePage(NATIVE_SID, [historyOtherItem('reason-1', 1, 'reasoning')])
+    }
+    h.pushInbound('/history')
+    await h.waitForReply(HISTORY_EMPTY_TEXT)
+    assert.equal(reads, 1)
+    assert.equal(sendCalls(h).length, 0)
+    await h.coordinator.stop()
+  })
+  await withHarness(
+    async (h) => {
+      let reads = 0
+      h.fake.hooks.history = () => {
+        reads += 1
+        return historyWirePage(NATIVE_SID, [])
+      }
+      h.pushInbound('/history')
+      await h.waitForReply('还没有选择 Bot。请先发送 /bot 选择本机已有 Bot。')
+      assert.equal(reads, 0)
+      await h.coordinator.stop()
+    },
+    { statePatch: { selectedBot: undefined, homeChat: undefined } }
+  )
+})
+
+test('/history truncates long messages and delivers the digest in order across 2000-char chunks', async () => {
+  await withHarness(async (h) => {
+    const items = [1, 2, 3, 4].map((index) =>
+      historyTextItem(`long-${index}`, index, 'assistant', `第${index}条` + '长'.repeat(900) + `尾${index}`)
+    )
+    h.fake.hooks.history = (sessionId, params) => {
+      if (sessionId !== NATIVE_SID || params.limit !== 60) return undefined
+      return historyWirePage(NATIVE_SID, items)
+    }
+    h.pushInbound('/history')
+    await h.waitForReply('第4条')
+    const chunks = h.sentTexts()
+    assert.ok(chunks.length >= 2, `expected multiple chunks, got ${chunks.length}`)
+    for (const chunk of chunks) {
+      assert.ok(chunk.length <= 2000, `chunk too long: ${chunk.length}`)
+      assert.ok(!chunk.includes('尾'), 'truncated tail must not be sent')
+    }
+    const combined = chunks.join('\n')
+    const positions = [1, 2, 3, 4].map((index) => combined.indexOf(`第${index}条`))
+    assert.ok(positions.every((pos) => pos >= 0), 'all messages should appear')
+    assert.ok(positions[0] < positions[1] && positions[1] < positions[2] && positions[2] < positions[3])
+    assert.equal(combined.split('…（已截断）').length - 1, 4, 'each long message is marked truncated')
+    await h.coordinator.stop()
+  })
 })

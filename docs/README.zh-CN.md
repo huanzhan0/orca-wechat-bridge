@@ -22,7 +22,7 @@
 - **断线与异常提示** — 重连中显示失败次数、下次重试时间与原始错误；登录过期提供重新登录入口；Orca 不可达显示「无法连接 Orca（请确认 Orca 正在运行）」；Bot 被删或 Home Chat 缺失/已关闭给出明确指引。
 - **中英双语** — 默认跟随 Orca 界面语言（`language = auto`），也可在设置或面板右上角 `中文` / `EN` 切换里固定为 `zh-CN` / `en`。来自宿主、Orca 或 iLink 的原始错误原样展示；面板自身文案全部有中英两套。
 - **状态栏项** — `wechat-status` 显示 `微信在线` / `微信未登录` / `微信登录中` / `微信登录过期` / `微信重连中`（英文界面为 `WeChat online` / `WeChat not signed in` / `WeChat signing in` / `WeChat sign-in expired` / `WeChat reconnecting`），所有状态都使用宿主的默认中性色；tooltip（`微信 · 在线` / `WeChat · Online` 加上 Bot 与模型详情）不含令牌、完整主人或账号 id。
-- **微信命令** — 在微信里可直接使用 `/bot`、`/model`、`/effort`、`/status`、`/stop`、`/compact`、`/clear`、`/help`（见[微信命令表](#微信命令表)）。
+- **微信命令** — 在微信里可直接使用 `/bot`、`/model`、`/effort`、`/status`、`/stop`、`/compact`、`/clear`、`/history`、`/help`（见[微信命令表](#微信命令表)）。
 - **文件与媒体** — 回复里可用 `[WX_FILE:<绝对路径>]` 附带本地文件或图片；微信发来的图片、文件、视频、语音会下载解密到数据目录，并把本地路径附在 Home Chat 消息末尾（见[文件、媒体与附件](#文件媒体与附件)）。
 - **默认保护隐私** — 凭据只保存在私有数据目录；快照、状态栏 tooltip、日志与面板只看到脱敏 id（`demo…@im.bot`、`…1234@im.wechat`）。
 
@@ -89,6 +89,7 @@ orca plugin open local.wechat-panel --panel wechat-panel
 | `/compact [说明]` | 压缩与桌面共享的 Home Chat 上下文；只有当前 Agent 支持时才传递说明。桥侧最长约 195 s，面板请求会提前返回并通过快照推送结果。 |
 | `/clear` | 清空与桌面共享的 Home Chat 上下文（对桌面同样生效）；Home Chat 忙碌时拒绝。 |
 | `/stop` | 停止当前由微信发起的轮次并清空待发的微信队列；不会取消桌面发起的轮次或桌面排队消息。 |
+| `/history [N]`（或 `/hist`） | 查看当前 Bot 主聊天最近 `N` 条文字对话（默认 `10`，范围 `1`–`30`；超出范围会收到用法提示）。只读，Home Chat 处于 `working` 时仍可读取已完成的消息。只显示 user / assistant 文本消息（跳过思考、工具调用/结果和 turn 标记）；去掉 `[微信·主人]` 前缀与桥附加的说明行，你发的显示为 `【你】`，Bot 回复显示为 `【<Bot>】`；单条超过 800 字会截断并标记 `…（已截断）`。按时间顺序合并后沿用现有的 2000 字分片发送。 |
 | `/new` / `/reset` | **不再新建会话。** 只回复「已与桌面共享 Home Chat，不再新建会话」并提示用 `/clear` 清空上下文或用 `/bot` 切换 Bot。 |
 
 其它文本会以 `[微信·主人] <文本>` 形式送进所选 Bot 的 Home Chat，并附一行提示：Bot 可在回复里写 `[WX_FILE:<绝对路径>]` 来发送本地附件。只接受已绑定主人的私聊；群聊和其它发送者会被忽略。
@@ -101,7 +102,7 @@ orca plugin open local.wechat-panel --panel wechat-panel
 
 ## 权限与隐私
 
-`orca plugin inspect . --json`（版本 1.0.1）：
+`orca plugin inspect . --json`（版本 1.1.0）：
 
 - **执行级别**：`trusted-worker` — 在 Orca 宿主机上的独立 Node.js 进程中运行插件自己的代码，拥有当前用户账户在这台机器上的访问权限。
 - **能力（capabilities）**：`settings:own` — 读取并修改插件自己的设置。
@@ -139,7 +140,7 @@ login-qr.png                       仅在点「在系统查看器中打开二维
 
 ### 割接步骤（旧桥 → 新桥）
 
-1. **准备** — 安装/升级插件（1.0.1），记下如何恢复旧任务。观察期结束前保留旧数据目录与旧计划任务，先不要删除任何东西。
+1. **准备** — 安装/升级插件（1.1.0），记下如何恢复旧任务。观察期结束前保留旧数据目录与旧计划任务，先不要删除任何东西。
 2. **停止旧桥任务**（先不要删除）：
    ```powershell
    schtasks /End /TN "com.orca.bot.im-bridge.weixin"
@@ -191,7 +192,7 @@ login-qr.png                       仅在点「在系统查看器中打开二维
 无构建步骤：Orca 直接加载 `.ts` / `.tsx`；`.orca/` 下的类型由 `orca plugin types .`（或 `dev watch`）生成，不入库。
 
 ```sh
-orca plugin validate .          # 校验 orca-plugin.json（版本 1.0.1，engines.orca >= 1.4.316）
+orca plugin validate .          # 校验 orca-plugin.json（版本 1.1.0，engines.orca >= 1.4.316）
 orca plugin test .              # 在 Node 里跑 src/**/*.test.ts(x)；所有外部服务均为假实现
 orca plugin check .             # 渲染 src/panel.check.ts 的全部场景；应为 0 issue / 0 warning
 orca plugin inspect . --json    # 查看贡献与权限清单
@@ -201,7 +202,7 @@ npm install && npx tsc -p .     # 可选类型检查（需要 node_modules 里�
 
 - **测试绝不访问真实微信 / iLink、真实 Orca runtime 或真实旧桥数据目录。** `src/bridge/test-utils.ts` 的本地回环假 HTTP 服务冒充 iLink，内存假 RPC 冒充 Orca；旧版导入测试在系统临时目录里构造演示假数据的临时目录。worker 的真实 coordinator 冒烟测试传入一个不存在的 `legacyDir`，连本机旧桥目录都不会探测。
 - `src/panel.check.ts` 渲染 7 个场景：`logged-out`、`logged-out-legacy`（旧版导入入口）、`qr-wait`、`online-idle`、`desktop-busy`、`expired`（英文）、`runtime-unreachable`。
-- 1.0.1 测试规模：**12 个测试文件、168 个测试**（`orca plugin test .`），覆盖桥模块、媒体/附件、QR 编码器与 PNG 写入器、旧版导入器、worker 生命周期/推送/状态栏、面板与 i18n。
+- 1.1.0 测试规模：**12 个测试文件、174 个测试**（`orca plugin test .`），覆盖桥模块、媒体/附件、QR 编码器与 PNG 写入器、旧版导入器、`/history`、worker 生命周期/推送/状态栏、面板与 i18n。
 
 ### 源码目录
 

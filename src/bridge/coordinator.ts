@@ -186,7 +186,9 @@ export const NATIVE_COMMANDS: ReadonlySet<string> = new Set([
   'reset',
   'stop',
   'clear',
-  'compact'
+  'compact',
+  'history',
+  'hist'
 ])
 
 export interface ParsedCommand {
@@ -255,12 +257,76 @@ export const HELP_TEXT = [
   '/clear — 清空与桌面共享的 Home Chat 上下文',
   '/compact [说明] — 压缩与桌面共享的 Home Chat 上下文',
   '/stop — 停止本轮微信任务（不影响桌面发起的轮次）并清空待发队列',
+  '/history [N] — 查看当前 Bot 主聊天最近 N 条文字对话（默认 10，范围 1–30；别名 /hist）',
   '/help — 显示本帮助',
   '说明：微信消息进入所选 Bot 的 Home Chat，与桌面共享上下文。'
 ].join('\n')
 
 export const NEW_SESSION_TEXT =
   '已与桌面共享 Home Chat，不再新建会话。要清空上下文请发送 /clear；要切换 Bot 请发送 /bot。'
+
+export const HISTORY_DEFAULT_COUNT = 10
+export const HISTORY_MAX_COUNT = 30
+export const HISTORY_MESSAGE_MAX_CHARS = 800
+export const HISTORY_USAGE_TEXT = `用法：/history [N]，N 为 1–${HISTORY_MAX_COUNT} 的整数（默认 ${HISTORY_DEFAULT_COUNT}）。`
+export const HISTORY_EMPTY_TEXT = '还没有可显示的文字聊天记录。'
+
+const WECHAT_USER_PREFIX = '[微信·主人]'
+const WECHAT_MEDIA_HEADER = '【随消息发来的微信媒体】'
+const WECHAT_HINT_PREFIX = '（来自微信；'
+
+/** Parse the optional `/history [N]` argument; returns null for invalid or out-of-range input. */
+export function parseHistoryCount(args: string): number | null {
+  const trimmed = (args ?? '').trim()
+  if (!trimmed) return HISTORY_DEFAULT_COUNT
+  if (!/^\d+$/.test(trimmed)) return null
+  const value = Number(trimmed)
+  if (!Number.isInteger(value) || value < 1 || value > HISTORY_MAX_COUNT) return null
+  return value
+}
+
+/**
+ * Show WeChat-originated user messages from the Home Chat without the bridge's own wrappers:
+ * the `[微信·主人]` prefix, the appended hint line and the inbound media list.
+ */
+export function cleanUserHistoryText(raw: string): string {
+  const normalized = (raw ?? '').replace(/\r\n?/g, '\n').trim()
+  if (!normalized.startsWith(WECHAT_USER_PREFIX)) return normalized
+  let rest = normalized.slice(WECHAT_USER_PREFIX.length)
+  if (rest.startsWith(' ') || rest.startsWith('\t')) rest = rest.slice(1)
+  const lines: string[] = []
+  for (const line of rest.split('\n')) {
+    const trimmed = line.trim()
+    if (trimmed === WECHAT_MEDIA_HEADER) break
+    if (trimmed.startsWith(WECHAT_HINT_PREFIX)) continue
+    lines.push(line)
+  }
+  return lines.join('\n').trim()
+}
+
+/** Truncate one history message to ~800 characters (Unicode code points) with a marker. */
+export function truncateHistoryMessage(text: string, maxChars: number = HISTORY_MESSAGE_MAX_CHARS): string {
+  const chars = Array.from(text)
+  if (chars.length <= maxChars) return text
+  return `${chars.slice(0, maxChars).join('')}…（已截断）`
+}
+
+export interface HistoryEntry {
+  role: 'user' | 'assistant'
+  text: string
+}
+
+/** Format the digest sent back to WeChat: one header and one `【你】`/`【Bot】` line per entry. */
+export function formatHistoryDigest(title: string, botName: string, entries: HistoryEntry[]): string {
+  const heading = (title ?? '').trim() || '主聊天'
+  const displayBot = (botName ?? '').trim() || 'Bot'
+  const lines = [`— ${heading} · 最近 ${entries.length} 条 —`]
+  for (const entry of entries) {
+    const prefix = entry.role === 'user' ? '【你】' : `【${displayBot}】`
+    lines.push(`${prefix}${truncateHistoryMessage(entry.text)}`)
+  }
+  return lines.join('\n')
+}
 
 function formatBridgeError(error: unknown): string {
   if (error instanceof BridgeUserError) return error.message
@@ -1573,6 +1639,7 @@ export class BridgeCoordinator {
       else if (name === 'clear') await this.handleClearCommand(command.args)
       else if (name === 'compact') await this.handleCompactCommand(command.args)
       else if (name === 'stop') await this.sendReply('请单独发送 /stop（不带参数）。')
+      else if (name === 'history' || name === 'hist') await this.handleHistoryCommand(command.args)
     } catch (error) {
       if (error instanceof BridgeUserError) {
         await this.sendReply(error.message)
@@ -1946,6 +2013,138 @@ export class BridgeCoordinator {
     const instructions = args.trim()
     const result = await this.compactContext(instructions || undefined)
     await this.sendReply(result.message)
+  }
+
+  /**
+   * Resolve the selected Bot's Home Chat without opening a closed chat or persisting state, so
+   * `/history` stays read-only even while the Home Chat is working.
+   */
+  private async resolveHistoryContext(): Promise<SessionContext> {
+    const selected = this.state.selectedBot
+    if (!selected) throw new BridgeUserError('no_bot', '还没有选择 Bot。请先发送 /bot 选择本机已有 Bot。')
+    const bots = await this.loadLocalBotsOrThrow()
+    const bot = bots.find((candidate) => candidate.id === selected.id)
+    if (!bot) throw new BridgeUserError('bot_missing', '所选 Bot 不在本机或已被移除，请发送 /bot 重新选择（不会自动切换）。')
+    this.selectedBotAgent = bot.agent
+    let resolved: ResolvedHome
+    try {
+      resolved = await this.resolveHomeChat(bot, { reopen: false, persist: false })
+    } catch (error) {
+      if (error instanceof BridgeUserError) throw error
+      throw new BridgeUserError('home_chat', `无法解析 Home Chat：${formatRuntimeError(error)}`)
+    }
+    let nativeSid = resolved.nativeSid
+    if (!nativeSid) {
+      try {
+        nativeSid = (await this.runtime.resolveNativeSessionId(resolved.chat.id)).nativeSid
+      } catch {
+        nativeSid = resolved.chat.id
+      }
+    }
+    return {
+      bot,
+      chat: resolved.chat,
+      nativeSid,
+      title: (resolved.chat.title ?? '').trim() || '主聊天',
+      chatIdShort: shortId(resolved.chat.id)
+    }
+  }
+
+  /**
+   * Read the Home Chat journal from the tail, paging backwards until `want` text messages are
+   * collected. Only `message` items with role user/assistant text blocks are kept; shortened
+   * items are refetched with `agentSession.item`. Returns entries in chronological order.
+   */
+  private async collectHistoryEntries(sessionId: string, want: number): Promise<HistoryEntry[]> {
+    const seen = new Set<string>()
+    const rows: Array<{ entry: HistoryEntry; sequence?: number; pageIndex: number; indexInPage: number }> = []
+    const maxPages = Math.max(1, this.maxHistoryPages)
+    let page = await this.runtime.getHistory(sessionId, { direction: 'tail', limit: 60 })
+    for (let pageIndex = 0; pageIndex < maxPages; pageIndex += 1) {
+      for (let indexInPage = 0; indexInPage < page.items.length; indexInPage += 1) {
+        const item = page.items[indexInPage]
+        if (seen.has(item.itemId)) continue
+        seen.add(item.itemId)
+        let body = item.body ?? {}
+        if (body.kind !== 'message' || (body.role !== 'user' && body.role !== 'assistant')) continue
+        if (item.shortened) {
+          try {
+            const full = await this.runtime.getItem(sessionId, item.itemId)
+            if (
+              full?.body &&
+              full.body.kind === 'message' &&
+              (full.body.role === 'user' || full.body.role === 'assistant')
+            ) {
+              body = full.body
+            }
+          } catch (error) {
+            this.log('warn', `shortened history item fetch failed: ${formatRuntimeError(error)}`)
+          }
+        }
+        const role: 'user' | 'assistant' = body.role === 'user' ? 'user' : 'assistant'
+        const rawText = extractMessageText(body)
+        const text = role === 'user' ? cleanUserHistoryText(rawText) : rawText.trim()
+        if (!text) continue
+        rows.push({
+          entry: { role, text },
+          sequence: typeof item.sequence === 'number' ? item.sequence : undefined,
+          pageIndex,
+          indexInPage
+        })
+      }
+      if (rows.length >= want) break
+      if (!page.hasOlder) break
+      const cursor = page.window?.oldest ?? page.window?.nextCursor
+      if (!cursor) break
+      let older: HistoryPage
+      try {
+        older = await this.runtime.getHistory(sessionId, { direction: 'before', cursor, limit: 60 })
+      } catch (error) {
+        this.log('warn', `older history page fetch failed: ${formatRuntimeError(error)}`)
+        break
+      }
+      page = older
+    }
+    const allSequenced = rows.every((row) => row.sequence !== undefined)
+    if (allSequenced) rows.sort((a, b) => (a.sequence as number) - (b.sequence as number))
+    else rows.sort((a, b) => b.pageIndex - a.pageIndex || a.indexInPage - b.indexInPage)
+    return rows.slice(-want).map((row) => row.entry)
+  }
+
+  private async handleHistoryCommand(args: string): Promise<void> {
+    if (this.loginState !== 'logged_in' || !this.ilink.configuredToken || !this.state.ownerUserId) {
+      await this.sendReply('微信尚未登录，请重新登录后再试。')
+      return
+    }
+    const count = parseHistoryCount(args)
+    if (count === null) {
+      await this.sendReply(HISTORY_USAGE_TEXT)
+      return
+    }
+    let ctx: SessionContext
+    try {
+      ctx = await this.resolveHistoryContext()
+    } catch (error) {
+      if (error instanceof BridgeUserError) await this.sendReply(error.message)
+      else await this.sendReply(`无法解析主聊天：${formatRuntimeError(error)}`)
+      return
+    }
+    let entries: HistoryEntry[]
+    try {
+      entries = await this.collectHistoryEntries(ctx.nativeSid, count)
+    } catch (error) {
+      if (isSessionNotFoundError(error)) {
+        await this.sendReply('无法读取主聊天记录，请在 Orca 中打开该 Bot 的 Home Chat 后重试。')
+      } else {
+        await this.sendReply(`读取主聊天记录失败：${formatRuntimeError(error)}`)
+      }
+      return
+    }
+    if (entries.length === 0) {
+      await this.sendReply(HISTORY_EMPTY_TEXT)
+      return
+    }
+    await this.sendReply(formatHistoryDigest(ctx.title, ctx.bot.name, entries))
   }
 
   private async assertHomeIdle(sessionId: string, busyMessage: string): Promise<HistoryPage> {
