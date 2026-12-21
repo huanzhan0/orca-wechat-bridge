@@ -28,7 +28,7 @@ const loggedInBase: Partial<BridgeSnapshotV2> = {
   login: {
     state: 'logged_in',
     accountMasked: 'demo…@im.bot',
-    ownerMasked: '…1234',
+    ownerMasked: '…1234@im.wechat',
     loggedInAt: '2026-01-02T03:04:05.000Z'
   },
   connection: { state: 'online', failures: 0 },

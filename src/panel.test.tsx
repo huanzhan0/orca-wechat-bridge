@@ -31,7 +31,7 @@ function loggedInSnapshot(overrides: Partial<BridgeSnapshot> = {}): BridgeSnapsh
     login: {
       state: 'logged_in',
       accountMasked: 'demo…@im.bot',
-      ownerMasked: '…1234',
+      ownerMasked: '…1234@im.wechat',
       loggedInAt: '2026-01-02T03:04:05.000Z'
     },
     connection: { state: 'online', failures: 0 },
@@ -229,7 +229,7 @@ test('logged out with legacy data: import button, running warning, request, resu
     login: {
       state: 'logged_in',
       accountMasked: 'demo…@im.bot',
-      ownerMasked: '…1234',
+      ownerMasked: '…1234@im.wechat',
       loggedInAt: '2026-01-02T03:04:05.000Z',
       legacyImportAvailable: true
     }
@@ -430,7 +430,7 @@ test('logged in: account is masked, Bot/Home Chat/model/activity render, context
   assert.ok(view.find({ text: '账号' }))
   assert.ok(view.find({ text: 'demo…@im.bot' }))
   assert.ok(view.find({ text: '主人' }))
-  assert.ok(view.find({ text: '…1234' }))
+  assert.ok(view.find({ text: '…1234@im.wechat' }))
   assert.ok(view.find({ text: '登录时间' }))
   assert.ok(view.find({ text: /2026-01-02 \d\d:\d\d/ }))
 

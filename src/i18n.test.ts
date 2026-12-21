@@ -34,7 +34,7 @@ const loggedIn = (overrides: Partial<BridgeSnapshotV2> = {}): BridgeSnapshot =>
     login: {
       state: 'logged_in',
       accountMasked: 'demo…@im.bot',
-      ownerMasked: '…1234',
+      ownerMasked: '…1234@im.wechat',
       loggedInAt: '2026-01-02T03:04:05.000Z'
     },
     connection: { state: 'online', failures: 0 },
@@ -150,38 +150,78 @@ test('activity, Home Chat and bot labels localize and prioritize correctly', () 
   assert.equal(botOptionLabel('en', { name: 'Butler', agent: 'claude', paused: true }), 'Butler · claude (paused)')
 })
 
-test('status bar shows localized online / signed out / expired / reconnecting states', () => {
+test('status bar shows neutral, bridge-free localized online / signed out / signing in / expired / reconnecting states', () => {
   const online = statusBarView('zh-CN', loggedIn())
-  assert.equal(online.text, '微信桥 · 在线')
-  assert.equal(online.tone, 'success')
+  assert.equal(online.text, '微信在线')
+  assert.equal(online.tone, 'neutral')
+  assert.match(online.tooltip, /^微信 · 在线 · /)
   assert.match(online.tooltip, /管家（claude）/)
   assert.match(online.tooltip, /Model A（high）/)
   assert.ok(!/demo…@im\.bot|1234/.test(online.tooltip))
+  assert.ok(!online.text.includes('桥') && !online.tooltip.includes('桥'))
+  assert.ok(!online.tooltip.includes('连接器'))
 
   const onlineEn = statusBarView('en', loggedIn())
-  assert.equal(onlineEn.text, 'WeChat Bridge · Online')
-  assert.equal(onlineEn.tone, 'success')
+  assert.equal(onlineEn.text, 'WeChat online')
+  assert.equal(onlineEn.tone, 'neutral')
+  assert.match(onlineEn.tooltip, /^WeChat · Online · /)
   assert.match(onlineEn.tooltip, /Butler|管家/)
   assert.match(onlineEn.tooltip, /Model A \(high\)/)
+  assert.ok(!onlineEn.text.includes('Bridge'))
 
   const out = statusBarView('zh-CN', snap())
-  assert.equal(out.text, '微信桥 · 未登录')
+  assert.equal(out.text, '微信未登录')
   assert.equal(out.tone, 'neutral')
+  assert.match(out.tooltip, /^微信 · 未登录。/)
   const outEn = statusBarView('en', snap())
-  assert.equal(outEn.text, 'WeChat Bridge · Not signed in')
+  assert.equal(outEn.text, 'WeChat not signed in')
+  assert.equal(outEn.tone, 'neutral')
+  assert.match(outEn.tooltip, /^WeChat · Not signed in\./)
+
+  const qrWait = snap({ login: { state: 'qr_wait' } })
+  const signingIn = statusBarView('zh-CN', qrWait)
+  assert.equal(signingIn.text, '微信登录中')
+  assert.equal(signingIn.tone, 'neutral')
+  assert.match(signingIn.tooltip, /^微信 · 正在登录微信。/)
+  const signingInEn = statusBarView('en', qrWait)
+  assert.equal(signingInEn.text, 'WeChat signing in')
+  assert.equal(signingInEn.tone, 'neutral')
+  assert.match(signingInEn.tooltip, /^WeChat · Signing in with WeChat\./)
+
+  const loginError = snap({ login: { state: 'error', error: 'get_bot_qrcode failed: timed out' } })
+  const loginErrorZh = statusBarView('zh-CN', loginError)
+  assert.equal(loginErrorZh.text, '微信未登录')
+  assert.equal(loginErrorZh.tone, 'neutral')
+  assert.match(loginErrorZh.tooltip, /^微信 · 登录失败：get_bot_qrcode failed: timed out$/)
+  const loginErrorEn = statusBarView('en', loginError)
+  assert.equal(loginErrorEn.tone, 'neutral')
+  assert.match(loginErrorEn.tooltip, /^WeChat · Sign-in failed: get_bot_qrcode failed: timed out$/)
 
   const expired = statusBarView('zh-CN', snap({ login: { state: 'expired' } }))
-  assert.equal(expired.text, '微信桥 · 登录过期')
-  assert.equal(expired.tone, 'danger')
+  assert.equal(expired.text, '微信登录过期')
+  assert.equal(expired.tone, 'neutral')
+  assert.match(expired.tooltip, /^微信 · 登录已过期/)
+  const expiredEn = statusBarView('en', snap({ login: { state: 'expired' } }))
+  assert.equal(expiredEn.text, 'WeChat sign-in expired')
+  assert.equal(expiredEn.tone, 'neutral')
+  assert.match(expiredEn.tooltip, /^WeChat · Sign-in expired/)
 
   const reconnect = statusBarView(
     'zh-CN',
     loggedIn({ connection: { state: 'backoff', failures: 2, nextRetryAt: NOW + 30_000 } })
   )
-  assert.equal(reconnect.text, '微信桥 · 重连中')
-  assert.equal(reconnect.tone, 'warning')
-  assert.match(reconnect.tooltip, /正在重新连接微信/)
+  assert.equal(reconnect.text, '微信重连中')
+  assert.equal(reconnect.tone, 'neutral')
+  assert.match(reconnect.tooltip, /^微信 · 正在重新连接微信 · /)
   assert.match(reconnect.tooltip, /Model A/)
+  const reconnectEn = statusBarView(
+    'en',
+    loggedIn({ connection: { state: 'backoff', failures: 2, nextRetryAt: NOW + 30_000 } })
+  )
+  assert.equal(reconnectEn.text, 'WeChat reconnecting')
+  assert.equal(reconnectEn.tone, 'neutral')
+  assert.match(reconnectEn.tooltip, /^WeChat · Reconnecting to WeChat · /)
+  assert.match(reconnectEn.tooltip, /Model A/)
 })
 
 test('action results localize every kind and keep raw errors as-is', () => {

@@ -39,6 +39,16 @@ test('masking helpers never reveal full owner or account ids', () => {
   assert.equal(maskOwnerId(''), undefined)
   assert.equal(maskOwnerId(undefined), undefined)
 
+  // Owner ids with a domain keep the domain and only the local part's last 4 characters.
+  const domainOwner = 'o9cq80xSECRETowner1234@im.wechat'
+  assert.equal(maskOwnerId(domainOwner), '…1234@im.wechat')
+  assert.ok(!maskOwnerId(domainOwner)?.includes('SECRET'))
+  assert.equal(maskOwnerId('abcd@im.wechat'), '****@im.wechat')
+  assert.equal(maskOwnerId('abcde@im.wechat'), '…bcde@im.wechat')
+  assert.equal(maskOwnerId('@im.wechat'), '****@im.wechat')
+  assert.equal(maskOwnerId('  owner1234@im.wechat  '), '…1234@im.wechat')
+  assert.equal(maskOwnerId('owner1234@'), '…1234@')
+
   const account = 'abcdef0123456789@im.bot'
   const masked = maskAccountId(account)
   assert.equal(masked, 'abcd…@im.bot')

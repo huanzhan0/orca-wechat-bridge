@@ -93,10 +93,21 @@ export function defaultDataDir(
 // Masking helpers (snapshot / diagnostics only; never used for wire data)
 // ---------------------------------------------------------------------------
 
-/** Keep only the last 4 characters of the owner id (design: `…xxxx`). */
+/**
+ * Mask an owner id while keeping a readable hint of its domain. For ids with `@` (such as
+ * `xxxx@im.wechat`) keep the last 4 characters of the local part plus the domain
+ * (`…1234@im.wechat`, or `****@im.wechat` when the local part is 4 characters or shorter). For
+ * bare ids fall back to the last 4 characters (`…1234`, or `****` when 4 characters or shorter).
+ */
 export function maskOwnerId(value: string | undefined | null): string | undefined {
   const raw = (value ?? '').trim()
   if (!raw) return undefined
+  const at = raw.indexOf('@')
+  if (at >= 0) {
+    const local = raw.slice(0, at)
+    const domain = raw.slice(at)
+    return local.length <= 4 ? `****${domain}` : `…${local.slice(-4)}${domain}`
+  }
   if (raw.length <= 4) return '****'
   return `…${raw.slice(-4)}`
 }

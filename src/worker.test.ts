@@ -51,7 +51,7 @@ function loggedInSnapshot(overrides: Partial<BridgeSnapshotV2> = {}): BridgeSnap
     login: {
       state: 'logged_in',
       accountMasked: 'demo…@im.bot',
-      ownerMasked: '…1234',
+      ownerMasked: '…1234@im.wechat',
       loggedInAt: '2026-01-02T03:04:05.000Z'
     },
     connection: { state: 'online', failures: 0 },
@@ -598,7 +598,7 @@ test('snapshot pushes are throttled, de-duplicated and only sent on change', asy
   await worker.deactivate()
 })
 
-test('status bar text and tone follow the language setting, panel uiLang and connection state', async () => {
+test('status bar text and neutral tone follow the language setting, panel uiLang and connection state', async () => {
   const fake = createFakeBridge({ initial: loggedInSnapshot() })
   const host = mockHost({ settings: { language: 'zh-CN', dataDir: DATA_DIR } })
   const worker = await mountInstance(
@@ -608,34 +608,36 @@ test('status bar text and tone follow the language setting, panel uiLang and con
   await waitFor(() => statusBarCalls(host).length >= 1, { label: 'status bar update' })
   let bar = statusBarCalls(host)
   assert.equal(bar[bar.length - 1].id, 'wechat-status')
-  assert.equal(bar[bar.length - 1].text, '微信桥 · 在线')
-  assert.equal(bar[bar.length - 1].tone, 'success')
+  assert.equal(bar[bar.length - 1].text, '微信在线')
+  assert.equal(bar[bar.length - 1].tone, 'neutral')
+  assert.match(String(bar[bar.length - 1].tooltip), /^微信 · 在线 · /)
   assert.match(String(bar[bar.length - 1].tooltip), /管家（claude）/)
   assert.match(String(bar[bar.length - 1].tooltip), /Claude Sonnet（high）/)
-  assert.ok(!/demo…@im\.bot|…1234/.test(String(bar[bar.length - 1].tooltip)))
+  assert.ok(!/demo…@im\.bot|…1234@im\.wechat/.test(String(bar[bar.length - 1].tooltip)))
+  assert.ok(!String(bar[bar.length - 1].text).includes('桥'))
 
   fake.emit(
     loggedInSnapshot({ connection: { state: 'backoff', failures: 2, nextRetryAt: Date.now() + 30_000 } })
   )
-  await waitFor(() => statusBarCalls(host).some((call) => call.text === '微信桥 · 重连中'), {
+  await waitFor(() => statusBarCalls(host).some((call) => call.text === '微信重连中'), {
     label: 'reconnecting status bar'
   })
   bar = statusBarCalls(host)
   const reconnecting = bar[bar.length - 1]
-  assert.equal(reconnecting.tone, 'warning')
-  assert.match(String(reconnecting.tooltip), /正在重新连接微信/)
+  assert.equal(reconnecting.tone, 'neutral')
+  assert.match(String(reconnecting.tooltip), /^微信 · 正在重新连接微信 · /)
   assert.match(String(reconnecting.tooltip), /Claude Sonnet/)
 
   fake.emit(
     baseSnapshot({ login: { state: 'expired' }, connection: { state: 'expired', failures: 0 } })
   )
-  await waitFor(() => statusBarCalls(host).some((call) => call.text === '微信桥 · 登录过期'), {
+  await waitFor(() => statusBarCalls(host).some((call) => call.text === '微信登录过期'), {
     label: 'expired status bar'
   })
-  assert.equal(statusBarCalls(host).slice(-1)[0].tone, 'danger')
+  assert.equal(statusBarCalls(host).slice(-1)[0].tone, 'neutral')
 
   fake.emit(baseSnapshot())
-  await waitFor(() => statusBarCalls(host).some((call) => call.text === '微信桥 · 未登录'), {
+  await waitFor(() => statusBarCalls(host).some((call) => call.text === '微信未登录'), {
     label: 'logged out status bar'
   })
   assert.equal(statusBarCalls(host).slice(-1)[0].tone, 'neutral')
@@ -650,14 +652,16 @@ test('status bar text and tone follow the language setting, panel uiLang and con
   )
   await waitFor(() => statusBarCalls(autoHost).length >= 1, { label: 'auto status bar' })
   let autoBar = statusBarCalls(autoHost)
-  assert.equal(autoBar[autoBar.length - 1].text, 'WeChat Bridge · Online')
-  assert.equal(autoBar[autoBar.length - 1].tone, 'success')
+  assert.equal(autoBar[autoBar.length - 1].text, 'WeChat online')
+  assert.equal(autoBar[autoBar.length - 1].tone, 'neutral')
+  assert.match(String(autoBar[autoBar.length - 1].tooltip), /^WeChat · Online · /)
 
   await autoWorker.request('wechat.refresh', { uiLang: 'zh-CN' })
-  await waitFor(() => statusBarCalls(autoHost).some((call) => call.text === '微信桥 · 在线'), {
+  await waitFor(() => statusBarCalls(autoHost).some((call) => call.text === '微信在线'), {
     label: 'zh status bar after uiLang'
   })
   autoBar = statusBarCalls(autoHost)
+  assert.equal(autoBar[autoBar.length - 1].tone, 'neutral')
   assert.match(String(autoBar[autoBar.length - 1].tooltip), /模型：Claude Sonnet/)
   await autoWorker.deactivate()
 })
@@ -787,12 +791,13 @@ test('real coordinator: logged-in activate starts polling and snapshots/status b
     assert.ok(!serialized.includes(ACCOUNT))
     assert.ok(!serialized.includes(HOME_CHAT_ID))
 
-    await waitFor(() => statusBarCalls(host).some((call) => call.text === '微信桥 · 在线'), {
+    await waitFor(() => statusBarCalls(host).some((call) => call.text === '微信在线'), {
       label: 'online status bar',
       timeoutMs: 5000
     })
     const bar = statusBarCalls(host).slice(-1)[0]
-    assert.equal(bar.tone, 'success')
+    assert.equal(bar.tone, 'neutral')
+    assert.match(String(bar.tooltip), /^微信 · 在线 · /)
     assert.match(String(bar.tooltip), /管家（claude）/)
     assert.match(String(bar.tooltip), /Model A（high）/)
     assert.ok(!JSON.stringify(bar).includes(TOKEN))
@@ -846,8 +851,9 @@ test('real coordinator: logged-out activate stays idle without polling or creati
     await delay(150)
     assert.equal(getUpdatesCount, 0)
     const bar = statusBarCalls(host).slice(-1)[0]
-    assert.equal(bar.text, '微信桥 · 未登录')
+    assert.equal(bar.text, '微信未登录')
     assert.equal(bar.tone, 'neutral')
+    assert.match(String(bar.tooltip), /^微信 · 未登录。/)
     const serialized = JSON.stringify({ posts: worker.posts, state })
     assert.ok(!serialized.includes(TOKEN))
     await worker.deactivate()

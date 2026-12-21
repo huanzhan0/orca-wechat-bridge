@@ -1,6 +1,6 @@
 # orca-wechat-bridge v2 设计文档：Orca 原生微信连接器
 
-> 状态：已实现（插件 1.0.0，Implemented in 1.0.0；v1–v4 实施备注见 §9；最初为设计 + 可行性调研）
+> 状态：已实现（插件 1.0.1，Implemented in 1.0.0；v1–v4 实施备注及 v1.0.1 小修见 §9；最初为设计 + 可行性调研）
 > 日期：2026-12-21
 > 分支：`zrishen/wechat-bridge-v2`（基于 v0.4.0 `992256c`；`main` 上已有 v0.5.0 `9b35504`（移除日志区），实施前先合并 / rebase `main`）
 > 目标版本：插件 v1.0.0（文档中按里程碑 v1 / v2 / v3 / v4 拆分）
@@ -995,6 +995,11 @@ export interface BridgeSnapshotV2 {
 >   6. 版本 / 描述 / engines / README 已按 v4 更新；未执行真实发布（push、tarball、catalog 条目）与真机迁移验收。
 >
 > **v4 之后的真机待办（受本次约束未执行）**：真实旧登录态导入/过期验证、真机扫码与 `/help` 等命令、文本/文件双向、模型切换与 `/compact` `/clear` 写操作验收、割接与回滚演练、在目标系统（Windows 实机；如需要再验证 macOS/Linux 查看器）上的完整验收，以及 push / tag / 发布。
+>
+> **v1.0.1 小修备注**
+> - 状态栏项 `wechat-status`：文案去掉「桥」——中文 `微信在线` / `微信未登录` / `微信登录中` / `微信登录过期` / `微信重连中`，英文 `WeChat online` / `WeChat not signed in` / `WeChat signing in` / `WeChat sign-in expired` / `WeChat reconnecting`；`statusBarView` 的 `tone` 一律为 `neutral`（不再按状态使用 success / warning / danger，与其它状态栏项一致）；tooltip 前缀改为 `微信 · …` / `WeChat · …`，保留 Bot / 模型详情；面板内 Badge 颜色与状态栏图标不变。`src/i18n.ts`、`src/i18n.test.ts`、`src/worker.test.ts` 已更新。
+> - `maskOwnerId`：含 `@` 的 owner id 保留域名并只显示本地部分末 4 位（`o9cq80xSECRETowner1234@im.wechat` → `…1234@im.wechat`；本地部分 ≤4 位 → `****@im.wechat`）；无 `@` 时维持 `…1234` / `****`。`maskAccountId` 不变。`state.test.ts`、面板 / i18n / worker fixture 更新为 `…1234@im.wechat`，`docs/screenshot.png` 以新演示数据重拍。
+> - 版本：`orca-plugin.json`、`package.json`、`package-lock.json` 升至 `1.0.1`；manifest 描述 / engines / id / 设置项与其余功能不变。README 中状态栏、掩码示例与版本号同步更新。
 
 ### 测试策略
 

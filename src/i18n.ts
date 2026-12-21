@@ -165,6 +165,7 @@ export interface UiStrings {
 
   statusOnline: string
   statusLoggedOut: string
+  statusSigningIn: string
   statusExpired: string
   statusReconnecting: string
   statusNotSignedInTooltip: string
@@ -303,15 +304,16 @@ const ZH: UiStrings = {
   clearConfirmButton: '确认清空',
   clearWarning: '会清空与桌面共享的 Home Chat 上下文。',
 
-  statusOnline: '在线',
-  statusLoggedOut: '未登录',
-  statusExpired: '登录过期',
-  statusReconnecting: '重连中',
-  statusNotSignedInTooltip: '微信连接器 · 未登录。打开面板扫码登录微信。',
-  statusSigningInTooltip: '微信连接器 · 正在登录微信。',
-  statusLoginErrorPrefix: '微信连接器 · 登录失败：',
-  statusOnlineTooltip: '微信连接器 · 在线',
-  statusReconnectingTooltip: '微信连接器 · 正在重新连接微信',
+  statusOnline: '微信在线',
+  statusLoggedOut: '微信未登录',
+  statusSigningIn: '微信登录中',
+  statusExpired: '微信登录过期',
+  statusReconnecting: '微信重连中',
+  statusNotSignedInTooltip: '微信 · 未登录。打开面板扫码登录微信。',
+  statusSigningInTooltip: '微信 · 正在登录微信。',
+  statusLoginErrorPrefix: '微信 · 登录失败：',
+  statusOnlineTooltip: '微信 · 在线',
+  statusReconnectingTooltip: '微信 · 正在重新连接微信',
   statusBotLabel: 'Bot',
   statusModelLabel: '模型',
   statusNoBot: '尚未选择 Bot'
@@ -443,15 +445,16 @@ const EN: UiStrings = {
   clearConfirmButton: 'Confirm clear',
   clearWarning: 'This clears the Home Chat context shared with the desktop.',
 
-  statusOnline: 'Online',
-  statusLoggedOut: 'Not signed in',
-  statusExpired: 'Login expired',
-  statusReconnecting: 'Reconnecting',
-  statusNotSignedInTooltip: 'WeChat Bridge · Not signed in. Open the panel to sign in with WeChat.',
-  statusSigningInTooltip: 'WeChat Bridge · Signing in with WeChat.',
-  statusLoginErrorPrefix: 'WeChat Bridge · Sign-in failed: ',
-  statusOnlineTooltip: 'WeChat Bridge · Online',
-  statusReconnectingTooltip: 'WeChat Bridge · Reconnecting to WeChat',
+  statusOnline: 'WeChat online',
+  statusLoggedOut: 'WeChat not signed in',
+  statusSigningIn: 'WeChat signing in',
+  statusExpired: 'WeChat sign-in expired',
+  statusReconnecting: 'WeChat reconnecting',
+  statusNotSignedInTooltip: 'WeChat · Not signed in. Open the panel to sign in with WeChat.',
+  statusSigningInTooltip: 'WeChat · Signing in with WeChat.',
+  statusLoginErrorPrefix: 'WeChat · Sign-in failed: ',
+  statusOnlineTooltip: 'WeChat · Online',
+  statusReconnectingTooltip: 'WeChat · Reconnecting to WeChat',
   statusBotLabel: 'Bot',
   statusModelLabel: 'Model',
   statusNoBot: 'No Bot selected'
@@ -669,7 +672,8 @@ export function actionResultText(
 
 export interface StatusBarView {
   text: string
-  tone: 'success' | 'warning' | 'danger' | 'neutral'
+  /** Status bar items use the host's default color; every state is neutral. */
+  tone: 'neutral'
   tooltip: string
 }
 
@@ -696,15 +700,14 @@ function statusBarDetails(lang: UiLanguage, snapshot: BridgeSnapshotV2): string 
 export function statusBarView(lang: UiLanguage, snapshot: BridgeSnapshotV2): StatusBarView {
   const zh = lang === 'zh-CN'
   const t = uiStrings(lang)
-  const prefix = zh ? '微信桥' : 'WeChat Bridge'
-  const separator = ' · '
+  const tone = 'neutral' as const
   if (snapshot.login.state === 'expired' || snapshot.connection.state === 'expired') {
     return {
-      text: `${prefix}${separator}${t.statusExpired}`,
-      tone: 'danger',
+      text: t.statusExpired,
+      tone,
       tooltip: zh
-        ? '微信桥 · 登录已过期，请打开面板重新登录微信。'
-        : 'WeChat Bridge · Sign-in expired. Open the panel to sign in again.'
+        ? '微信 · 登录已过期，请打开面板重新登录微信。'
+        : 'WeChat · Sign-in expired. Open the panel to sign in again.'
     }
   }
   if (snapshot.login.state !== 'logged_in') {
@@ -715,28 +718,28 @@ export function statusBarView(lang: UiLanguage, snapshot: BridgeSnapshotV2): Sta
       snapshot.login.state === 'qr_expired'
     if (snapshot.login.state === 'error' && snapshot.login.error) {
       return {
-        text: `${prefix}${separator}${t.statusLoggedOut}`,
-        tone: 'warning',
+        text: t.statusLoggedOut,
+        tone,
         tooltip: `${t.statusLoginErrorPrefix}${snapshot.login.error}`
       }
     }
     return {
-      text: `${prefix}${separator}${t.statusLoggedOut}`,
-      tone: signingIn ? 'warning' : 'neutral',
+      text: signingIn ? t.statusSigningIn : t.statusLoggedOut,
+      tone,
       tooltip: signingIn ? t.statusSigningInTooltip : t.statusNotSignedInTooltip
     }
   }
   const details = statusBarDetails(lang, snapshot)
   if (isReconnecting(snapshot.connection)) {
     return {
-      text: `${prefix}${separator}${t.statusReconnecting}`,
-      tone: 'warning',
+      text: t.statusReconnecting,
+      tone,
       tooltip: `${t.statusReconnectingTooltip}${zh ? ' · ' : ' · '}${details}`
     }
   }
   return {
-    text: `${prefix}${separator}${t.statusOnline}`,
-    tone: 'success',
+    text: t.statusOnline,
+    tone,
     tooltip: `${t.statusOnlineTooltip}${zh ? ' · ' : ' · '}${details}`
   }
 }
