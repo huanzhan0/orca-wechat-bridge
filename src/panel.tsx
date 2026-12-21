@@ -1,9 +1,10 @@
 // The sidebar panel (components UI). No build step: Orca strips the types and compiles the JSX
 // when the panel loads. State lives in atoms; the worker answers plugin.request and pushes
 // `wechat.state` posts (throttled, on change). All copy comes from src/i18n.ts so the language
-// toggle re-renders the whole panel immediately. Layout follows Orca's native settings style:
-// hairline-bordered card surfaces, aligned settings rows (Bot + Chat), folded "More actions",
-// and a quiet sign-out footer.
+// toggle re-renders the whole panel immediately. Layout mirrors Orca's native Bots sidebar:
+// compact header with segmented language switch, a tree list of local Bots and their open chats
+// (direct 1-click bind, rounded active highlight, relative timestamps, no routine success banners),
+// folded "More actions" (mirror toggle only), and a quiet sign-out footer.
 import {
   atom,
   Badge,
@@ -15,10 +16,12 @@ import {
   env,
   Heading,
   IconButton,
+  List,
+  ListItem,
   plugin,
   read,
+  RelativeTime,
   Row,
-  Select,
   Separator,
   set,
   settings,
@@ -42,6 +45,7 @@ import {
 import type {
   ActionResultKind,
   ActionResultV2,
+  BridgeBotChatView,
   BridgeSnapshot,
   BridgeSnapshotV2,
   LanguageSetting,
@@ -198,7 +202,13 @@ async function runActionResult(action: string, call: () => Promise<ActionResultV
   try {
     const result = await call()
     acceptSnapshot(result.snapshot)
-    set(noticeAtom, { tone: actionResultTone(result), type: 'result', result })
+    // Skip routine success banners (the active highlight already reflects the new state).
+    // Keep failures/warnings and the legacy-import single-poller safety notice.
+    if (!result.ok) {
+      set(noticeAtom, { tone: actionResultTone(result), type: 'result', result })
+    } else if (result.kind === 'legacy-import-ok') {
+      set(noticeAtom, { tone: 'warning', type: 'result', result })
+    }
   } catch (err) {
     setNoticeError(err)
   } finally {
@@ -262,22 +272,11 @@ function logoutClick(): void {
     try {
       const answer = await plugin.request('wechat.logout', undefined, { timeoutMs: 60_000 })
       acceptSnapshot(answer.snapshot)
-      if (answer.result) {
+      if (answer.result && !answer.result.ok) {
         set(noticeAtom, {
           tone: actionResultTone(answer.result),
           type: 'result',
           result: answer.result
-        })
-      } else if (answer.snapshot.login.state === 'logged_out') {
-        set(noticeAtom, {
-          tone: 'success',
-          type: 'result',
-          result: {
-            ok: true,
-            kind: 'logout-ok',
-            message: 'Signed out.',
-            snapshot: answer.snapshot
-          }
         })
       }
     } catch (err) {
@@ -354,7 +353,7 @@ function Header({
           padding="none"
           border
           radius="md"
-          background="muted"
+          background="none"
           shrink={false}
         >
           <Button
@@ -643,6 +642,23 @@ function ConnectionCallout({ snap, t }: { snap: BridgeSnapshot; t: UiStrings }) 
   return null
 }
 
+function botInitial(name: string): string {
+  const trimmed = (name ?? '').trim()
+  if (!trimmed) return 'B'
+  return Array.from(trimmed)[0] ?? 'B'
+}
+
+function botLatestActivity(chats: readonly BridgeBotChatView[] | undefined): number | undefined {
+  if (!chats || chats.length === 0) return undefined
+  let latest: number | undefined
+  for (const chat of chats) {
+    if (typeof chat.lastActivityAt === 'number' && Number.isFinite(chat.lastActivityAt) && chat.lastActivityAt > 0) {
+      if (latest === undefined || chat.lastActivityAt > latest) latest = chat.lastActivityAt
+    }
+  }
+  return latest
+}
+
 function BotCard({
   snap,
   lang,
@@ -661,110 +677,187 @@ function BotCard({
   const selectedBotRow = selected ? bots.find((bot) => bot.id === selected.id) : undefined
   const selectedInList = !!selectedBotRow
   const home = snap.homeChat
-  const botOptions = bots.map((bot) => ({
-    value: bot.id,
-    label: `${bot.name}${bot.paused ? t.botPausedSuffix : ''}`
-  }))
-  const chats = selectedBotRow?.chats
-  const hasChatList = Array.isArray(chats)
-  const chatOptions = hasChatList
-    ? chats.map((chat) => ({ value: chat.id, label: chatDisplayLabel(lang, chat) }))
-    : []
-  const selectedChatValue =
-    hasChatList && home?.chatId && chats.some((chat) => chat.id === home.chatId) ? home.chatId : ''
   const boundNonHome = home?.home === false
   const boundTitle = home?.title || home?.chatIdShort || ''
-
-  const botMeta = selectedBotRow
-    ? `${selectedBotRow.agent}${selectedBotRow.paused ? t.botPausedSuffix : ''}`
-    : selected?.agent || ''
-
-  let chatMeta = ''
-  let chatMetaTone: 'neutral' | 'warning' | 'danger' | undefined
-  if (home) {
-    if (home.state === 'closed') {
-      chatMeta = t.chatStatusClosed
-      chatMetaTone = 'warning'
-    } else if (home.state === 'missing') {
-      chatMeta = t.chatStatusMissing
-      chatMetaTone = 'danger'
-    } else {
-      chatMeta = home.home === false ? t.sideChatBadge : t.homeChatTitle
-    }
-  } else if (hasChatList && chats.length === 0) {
-    chatMeta = t.chatNoneShort
-    chatMetaTone = 'warning'
-  }
 
   return (
     <Stack gap="xs">
       <SectionLabel>{t.botCardTitle}</SectionLabel>
-      <Box border radius="lg" background="card">
+      <Box border radius="lg" background="card" paddingX="xs" paddingY="xs" gap="xs">
         {runtimeOk && bots.length === 0 ? (
-          <Box paddingX="md" paddingY="sm">
+          <Box paddingX="sm" paddingY="sm">
             <Text size="sm" tone="warning">
               {t.botNone}
             </Text>
           </Box>
         ) : (
-          <>
-            <Box direction="row" justify="between" align="center" gap="sm" paddingX="md" paddingY="sm">
-              <Box gap="none" grow minWidth={64}>
-                <Text size="sm" weight="medium">
-                  {t.botRowLabel}
-                </Text>
-                {botMeta ? (
-                  <Text size="xs" muted truncate>
-                    {botMeta}
-                  </Text>
-                ) : null}
-              </Box>
-              <Box width="58%" minWidth={130} shrink={false}>
-                <Select
-                  label={t.botRowLabel}
-                  labelHidden
-                  value={selected?.id ?? ''}
-                  placeholder={t.botSelectPlaceholder}
-                  options={botOptions}
-                  disabled={locked || !runtimeOk || bots.length === 0}
-                  onChange={(value) => selectTarget(value)}
-                />
-              </Box>
-            </Box>
-            <Separator />
-            <Box direction="row" justify="between" align="center" gap="sm" paddingX="md" paddingY="sm">
-              <Box gap="none" grow minWidth={64}>
-                <Text size="sm" weight="medium">
-                  {t.botSelectLabel}
-                </Text>
-                {chatMeta ? (
-                  <Text
-                    size="xs"
-                    muted={!chatMetaTone}
-                    tone={chatMetaTone}
-                    truncate
-                  >
-                    {chatMeta}
-                  </Text>
-                ) : null}
-              </Box>
-              <Box width="58%" minWidth={130} shrink={false}>
-                <Select
-                  label={t.botSelectLabel}
-                  labelHidden
-                  value={selectedChatValue}
-                  placeholder={
-                    hasChatList && chats.length === 0 ? t.chatNoneShort : t.botSelectPlaceholder
-                  }
-                  options={chatOptions}
-                  disabled={locked || !runtimeOk || !selected || !hasChatList || chats.length === 0}
-                  onChange={(chatId) => {
-                    if (selected?.id && chatId) selectTarget(selected.id, chatId)
-                  }}
-                />
-              </Box>
-            </Box>
-          </>
+          bots.map((bot, botIndex) => {
+            const chats = bot.chats
+            const hasChatList = Array.isArray(chats)
+            const latestAt = botLatestActivity(chats)
+            const isBoundBot = selected?.id === bot.id
+            const showInvalidChild =
+              isBoundBot &&
+              home !== undefined &&
+              boundNonHome &&
+              (home.state === 'closed' || home.state === 'missing')
+
+            return (
+              <Stack key={bot.id} gap="none">
+                {botIndex > 0 && (
+                  <Box paddingX="xs" paddingY="xs">
+                    <Separator />
+                  </Box>
+                )}
+                <Box
+                  direction="row"
+                  align="center"
+                  justify="between"
+                  gap="xs"
+                  paddingX="xs"
+                  paddingY="xs"
+                >
+                  <Row gap="xs" align="center">
+                    <Box
+                      width={22}
+                      height={22}
+                      radius="md"
+                      background="muted"
+                      border
+                      align="center"
+                      justify="center"
+                      shrink={false}
+                    >
+                      <Text size="xs" weight="semibold">
+                        {botInitial(bot.name)}
+                      </Text>
+                    </Box>
+                    <Text size="sm" weight="medium" truncate>
+                      {bot.name}
+                    </Text>
+                    {bot.agent ? (
+                      <Text size="xs" muted truncate>
+                        {bot.agent}
+                      </Text>
+                    ) : null}
+                    {bot.paused && <Badge tone="neutral">{t.pausedBadge}</Badge>}
+                  </Row>
+                  {latestAt !== undefined ? (
+                    <Text size="xs" muted>
+                      <RelativeTime at={latestAt} format="short" muted />
+                    </Text>
+                  ) : null}
+                </Box>
+                <Box direction="row" gap="none">
+                  <Box width={18} shrink={false} />
+                  <Box grow>
+                    <List label={bot.name}>
+                      {hasChatList ? (
+                        <>
+                          {chats.map((chat) => {
+                            const isSelected = isBoundBot && home?.chatId === chat.id
+                            return (
+                              <ListItem
+                                key={chat.id}
+                                current={isSelected}
+                                disabled={locked || !runtimeOk}
+                                onPress={() => selectTarget(bot.id, chat.id)}
+                              >
+                                <Row justify="between" align="center" gap="xs">
+                                  <Row gap="xs" align="center">
+                                    <Text size="xs" muted={!isSelected}>
+                                      {chat.home ? '⌂' : '◦'}
+                                    </Text>
+                                    <Text
+                                      size="sm"
+                                      weight={isSelected ? 'medium' : 'regular'}
+                                      truncate
+                                    >
+                                      {chatDisplayLabel(lang, chat)}
+                                    </Text>
+                                  </Row>
+                                  <Row gap="xs" align="center">
+                                    {typeof chat.lastActivityAt === 'number' &&
+                                    chat.lastActivityAt > 0 ? (
+                                      <Text size="xs" muted>
+                                        <RelativeTime
+                                          at={chat.lastActivityAt}
+                                          format="short"
+                                          muted
+                                        />
+                                      </Text>
+                                    ) : null}
+                                    {isSelected ? (
+                                      <Text size="xs" weight="semibold" muted={false}>
+                                        ›
+                                      </Text>
+                                    ) : null}
+                                  </Row>
+                                </Row>
+                              </ListItem>
+                            )
+                          })}
+                          {chats.length === 0 && !showInvalidChild && (
+                            <Box paddingX="sm" paddingY="xs">
+                              <Text size="xs" muted>
+                                {t.chatNoneShort}
+                              </Text>
+                            </Box>
+                          )}
+                          {showInvalidChild && home && (
+                            <ListItem key={`invalid-${home.chatId ?? home.chatIdShort}`}>
+                              <Row justify="between" align="center" gap="xs">
+                                <Row gap="xs" align="center">
+                                  <Text size="xs" tone={home.state === 'closed' ? 'warning' : 'danger'}>
+                                    ◦
+                                  </Text>
+                                  <Text size="sm" muted truncate>
+                                    {boundTitle}
+                                  </Text>
+                                </Row>
+                                <Badge tone={home.state === 'closed' ? 'warning' : 'danger'}>
+                                  {home.state === 'closed'
+                                    ? t.chatStatusClosed
+                                    : t.chatStatusMissing}
+                                </Badge>
+                              </Row>
+                            </ListItem>
+                          )}
+                        </>
+                      ) : (
+                        <ListItem
+                          key={`${bot.id}-home`}
+                          current={isBoundBot}
+                          disabled={locked || !runtimeOk}
+                          onPress={() => selectTarget(bot.id)}
+                        >
+                          <Row justify="between" align="center" gap="xs">
+                            <Row gap="xs" align="center">
+                              <Text size="xs" muted={!isBoundBot}>
+                                ⌂
+                              </Text>
+                              <Text
+                                size="sm"
+                                weight={isBoundBot ? 'medium' : 'regular'}
+                                truncate
+                              >
+                                {t.homeChatTitle}
+                              </Text>
+                            </Row>
+                            {isBoundBot ? (
+                              <Text size="xs" weight="semibold">
+                                ›
+                              </Text>
+                            ) : null}
+                          </Row>
+                        </ListItem>
+                      )}
+                    </List>
+                  </Box>
+                </Box>
+              </Stack>
+            )
+          })
         )}
       </Box>
       {runtimeOk && selected && !selectedInList && (

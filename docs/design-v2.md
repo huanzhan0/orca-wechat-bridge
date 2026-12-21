@@ -1,6 +1,6 @@
 # orca-wechat-bridge v2 设计文档：Orca 原生微信连接器
 
-> 状态：已实现（插件 1.4.0，Implemented in 1.0.0；v1–v4 实施备注及 v1.0.1 / v1.1.0 / v1.2.0 / v1.3.0 / v1.3.1 / v1.4.0 备注见 §9；最初为设计 + 可行性调研）
+> 状态：已实现（插件 1.4.1，Implemented in 1.0.0；v1–v4 实施备注及 v1.0.1 / v1.1.0 / v1.2.0 / v1.3.0 / v1.3.1 / v1.4.0 / v1.4.1 备注见 §9；最初为设计 + 可行性调研）
 > 日期：2026-12-21
 > 分支：`zrishen/wechat-bridge-v2`（基于 v0.4.0 `992256c`；`main` 上已有 v0.5.0 `9b35504`（移除日志区），实施前先合并 / rebase `main`）
 > 目标版本：插件 v1.0.0（文档中按里程碑 v1 / v2 / v3 / v4 拆分）
@@ -1058,6 +1058,12 @@ export interface BridgeSnapshotV2 {
 > - 镜像作用域按 `(botId, chatId, nativeSid)` 隔离：切换聊天（包括同一 Bot 下从 Home 切到 `小黑`）清空去重并重置基线到该聊天最新位置，绝不回放旧消息；发送前复核当前仍绑定在同一 `(botId, chatId)` 以防切换竞态。
 > - 微信命令：新增 `/chat`（别名 `/chats`）列出当前 Bot 所有未关闭聊天（标注序号、`[主聊天]`、`[当前]`）及 `/chat <序号|名称|home> [首句]`（重名提示用序号，已关闭/缺失拒绝且不回退）；`/bot` 标注当前聊天与开放聊天数，`/bot <序号|名称> [首句]` 仍切到该 Bot 的主聊天；`/status` 显示 `管家 / 小黑` 或 `管家 / 主聊天`；`/help`、`/new`、`/reset` 与 `/clear`/`/history`/`/sync` 文案同步从「主聊天」调整为「当前聊天」。
 > - 面板与协议：`BridgeBotView` 增加 `chats?: BridgeBotChatView[]`（仅未关闭聊天），`BridgeHomeChatView` 增加可选 `chatId` / `home`；`wechat.selectBot` 输入扩展为 `{ botId: string; chatId?: string }`（省略 `chatId` 时默认切到 Home Chat）；`ActionResultKind` 增加 `chat_closed` / `chat_missing`。面板采用 Orca 原生设置页风格：分段式 `中文 | EN` 切换、发丝边框圆角 `Box` 分组卡片 + 1px `Separator` 对齐设置行（`Bot` 一行、`聊天` 一行，选 Bot 后聊天下拉只展示该 Bot 的未关闭聊天）、非主聊天关闭/不可用时内联提示保留原标题并带一键「切回主聊天」按钮、展开的「更多操作」沿用同一卡片表面、footer 的「退出登录」改为低调 ghost 样式；未登录 / 扫码 / 旧版导入卡片同步对齐同一套视觉规范。`panel.check` 新增 `bound-chat-closed` 场景（共 9 个场景）。版本保持 `1.4.0`，测试 193 项。
+>
+> **v1.4.1 备注**
+> - **去掉常规成功提示条**：删除切 Bot/聊天、开关镜像、打开二维码、退出登录成功时的绿色 `操作完成` Callout（选中态本身已在树中高亮）；仅在真实错误/警告，以及含单轮询安全提醒的 `legacy-import-ok`（降为 `warning` tone）时展示 Callout。
+> - **复刻 Orca Bots 侧栏树形列表**：去掉两行 `Select` 下拉框，改为 `Box` 分组内直接渲染每个 Bot（单色圆角首字头像块 + 名称 + agent + `RelativeTime`）及其缩进的开放聊天子行（`List` + `ListItem`，默认全部展开、一键直达；`⌂` 主聊天、`◦` 分支聊天、相对时间、选中行使用 Orca 原生 `current` 圆角 `bg-accent` 高亮 + `›` 指示）。`BridgeBotChatView` 仅透传 `lastActivityAt`（不透传消息摘要 `lastSaid` / `lastAsked`，兼顾隐私与紧凑度）。已绑定非主聊天关闭/不可用时，在该 Bot 下显示警告色失效行与内联提示 + 一键「切回主聊天」。
+> - **暗色模式语言切换对比度修复**：将顶栏分段式 `中文 | EN` 外层 `Box` 的 `background="muted"` 改为 `background="none"`，避免 `Button variant="solid" tone="neutral"`（`bg-secondary`）在暗色主题下与 `bg-muted` 几乎融为一体。
+> - **SDK / RPC 限制记录**：`bots.roster` 无 `avatar`/`icon`/`emoji`/`color`/`lastActivityAt`/`preview` 字段，插件 `Image` 仅允许插件目录内静态资源；声明式 `IconName` 枚举无 `home` / `message-square` / `message-circle`，故采用单色圆角首字块与排版符号 `⌂` / `◦` / `›`。版本升至 `1.4.1`。
 
 ### 测试策略
 

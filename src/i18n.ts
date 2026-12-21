@@ -106,6 +106,7 @@ export interface UiStrings {
   botSelectLabel: string
   botSelectPlaceholder: string
   botPausedSuffix: string
+  pausedBadge: string
   botMissingTitle: string
   botMissingText: string
   botNone: string
@@ -216,6 +217,7 @@ const ZH: UiStrings = {
   botSelectLabel: '聊天',
   botSelectPlaceholder: '请选择聊天',
   botPausedSuffix: '（已暂停）',
+  pausedBadge: '已暂停',
   botMissingTitle: '所选 Bot 已不在本机',
   botMissingText: '所选 Bot 可能已被删除。请重新选择一个已有 Bot。',
   botNone: '本机没有可用的 Bot。请先在 Orca 中配置本机 Bot。',
@@ -326,6 +328,7 @@ const EN: UiStrings = {
   botSelectLabel: 'Chat',
   botSelectPlaceholder: 'Choose a chat',
   botPausedSuffix: ' (paused)',
+  pausedBadge: 'Paused',
   botMissingTitle: 'Selected Bot is missing',
   botMissingText: 'The selected Bot may have been deleted. Pick another local Bot.',
   botNone: 'No local Bots found. Configure a local Bot in Orca first.',

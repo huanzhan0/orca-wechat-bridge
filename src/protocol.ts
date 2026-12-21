@@ -58,6 +58,8 @@ export interface BridgeBotChatView {
   id: string
   title: string
   home: boolean
+  /** Last activity epoch ms from `bots.chats` (optional, for sidebar relative time). */
+  lastActivityAt?: number
 }
 
 export interface BridgeBotView {

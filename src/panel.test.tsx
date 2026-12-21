@@ -40,9 +40,9 @@ function loggedInSnapshot(overrides: Partial<BridgeSnapshot> = {}): BridgeSnapsh
         agent: 'claude',
         hasHomeChat: true,
         chats: [
-          { id: 'chat-home-1', title: 'Home', home: true },
-          { id: 'chat-xiaohei', title: '小黑', home: false },
-          { id: 'chat-xiaogo', title: '小go', home: false }
+          { id: 'chat-home-1', title: 'Home', home: true, lastActivityAt: Date.now() - 3_600_000 },
+          { id: 'chat-xiaohei', title: '小黑', home: false, lastActivityAt: Date.now() - 420_000 },
+          { id: 'chat-xiaogo', title: '小go', home: false, lastActivityAt: Date.now() - 86_400_000 }
         ]
       },
       {
@@ -51,7 +51,7 @@ function loggedInSnapshot(overrides: Partial<BridgeSnapshot> = {}): BridgeSnapsh
         agent: 'codex',
         paused: true,
         hasHomeChat: true,
-        chats: [{ id: 'chat-home-2', title: 'Home', home: true }]
+        chats: [{ id: 'chat-home-2', title: 'Home', home: true, lastActivityAt: Date.now() - 432_000_000 }]
       }
     ],
     selectedBot: { id: 'bot-1', name: '管家', agent: 'claude' },
@@ -317,7 +317,7 @@ test('QR login states: waiting, scanned, refreshed, expired and cancel/regenerat
 
   await view.press({ type: 'Button', text: '在系统查看器中打开二维码' })
   assert.deepEqual(calls, ['openQr'])
-  assert.ok(view.find({ text: '已在系统查看器中打开二维码。' }))
+  assert.equal(view.find({ type: 'Callout', label: '操作完成' }), null)
 
   await view.press({ type: 'Button', text: '重新生成二维码' })
   assert.deepEqual(calls, ['openQr', 'login.start'])
@@ -423,20 +423,17 @@ test('logged in: only connection status, bound Bot, More actions and low-key log
 
   assert.ok(view.find({ type: 'Badge', text: '已连接' }))
   assert.ok(view.find({ text: '绑定的聊天' }))
-  const botSelect = view.find({ type: 'Select', label: 'Bot' })
-  const chatSelect = view.find({ type: 'Select', label: '聊天' })
-  assert.ok(botSelect)
-  assert.ok(chatSelect)
-  assert.equal(view.valueOf({ label: 'Bot' }), 'bot-1')
-  assert.equal(view.valueOf({ label: '聊天' }), 'chat-home-1')
-  assert.deepEqual(
-    (botSelect.props.options as Array<{ value: string; label: string }>).map((option) => option.label),
-    ['管家', '写作助手（已暂停）']
-  )
-  assert.deepEqual(
-    (chatSelect.props.options as Array<{ value: string; label: string }>).map((option) => option.label),
-    ['主聊天', '小黑', '小go']
-  )
+  assert.equal(view.find({ type: 'Select' }), null)
+  assert.ok(view.find({ text: '管家' }))
+  assert.ok(view.find({ text: '写作助手' }))
+  assert.ok(view.find({ type: 'Badge', text: '已暂停' }))
+  const homeItem = view.find({ type: 'ListItem', text: /主聊天/ })
+  const sideItem = view.find({ type: 'ListItem', text: /小黑/ })
+  assert.ok(homeItem)
+  assert.ok(sideItem)
+  assert.equal(homeItem.props.current, true)
+  assert.equal(sideItem.props.current, false)
+  assert.ok(view.find({ type: 'ListItem', text: /小go/ }))
 
   // Slim panel: no account/owner/time, Home Chat details, model controls, activity or send box.
   for (const hidden of ['账号', '主人', '登录时间', '当前 Home Chat', '短 id', '模型', '推理强度', '应用', '活动状态', '同步桌面聊天到微信']) {
@@ -495,18 +492,11 @@ test('language toggle and refresh: updates the UI and persists settings.language
   assert.ok(view.find({ text: 'WeChat Bridge' }))
   assert.ok(view.find({ type: 'Badge', text: 'Connected' }))
   assert.ok(view.find({ text: 'Bound chat' }))
-  const enBotSelect = view.find({ type: 'Select', label: 'Bot' })
-  const enChatSelect = view.find({ type: 'Select', label: 'Chat' })
-  assert.ok(enBotSelect)
-  assert.ok(enChatSelect)
-  assert.deepEqual(
-    (enBotSelect.props.options as Array<{ value: string; label: string }>).map((option) => option.label),
-    ['管家', '写作助手 (paused)']
-  )
-  assert.deepEqual(
-    (enChatSelect.props.options as Array<{ value: string; label: string }>).map((option) => option.label),
-    ['Home', '小黑', '小go']
-  )
+  assert.equal(view.find({ type: 'Select' }), null)
+  assert.ok(view.find({ type: 'Badge', text: 'Paused' }))
+  assert.ok(view.find({ type: 'ListItem', text: /Home/ }))
+  assert.ok(view.find({ type: 'ListItem', text: /小黑/ }))
+  assert.ok(view.find({ type: 'ListItem', text: /小go/ }))
   assert.equal(host.data().settings.language, 'en')
   assert.ok(view.find({ type: 'Collapsible', label: MORE_TITLE_EN }))
   assert.ok(refreshCalls >= 2)
@@ -523,7 +513,7 @@ test('language toggle and refresh: updates the UI and persists settings.language
   await view.unmount()
 })
 
-test('Bot and chat selection send wechat.selectBot cleanly and no model controls exist', async () => {
+test('tree click sends wechat.selectBot cleanly with no success Callout and no model controls', async () => {
   const initial = loggedInSnapshot()
   const afterSide = loggedInSnapshot({
     selectedBot: { id: 'bot-1', name: '管家', agent: 'claude' },
@@ -549,16 +539,20 @@ test('Bot and chat selection send wechat.selectBot cleanly and no model controls
   })
   const view = await mount(panel, { host })
 
-  await view.select({ label: '聊天' }, 'chat-xiaohei')
+  await view.press({ type: 'ListItem', text: /小黑/ })
   assert.deepEqual(seen[0], { botId: 'bot-1', chatId: 'chat-xiaohei' })
-  assert.ok(view.find({ text: '已切换到 管家 / 小黑（claude）。' }))
-  assert.equal(view.valueOf({ label: '聊天' }), 'chat-xiaohei')
+  assert.equal(view.find({ type: 'Callout', label: '操作完成' }), null)
+  assert.equal(view.find({ text: /已切换到/ }), null)
+  assert.equal(view.find({ type: 'ListItem', text: /小黑/ })?.props.current, true)
 
-  await view.select({ label: 'Bot' }, 'bot-2')
-  assert.deepEqual(seen[1], { botId: 'bot-2' })
-  assert.ok(view.find({ text: '已切换到 写作助手 / 主聊天（codex）。' }))
-  assert.equal(view.valueOf({ label: 'Bot' }), 'bot-2')
-  assert.equal(view.valueOf({ label: '聊天' }), 'chat-home-2')
+  const writerList = view.find({ type: 'List', label: '写作助手' })
+  assert.ok(writerList)
+  const writerItems = view.findAll({ type: 'ListItem', text: /主聊天/ })
+  assert.equal(writerItems.length, 2)
+  await view.press(writerItems[1])
+  assert.deepEqual(seen[1], { botId: 'bot-2', chatId: 'chat-home-2' })
+  assert.equal(view.find({ type: 'Callout', label: '操作完成' }), null)
+  assert.equal(view.findAll({ type: 'ListItem', text: /主聊天/ })[1]?.props.current, true)
   assert.equal(view.find({ label: '模型' }), null)
   assert.equal(view.find({ label: '推理强度' }), null)
   assert.equal(view.find({ type: 'Button', text: '应用' }), null)
@@ -588,7 +582,7 @@ test('desktop mirror toggle lives in More actions and sends wechat.setMirror', a
   assert.ok(view.find({ text: '只镜像当前聊天之后的新消息（最终文本）；不回放旧历史，旧内容可发送 /history 查看。' }))
   await view.toggle({ label: '同步桌面聊天到微信' })
   assert.deepEqual(seen, [{ enabled: false }])
-  assert.ok(view.find({ text: '已关闭同步桌面聊天到微信。' }))
+  assert.equal(view.find({ type: 'Callout', label: '操作完成' }), null)
   assert.equal(view.valueOf({ label: '同步桌面聊天到微信' }), false)
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])
@@ -650,7 +644,7 @@ test('timeouts and thrown request errors surface as readable notices', async () 
     }
   })
   const view = await mount(panel, { host })
-  await view.select({ label: 'Bot' }, 'bot-2')
+  await view.press({ type: 'ListItem', text: /小黑/ })
   assert.ok(view.find({ text: '操作超时，请稍后重试。' }))
 
   await view.toggle(view.find({ type: 'Collapsible', label: MORE_TITLE_ZH })!)
@@ -690,7 +684,7 @@ test('two-step confirmation guards logout', async () => {
   await view.press({ type: 'Button', text: '确认退出登录' })
   assert.deepEqual(seen, ['logout'])
   assert.ok(view.find({ type: 'Badge', text: '未登录' }))
-  assert.ok(view.find({ text: '已退出登录。' }))
+  assert.equal(view.find({ type: 'Callout', label: '操作完成' }), null)
   assert.ok(view.find({ type: 'Button', text: '登录微信' }))
 
   assert.deepEqual(view.errors, [])
@@ -786,11 +780,13 @@ test('push updates: connection badge, runtime unreachable and Bot/Home Chat anom
     )
   })
   assert.ok(viewWithSwitch.find({ type: 'Callout', label: '聊天「小黑」已关闭' }))
+  assert.ok(viewWithSwitch.find({ type: 'ListItem', text: /小黑.*已关闭/ }))
   assert.ok(viewWithSwitch.find({ text: /不会自动切回主聊天/ }))
-  assert.equal(viewWithSwitch.find({ type: 'Select', label: '聊天' })?.disabled, false)
+  assert.equal(viewWithSwitch.find({ type: 'ListItem', text: /小go/ })?.disabled, false)
   await viewWithSwitch.press({ type: 'Button', text: '切回主聊天' })
   assert.deepEqual(switchedBackTo, { botId: 'bot-1' })
-  assert.ok(viewWithSwitch.find({ text: '已切换到 管家 / 主聊天（claude）。' }))
+  assert.equal(viewWithSwitch.find({ type: 'Callout', label: '操作完成' }), null)
+  assert.equal(viewWithSwitch.find({ type: 'ListItem', text: /主聊天/ })?.props.current, true)
   assert.deepEqual(viewWithSwitch.errors, [])
   assert.deepEqual(viewWithSwitch.refusals, [])
   await viewWithSwitch.unmount()

@@ -105,6 +105,7 @@ export interface BridgeBotChatView {
   id: string
   title: string
   home: boolean
+  lastActivityAt?: number
 }
 
 export interface BridgeBotView {
@@ -1113,7 +1114,10 @@ export class BridgeCoordinator {
       open.map((chat) => ({
         id: chat.id,
         title: chat.title || (chat.home ? 'Home' : ''),
-        home: chat.home
+        home: chat.home,
+        ...(typeof chat.lastActivityAt === 'number' && Number.isFinite(chat.lastActivityAt) && chat.lastActivityAt > 0
+          ? { lastActivityAt: chat.lastActivityAt }
+          : {})
       }))
     )
     return open

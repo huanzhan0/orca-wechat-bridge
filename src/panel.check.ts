@@ -40,19 +40,19 @@ const loggedInBase: Partial<BridgeSnapshotV2> = {
       agent: 'claude',
       hasHomeChat: true,
       chats: [
-        { id: 'chat-demo-home', title: 'Home', home: true },
-        { id: 'chat-demo-xiaohei', title: '小黑', home: false },
-        { id: 'chat-demo-xiaogo', title: '小go', home: false },
-        { id: 'chat-demo-xiaoco', title: '小co', home: false }
+        { id: 'chat-demo-home', title: 'Home', home: true, lastActivityAt: NOW - 3_600_000 },
+        { id: 'chat-demo-xiaohei', title: '小黑', home: false, lastActivityAt: NOW - 420_000 },
+        { id: 'chat-demo-xiaogo', title: '小go', home: false, lastActivityAt: NOW - 86_400_000 },
+        { id: 'chat-demo-xiaoco', title: '小co', home: false, lastActivityAt: NOW - 172_800_000 }
       ]
     },
     {
       id: 'bot-demo-2',
-      name: '写作助手',
-      agent: 'codex',
+      name: '英语老师',
+      agent: 'antigravity',
       paused: true,
       hasHomeChat: true,
-      chats: [{ id: 'chat-demo-2-home', title: 'Home', home: true }]
+      chats: [{ id: 'chat-demo-2-home', title: 'Home', home: true, lastActivityAt: NOW - 432_000_000 }]
     }
   ],
   selectedBot: { id: 'bot-demo-1', name: '管家', agent: 'claude' },
