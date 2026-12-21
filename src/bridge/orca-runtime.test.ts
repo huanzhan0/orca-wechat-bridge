@@ -17,6 +17,7 @@ import {
   formatRuntimeError,
   isFenceStaleError,
   normalizeLocalBots,
+  openBotChats,
   parsePaneKey,
   payloadFingerprint,
   queuedMessageDeleteFingerprintFields,
@@ -136,6 +137,21 @@ test('findHomeChat prefers homeOf owner and falls back to any home row', () => {
   assert.equal(findHomeChat([{ ...base, id: 'fallback', homeOf: 'bot' }])?.id, 'fallback')
   assert.equal(findHomeChat([{ ...base, id: 'none', home: false }]), null)
   assert.equal(findHomeChat([]), null)
+})
+
+test('openBotChats filters closed chats and places the Home Chat first', () => {
+  const chats = [
+    { id: 'xiaohei', title: '小黑', home: false, closed: false },
+    { id: 'closed-chat', title: '已关闭', home: false, closed: true },
+    { id: 'home-owner', title: 'Home', home: true, homeOf: 'owner', closed: false },
+    { id: 'xiaogo', title: '小go', home: false, closed: false },
+    { id: 'closed-home', title: 'Old Home', home: true, homeOf: 'bot', closed: true }
+  ]
+  assert.deepEqual(
+    openBotChats(chats).map((c) => c.id),
+    ['home-owner', 'xiaohei', 'xiaogo']
+  )
+  assert.deepEqual(openBotChats([{ id: 'only-closed', title: 'X', home: false, closed: true }]), [])
 })
 
 test('typed wrapper builds envelopes and fingerprints for every write method', async () => {

@@ -976,7 +976,7 @@ test('a WeChat DM becomes a prefixed Home Chat message, links its turn and deliv
     assert.ok(!logsAndSnapshots.includes(TOKEN))
     assert.ok(!logsAndSnapshots.includes(OWNER))
     assert.ok(!logsAndSnapshots.includes(ACCOUNT))
-    assert.ok(!logsAndSnapshots.includes(HOME_CHAT_ID))
+    assert.ok(!h.logs.map((entry) => entry.message).join('\n').includes(HOME_CHAT_ID))
     await h.coordinator.stop()
   })
 })
@@ -1442,35 +1442,38 @@ test('/new explains shared Home Chat, /help lists commands and /status is masked
   await withHarness(async (h) => {
     const writesBefore = h.fake.calls.filter((call) => call.method.startsWith('agentSession.') && call.method !== 'agentSession.history' && call.method !== 'agentSession.options').length
     h.pushInbound('/new')
-    const fresh = await h.waitForReply('不再新建会话')
+    const fresh = await h.waitForReply('不会新建会话')
     assert.ok(fresh.includes('/clear'))
+    assert.ok(fresh.includes('/chat'))
     assert.ok(fresh.includes('/bot'))
     h.pushInbound('/reset')
-    await h.waitForReply('不再新建会话', 1)
+    await h.waitForReply('不会新建会话', 1)
     h.pushInbound('/help')
     const help = await h.waitForReply('微信连接器命令')
     assert.equal(help, HELP_TEXT)
     for (const word of [
       '/bot',
       '查看本机 Bot 列表',
-      '切换绑定到该 Bot',
-      'Home Chat',
+      '切换绑定到该 Bot 的主聊天',
+      '/chat',
+      '查看当前 Bot 下所有未关闭的聊天',
+      '切换到指定聊天',
       '/model',
       '查看可用模型列表',
-      '切换当前模型',
+      '切换当前聊天模型',
       '/effort',
       'low|medium|high|xhigh|max',
       '推理强度',
       '/status',
-      '连接、当前 Bot、模型和运行状态',
+      '连接、当前 Bot / 聊天、模型和运行状态',
       '/stop',
       '只停微信发起的任务',
       '不影响桌面发起的任务',
       '/compact',
-      '压缩当前主聊天的上下文',
+      '压缩当前聊天的上下文',
       '保留重点',
       '/clear',
-      '清空当前主聊天的上下文',
+      '清空当前聊天的上下文',
       '与桌面共享，请谨慎',
       '/history',
       '默认 10，最多 30',
@@ -1483,8 +1486,8 @@ test('/new explains shared Home Chat, /help lists commands and /status is masked
       '/new',
       '/reset',
       '已取消',
-      '每个 Bot 只有一个 Home Chat',
-      '/clear 或 /bot'
+      '连接器不新建会话',
+      '/chat 切换聊天'
     ]) {
       assert.ok(help.includes(word), `help should mention ${word}`)
     }
@@ -1493,8 +1496,7 @@ test('/new explains shared Home Chat, /help lists commands and /status is masked
     assert.ok(status.includes('已登录'))
     assert.ok(status.includes('…7766'))
     assert.ok(status.includes('bot-…@im.bot'))
-    assert.ok(status.includes('管家'))
-    assert.ok(status.includes('Home'))
+    assert.ok(status.includes('管家 / 主聊天'))
     assert.ok(status.includes(HOME_CHAT_ID.slice(0, 8)))
     assert.ok(status.includes('Model A'))
     assert.ok(status.includes('空闲'))
@@ -1648,7 +1650,7 @@ test('/clear sends conversationCommand clear, re-resolves the native session and
       return { ok: true, value: { command: params.command, state: 'completed', replacementSessionId: 'native-after-clear' } }
     }
     h.pushInbound('/clear')
-    await h.waitForReply('已清空与桌面共享的 Home Chat 上下文')
+    await h.waitForReply('已清空与桌面共享的当前聊天上下文')
     const calls = callsOf(h, 'agentSession.conversationCommand')
     assert.equal(calls.length, 1)
     assert.equal(calls[0].params.command, 'clear')
@@ -1724,7 +1726,7 @@ test('/compact confirms via orca:command-turn items and maps success, skipped, e
     }
 
     h.pushInbound('/compact 保留要点')
-    await h.waitForReply('已压缩与桌面共享的 Home Chat 上下文')
+    await h.waitForReply('已压缩与桌面共享的当前聊天上下文')
     let calls = callsOf(h, 'agentSession.conversationCommand')
     assert.equal(calls.length, 1)
     assert.equal(calls[0].params.command, 'compact')
@@ -1799,7 +1801,7 @@ test('a pendingTurn from a previous run triggers a read-only notice and is clear
       h.coordinator.start()
       const notice = await h.waitForReply('投递结果未确认')
       assert.ok(notice.includes('未自动重发'))
-      assert.ok(notice.includes('Home Chat'))
+      assert.ok(notice.includes('对应聊天'))
       assert.ok(notice.includes('已完成'))
       assert.ok(!h.sentTexts().some((text) => text.includes('old reply text')))
       assert.equal(sendCalls(h).length, 0)
@@ -2717,7 +2719,7 @@ test('/history helpers parse counts, clean WeChat wrappers and format digests', 
     { role: 'user', text: '一问' },
     { role: 'assistant', text: '一答' }
   ])
-  assert.equal(digest, ['— 主聊天 · 最近 2 条 —', '【你】一问', '【Bot】一答'].join('\n'))
+  assert.equal(digest, ['— 当前聊天 · 最近 2 条 —', '【你】一问', '【Bot】一答'].join('\n'))
   assert.equal(
     formatHistoryDigest('Home', '管家', [{ role: 'assistant', text: '回答' }]),
     ['— Home · 最近 1 条 —', '【管家】回答'].join('\n')
@@ -2752,7 +2754,7 @@ test('/history filters non-message items, concatenates text blocks, strips WeCha
     }
     const stateBefore = await h.store.loadState()
     h.pushInbound('/history')
-    const reply = await h.waitForReply('— Home · 最近 4 条 —')
+    const reply = await h.waitForReply('— 主聊天 · 最近 4 条 —')
     assert.ok(reply.includes('【你】你好\n【管家】思考工具后\n正式回答'))
     assert.ok(reply.indexOf('【你】你好') < reply.indexOf('【管家】思考工具后\n正式回答'))
     assert.ok(reply.includes('【管家】看图结果'))
@@ -2785,19 +2787,19 @@ test('/history uses default 10, honors N and /hist alias, and rejects out-of-ran
       return historyWirePage(NATIVE_SID, items)
     }
     h.pushInbound('/history')
-    const ten = await h.waitForReply('— Home · 最近 10 条 —')
+    const ten = await h.waitForReply('— 主聊天 · 最近 10 条 —')
     assert.ok(ten.includes('【你】第26条'))
     assert.ok(ten.includes('【你】第35条'))
     assert.ok(!ten.includes('【你】第25条'))
 
     h.pushInbound('/hist 3')
-    const three = await h.waitForReply('— Home · 最近 3 条 —', h.sentTexts().length)
+    const three = await h.waitForReply('— 主聊天 · 最近 3 条 —', h.sentTexts().length)
     assert.ok(three.includes('【你】第33条'))
     assert.ok(three.includes('【你】第35条'))
     assert.ok(!three.includes('【你】第32条'))
 
     h.pushInbound('/history 30')
-    const thirty = await h.waitForReply('— Home · 最近 30 条 —', h.sentTexts().length)
+    const thirty = await h.waitForReply('— 主聊天 · 最近 30 条 —', h.sentTexts().length)
     assert.ok(thirty.includes('【你】第6条'))
     assert.ok(thirty.includes('【你】第35条'))
     assert.ok(!thirty.includes('【你】第5条'))
@@ -2845,7 +2847,7 @@ test('/history pages backwards from the tail and refetches shortened items for f
       }
     }
     h.pushInbound('/history 4')
-    const reply = await h.waitForReply('— Home · 最近 4 条 —')
+    const reply = await h.waitForReply('— 主聊天 · 最近 4 条 —')
     assert.ok(reply.includes('【你】较早一'))
     assert.ok(reply.includes('【管家】较早二'))
     assert.ok(reply.includes('【管家】完整回答（来自 item）'))
@@ -3187,11 +3189,11 @@ test('/sync reports and toggles mirroring, resets the baseline on enable, and up
 
     let before = h.sentTexts().length
     h.pushInbound('/sync')
-    await h.waitForReply('主聊天同步到微信：已开启', before)
+    await h.waitForReply('当前聊天同步到微信：已开启', before)
 
     before = h.sentTexts().length
     h.pushInbound('/sync off')
-    await h.waitForReply('已关闭主聊天同步到微信', before)
+    await h.waitForReply('已关闭当前聊天同步到微信', before)
     assert.equal(h.coordinator.getSnapshot().mirror.enabled, false)
     assert.equal((await h.store.loadState()).mirror?.enabled, false)
     assert.ok(h.snapshots.some((snapshot) => snapshot.mirror.enabled === false))
@@ -3202,7 +3204,7 @@ test('/sync reports and toggles mirroring, resets the baseline on enable, and up
 
     before = h.sentTexts().length
     h.pushInbound('/sync on')
-    await h.waitForReply('已开启主聊天同步到微信（只同步之后的新消息）', before)
+    await h.waitForReply('已开启当前聊天同步到微信（只同步之后的新消息）', before)
     assert.equal(h.coordinator.getSnapshot().mirror.enabled, true)
     await delay(40)
     assert.equal(h.sentTexts().length, 3, 're-enabling must not replay turns from while it was off')
@@ -3324,7 +3326,7 @@ test('session-not-found re-resolves agent.show and retries agentSession calls on
     }
     h.pushInbound('/history')
     const reply = await h.waitForReply('旧回答')
-    assert.match(reply, /— Home · 最近 2 条 —/)
+    assert.match(reply, /— 主聊天 · 最近 2 条 —/)
     assert.match(reply, /【你】旧问题/)
     assert.match(reply, /【管家】旧回答/)
     await waitFor(async () => (await h.store.loadState()).homeChat?.nativeSid === retrySid, {
@@ -3465,7 +3467,7 @@ test('antigravity-shaped journal: mirror and /history extract only text messages
     }
     h.pushInbound('/history')
     const reply = await h.waitForReply('历史造型回答')
-    assert.match(reply, /— Home · 最近 2 条 —/)
+    assert.match(reply, /— 主聊天 · 最近 2 条 —/)
     assert.match(reply, /【你】历史问题/)
     assert.match(reply, /【管家】历史造型回答/)
     assert.ok(!reply.includes('内部推理'))
@@ -3520,4 +3522,245 @@ test('antigravity-shaped journal without submissions: turns associate by userIte
     }
     await h.coordinator.stop()
   })
+})
+
+// ---------------------------------------------------------------------------
+// v1.4.0: Multi-chat routing (Bot + Chat), /chat command, closed-chat handling
+//         and per-(botId, chatId) mirror isolation
+// ---------------------------------------------------------------------------
+
+test('/chat lists open chats (Home first, closed filtered), switches with first message, handles duplicates and aliases', async () => {
+  await withHarness(async (h) => {
+    h.fake.chats.set(BOT_ID, [
+      { id: 'chat-xiaohei', title: '小黑', home: false, closed: false },
+      { id: 'chat-closed', title: '已关掉', home: false, closed: true },
+      { id: HOME_CHAT_ID, title: 'Home', home: true, homeOf: 'owner', closed: false },
+      { id: 'chat-dup-1', title: '重名', home: false, closed: false },
+      { id: 'chat-dup-2', title: '重名', home: false, closed: false }
+    ])
+    h.fake.nativeSidByChat.set('chat-xiaohei', 'native-xiaohei')
+    h.fake.options.set('native-xiaohei', defaultOptions({ current: { model: 'model-b', effort: 'high' } }))
+
+    await h.coordinator.refresh()
+    const snap = h.coordinator.getSnapshot()
+    const butler = snap.bots.find((b) => b.id === BOT_ID)
+    assert.deepEqual(
+      butler?.chats?.map((c) => c.id),
+      [HOME_CHAT_ID, 'chat-xiaohei', 'chat-dup-1', 'chat-dup-2'],
+      'closed chats must be filtered and Home placed first'
+    )
+
+    let before = h.sentTexts().length
+    h.pushInbound('/chats')
+    const list = await h.waitForReply('当前 Bot「管家」的聊天（共 4 个）', before)
+    assert.ok(list.includes('1. 主聊天 [主聊天] [当前]'))
+    assert.ok(list.includes('2. 小黑'))
+    assert.ok(list.includes('3. 重名'))
+    assert.ok(list.includes('4. 重名'))
+    assert.ok(!list.includes('已关掉'))
+
+    // Duplicate title must fail and ask for index.
+    before = h.sentTexts().length
+    h.pushInbound('/chat 重名')
+    await h.waitForReply('有 2 个未关闭的聊天都叫「重名」，请先发送 /chat 后用序号切换', before)
+    assert.equal((await h.store.loadState()).homeChat?.chatId, HOME_CHAT_ID)
+
+    // Closed chat must fail and never fall back to Home Chat.
+    before = h.sentTexts().length
+    h.pushInbound('/chat 已关掉')
+    await h.waitForReply('已关闭或不可用，未切换', before)
+    assert.equal((await h.store.loadState()).homeChat?.chatId, HOME_CHAT_ID)
+
+    // Missing chat must fail.
+    before = h.sentTexts().length
+    h.pushInbound('/chat 不存在的聊天')
+    await h.waitForReply('未找到未关闭的聊天「不存在的聊天」', before)
+
+    // Switch by case-insensitive name with a first message.
+    before = h.sentTexts().length
+    h.pushInbound('/chat 小黑 你好小黑')
+    await h.waitForReply('已切换到 管家 / 小黑', before)
+    await waitFor(() => sendCalls(h)[0], { label: 'first msg to xiaohei' })
+    assert.equal(envelopeOf(sendCalls(h)[0]).sessionId, 'native-xiaohei')
+    assert.equal(
+      (sendCalls(h)[0].params.body as UserMessageBody).blocks[0].text,
+      composeInboundText(['你好小黑'])
+    )
+    const saved = await h.store.loadState()
+    assert.equal(saved.homeChat?.chatId, 'chat-xiaohei')
+    assert.equal(saved.homeChat?.home, false)
+    assert.equal(saved.homeChat?.title, '小黑')
+    h.fake.completeTurn('native-xiaohei', ['小黑收到'], { state: 'completed', outcome: 'success' })
+    await h.waitForReply('小黑收到')
+
+    // /status reports Bot / current chat title.
+    before = h.sentTexts().length
+    h.pushInbound('/status')
+    const status = await h.waitForReply('微信连接器状态', before)
+    assert.ok(status.includes('管家 / 小黑'))
+
+    // /history reads from 小黑.
+    h.fake.historyFor('native-xiaohei').items.push(
+      historyTextItem('xh-u1', 10, 'user', '小黑里的问题') as unknown as JournalItem,
+      historyTextItem('xh-a1', 11, 'assistant', '小黑里的回答') as unknown as JournalItem
+    )
+    before = h.sentTexts().length
+    h.pushInbound('/history 2')
+    const digest = await h.waitForReply('— 小黑 · 最近 2 条 —', before)
+    assert.ok(digest.includes('小黑里的问题'))
+    assert.ok(digest.includes('小黑里的回答'))
+
+    // /chat home switches back to Home Chat.
+    before = h.sentTexts().length
+    h.pushInbound('/chat home')
+    await h.waitForReply('已切换到 管家 / 主聊天', before)
+    assert.equal((await h.store.loadState()).homeChat?.chatId, HOME_CHAT_ID)
+    assert.equal((await h.store.loadState()).homeChat?.home, true)
+    await h.coordinator.stop()
+  })
+})
+
+test('closed or removed bound non-home chat never silently falls back to Home Chat or auto-reopens', async () => {
+  await withHarness(async (h) => {
+    const sideId = 'chat-xiaohei'
+    h.fake.chats.set(BOT_ID, [
+      { id: HOME_CHAT_ID, title: 'Home', home: true, homeOf: 'owner', closed: false },
+      { id: sideId, title: '小黑', home: false, closed: false }
+    ])
+    h.fake.nativeSidByChat.set(sideId, 'native-xiaohei')
+    const picked = await h.coordinator.selectBot(BOT_ID, sideId)
+    assert.equal(picked.ok, true)
+
+    // Close 小黑 on desktop.
+    h.fake.chats.get(BOT_ID)![1].closed = true
+    const opensBefore = callsOf(h, 'bots.chats.open').length
+    const sendsBefore = sendCalls(h).length
+
+    // Inbound message must warn and refuse to send to Home Chat or reopen 小黑.
+    h.pushInbound('发给小黑的消息')
+    await h.waitForReply('已绑定的聊天「小黑」已关闭或不可用（不会自动切回主聊天）')
+    assert.equal(sendCalls(h).length, sendsBefore)
+    assert.equal(callsOf(h, 'bots.chats.open').length, opensBefore)
+    assert.equal(h.coordinator.getSnapshot().homeChat?.state, 'closed')
+    assert.equal(h.coordinator.getSnapshot().homeChat?.title, '小黑')
+    assert.equal(h.coordinator.getSnapshot().homeChat?.home, false)
+
+    // /chat shows warning header and lists only the open Home Chat.
+    let before = h.sentTexts().length
+    h.pushInbound('/chat')
+    const list = await h.waitForReply('当前 Bot「管家」的聊天', before)
+    assert.ok(list.includes('当前绑定的「小黑」已关闭或不可用'))
+    assert.ok(list.includes('1. 主聊天 [主聊天]'))
+    assert.ok(!list.includes('2. '))
+    assert.ok(list.includes('共 1 个'))
+
+    // Now remove 小黑 completely from bots.chats.
+    h.fake.chats.set(BOT_ID, [{ id: HOME_CHAT_ID, title: 'Home', home: true, homeOf: 'owner', closed: false }])
+    before = h.sentTexts().length
+    h.pushInbound('再发一条')
+    await h.waitForReply('已绑定的聊天「小黑」已不可用或不存在（不会自动切回主聊天）', before)
+    assert.equal(sendCalls(h).length, sendsBefore)
+    assert.equal(h.coordinator.getSnapshot().homeChat?.state, 'missing')
+    assert.equal(h.coordinator.getSnapshot().homeChat?.title, '小黑')
+
+    // Direct selectBot with omitted chatId still defaults to Home Chat (backward compat).
+    const recovered = await h.coordinator.selectBot(BOT_ID)
+    assert.equal(recovered.ok, true)
+    assert.equal((await h.store.loadState()).homeChat?.chatId, HOME_CHAT_ID)
+    assert.equal(h.coordinator.getSnapshot().homeChat?.state, 'ok')
+
+    // Direct selectBot with a missing chatId refuses without fallback.
+    const badChat = await h.coordinator.selectBot(BOT_ID, 'nonexistent-chat')
+    assert.equal(badChat.ok, false)
+    assert.equal(badChat.kind, 'chat_missing')
+    assert.equal((await h.store.loadState()).homeChat?.chatId, HOME_CHAT_ID)
+    await h.coordinator.stop()
+  })
+})
+
+test('v1.3.1 state.json without home flag or homeChat seamlessly targets Home Chat', async () => {
+  // Case 1: selectedBot + homeChat without `home` field.
+  await withHarness(
+    async (h) => {
+      h.pushInbound('兼容测试')
+      await waitFor(() => sendCalls(h)[0], { label: 'sent to home' })
+      assert.equal(envelopeOf(sendCalls(h)[0]).sessionId, NATIVE_SID)
+      completeLatestTurn(h, ['ok'])
+      await h.waitForReply('ok')
+      assert.equal((await h.store.loadState()).homeChat?.home, true)
+      await h.coordinator.stop()
+    },
+    {
+      statePatch: {
+        selectedBot: { id: BOT_ID, name: '管家' },
+        homeChat: { chatId: HOME_CHAT_ID, title: 'Home', nativeSid: NATIVE_SID }
+      }
+    }
+  )
+
+  // Case 2: selectedBot only (no homeChat).
+  await withHarness(
+    async (h) => {
+      h.pushInbound('只有Bot')
+      await waitFor(() => sendCalls(h)[0], { label: 'sent to home' })
+      assert.equal(envelopeOf(sendCalls(h)[0]).sessionId, NATIVE_SID)
+      completeLatestTurn(h, ['home-ok'])
+      await h.waitForReply('home-ok')
+      await h.coordinator.stop()
+    },
+    {
+      statePatch: {
+        selectedBot: { id: BOT_ID, name: '管家' },
+        homeChat: undefined
+      }
+    }
+  )
+})
+
+test('mirror scope is isolated by (botId, chatId) and switching chats within the same Bot resets baseline without replay', async () => {
+  const { h, bySession } = await createMirrorHarness({
+    native: desktopTurn(1, { userText: '主聊天旧问', assistant: '主聊天旧答', baseSeq: 1 })
+  })
+  try {
+    const sideId = 'chat-xiaohei'
+    const sideNative = 'native-xiaohei'
+    h.fake.chats.set(BOT_ID, [
+      { id: HOME_CHAT_ID, title: 'Home', home: true, homeOf: 'owner', closed: false },
+      { id: sideId, title: '小黑', home: false, closed: false }
+    ])
+    h.fake.nativeSidByChat.set(sideId, sideNative)
+    bySession.set(sideNative, desktopTurn(2, { userText: '小黑旧问', assistant: '小黑旧答', baseSeq: 10 }))
+
+    await waitMirrorCursor(h)
+    await h.coordinator.selectBot(BOT_ID, sideId)
+    await waitFor(async () => (await h.store.loadState()).mirror?.scope?.chatId === sideId, {
+      label: 'mirror scope switched to 小黑'
+    })
+    await delay(40)
+    assert.deepEqual(h.sentTexts(), [], 'switching chats in same Bot must not replay 小黑 history')
+
+    // A new turn in Home Chat must NOT be mirrored while bound to 小黑.
+    bySession.get(NATIVE_SID)!.push(...desktopTurn(3, { userText: '主聊天新问', assistant: '主聊天新答', baseSeq: 20 }))
+    await delay(40)
+    assert.deepEqual(h.sentTexts(), [], 'turns on the unbound Home Chat must not leak')
+
+    // A new turn in 小黑 IS mirrored.
+    bySession.get(sideNative)!.push(...desktopTurn(4, { userText: '小黑新问', assistant: '小黑新答', baseSeq: 30 }))
+    await h.waitForReply('小黑新答')
+    assert.deepEqual(h.sentTexts(), ['【你】小黑新问', '小黑新答'])
+
+    // Switching back to Home Chat resets baseline and does not replay 主聊天新问.
+    await h.coordinator.selectBot(BOT_ID, HOME_CHAT_ID)
+    await waitFor(async () => (await h.store.loadState()).mirror?.scope?.chatId === HOME_CHAT_ID, {
+      label: 'mirror scope switched back to Home'
+    })
+    await delay(40)
+    assert.equal(h.sentTexts().length, 2, 'switching back to Home must not replay old Home turn')
+
+    bySession.get(NATIVE_SID)!.push(...desktopTurn(5, { userText: '主聊天最新', assistant: '主聊天最新答', baseSeq: 40 }))
+    await h.waitForReply('主聊天最新答')
+    assert.deepEqual(h.sentTexts(), ['【你】小黑新问', '小黑新答', '【你】主聊天最新', '主聊天最新答'])
+  } finally {
+    await h.close()
+  }
 })

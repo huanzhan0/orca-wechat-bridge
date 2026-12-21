@@ -54,18 +54,29 @@ export interface BridgeConnectionSnapshot {
   lastError?: string
 }
 
+export interface BridgeBotChatView {
+  id: string
+  title: string
+  home: boolean
+}
+
 export interface BridgeBotView {
   id: string
   name: string
   agent: string
   paused?: boolean
   hasHomeChat: boolean
+  /** Unclosed chats belonging to this Bot (Home Chat first). */
+  chats?: BridgeBotChatView[]
 }
 
 export interface BridgeHomeChatView {
+  chatId?: string
   chatIdShort: string
   title: string
   state: 'ok' | 'closed' | 'missing' | 'unknown'
+  /** True when the bound chat is the Bot's Home Chat. Absent in older snapshots -> true. */
+  home?: boolean
 }
 
 export interface BridgeModelOption {
@@ -120,6 +131,8 @@ export type ActionResultKind =
   | 'no_home'
   | 'home_closed'
   | 'home_chat'
+  | 'chat_closed'
+  | 'chat_missing'
   | 'runtime_unavailable'
   | 'fence'
   | 'select-bot-ok'
@@ -172,8 +185,8 @@ declare module 'orca' {
      * read-only into the new data directory and starts polling. Never modifies the legacy files.
      */
     'wechat.importLegacy': { output: ActionResultV2 }
-    /** Selects an existing local Bot and resolves its Home Chat. */
-    'wechat.selectBot': { input: { botId: string }; output: ActionResultV2 }
+    /** Selects an existing local Bot and an open chat (defaults to that Bot's Home Chat when `chatId` is omitted). */
+    'wechat.selectBot': { input: { botId: string; chatId?: string }; output: ActionResultV2 }
     /** Enables or disables mirroring desktop Home Chat turns to WeChat (re-enabling starts a fresh baseline). */
     'wechat.setMirror': { input: { enabled: boolean }; output: ActionResultV2 }
   }

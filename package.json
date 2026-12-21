@@ -1,8 +1,8 @@
 {
   "name": "orca-wechat-bridge",
-  "version": "1.3.1",
+  "version": "1.4.0",
   "private": true,
-  "description": "Orca-native WeChat (Weixin, 微信) connector plugin: QR sign-in, Bot Home Chat routing, model switching, file transfer, and a bilingual panel.",
+  "description": "Orca-native WeChat (Weixin, 微信) connector plugin: QR sign-in, Bot chat routing, model switching, file transfer, and a bilingual panel.",
   "license": "MIT",
   "scripts": {
     "test": "orca plugin test .",

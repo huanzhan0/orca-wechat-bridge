@@ -126,6 +126,28 @@ test('store persists state, account, sync and context-token files atomically', a
     assert.equal(reloaded.loginState, 'expired')
     assert.equal(reloaded.selectedBot, undefined)
 
+    // v1.3.1 legacy state compatibility: homeChat without `home` flag loads cleanly, and
+    // explicit `home: false` round-trips for non-home bound chats.
+    await writeFile(
+      store.statePath,
+      JSON.stringify({
+        version: 1,
+        loginState: 'logged_in',
+        selectedBot: { id: 'bot-1', name: '管家' },
+        homeChat: { chatId: 'legacy-home-id', title: 'Home', nativeSid: 'legacy-native' }
+      })
+    )
+    const legacy = await store.loadState()
+    assert.deepEqual(legacy.selectedBot, { id: 'bot-1', name: '管家' })
+    assert.deepEqual(legacy.homeChat, { chatId: 'legacy-home-id', title: 'Home', nativeSid: 'legacy-native' })
+
+    await store.saveState({
+      ...legacy,
+      homeChat: { chatId: 'side-chat-id', title: '小黑', nativeSid: 'side-native', resolvedAt: 42, home: false }
+    })
+    assert.equal((await store.loadState()).homeChat?.home, false)
+    assert.equal((await store.loadState()).homeChat?.title, '小黑')
+
     const savedAt = store.savedAtNow()
     assert.equal(savedAt, '2026-12-21T04:00:00Z')
     const account = { token: 'secret-token', base_url: 'https://ilinkai.weixin.qq.com', user_id: 'owner-secret-1234', saved_at: savedAt }

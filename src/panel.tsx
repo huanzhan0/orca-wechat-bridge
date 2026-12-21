@@ -30,7 +30,9 @@ import {
   actionResultText,
   actionResultTone,
   badgeView,
-  botOptionLabel,
+  chatSelectOptions,
+  decodeChatTarget,
+  encodeChatTarget,
   normalizeLanguageSetting,
   noticeTitle,
   resolveUiLanguage,
@@ -286,10 +288,16 @@ function logoutClick(): void {
   })()
 }
 
-function selectBot(botId: string): void {
-  if (!botId) return
+function selectTarget(value: string): void {
+  if (!value) return
+  const target = decodeChatTarget(value)
+  if (!target.botId) return
   void runActionResult('select-bot', () =>
-    plugin.request('wechat.selectBot', { botId }, { timeoutMs: 60_000 })
+    plugin.request(
+      'wechat.selectBot',
+      target.chatId ? { botId: target.botId, chatId: target.chatId } : { botId: target.botId },
+      { timeoutMs: 60_000 }
+    )
   )
 }
 
@@ -620,19 +628,33 @@ function BotCard({
   const runtimeOk = snap.runtime.ok
   const bots = snap.bots
   const selected = snap.selectedBot
-  const selectedInList = !!selected && bots.some((bot) => bot.id === selected.id)
+  const selectedBotRow = selected ? bots.find((bot) => bot.id === selected.id) : undefined
+  const selectedInList = !!selectedBotRow
   const home = snap.homeChat
+  const options = chatSelectOptions(lang, bots)
+  const hasSelectableOption = options.some((opt) => !opt.disabled)
+  const hasChatList = Array.isArray(selectedBotRow?.chats)
+  let selectValue = ''
+  if (selected) {
+    if (home?.chatId && options.some((opt) => opt.value === encodeChatTarget(selected.id, home.chatId!))) {
+      selectValue = encodeChatTarget(selected.id, home.chatId)
+    } else if (!hasChatList) {
+      selectValue = selected.id
+    }
+  }
+  const boundNonHome = home?.home === false
+  const boundTitle = home?.title || home?.chatIdShort || ''
 
   return (
     <Card title={t.botCardTitle}>
       <Stack gap="sm">
         <Select
           label={t.botSelectLabel}
-          value={selected?.id ?? ''}
+          value={selectValue}
           placeholder={t.botSelectPlaceholder}
-          options={bots.map((bot) => ({ value: bot.id, label: botOptionLabel(lang, bot) }))}
-          disabled={locked || !runtimeOk || bots.length === 0}
-          onChange={(value) => selectBot(value)}
+          options={options}
+          disabled={locked || !runtimeOk || !hasSelectableOption}
+          onChange={(value) => selectTarget(value)}
         />
         {runtimeOk && bots.length === 0 && (
           <Text size="sm" tone="warning">
@@ -650,13 +672,19 @@ function BotCard({
           </Text>
         )}
         {runtimeOk && selected && home?.state === 'missing' && (
-          <Callout tone="danger" title={t.homeChatMissingTitle}>
-            <Text size="sm">{t.homeChatMissingText}</Text>
+          <Callout
+            tone="danger"
+            title={boundNonHome ? t.boundChatMissingTitle(boundTitle) : t.homeChatMissingTitle}
+          >
+            <Text size="sm">{boundNonHome ? t.boundChatMissingText : t.homeChatMissingText}</Text>
           </Callout>
         )}
         {runtimeOk && selected && home?.state === 'closed' && (
-          <Callout tone="warning" title={t.homeChatClosedTitle}>
-            <Text size="sm">{t.homeChatClosedText}</Text>
+          <Callout
+            tone="warning"
+            title={boundNonHome ? t.boundChatClosedTitle(boundTitle) : t.homeChatClosedTitle}
+          >
+            <Text size="sm">{boundNonHome ? t.boundChatClosedText : t.homeChatClosedText}</Text>
           </Callout>
         )}
       </Stack>

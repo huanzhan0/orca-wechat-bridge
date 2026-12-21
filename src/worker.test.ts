@@ -97,7 +97,7 @@ interface FakeBridgeOptions {
   stopImpl?: () => Promise<void>
   refreshImpl?: () => Promise<BridgeSnapshotV2>
   logoutImpl?: () => Promise<void>
-  selectBot?: (botId: string) => Promise<BridgeActionResult>
+  selectBot?: (botId: string, chatId?: string) => Promise<BridgeActionResult>
   setMirror?: (enabled: boolean) => Promise<BridgeActionResult>
   importLegacy?: () => Promise<BridgeActionResult>
 }
@@ -164,9 +164,9 @@ function createFakeBridge(options: FakeBridgeOptions): FakeBridgeHarness {
       if (options.refreshImpl) current = await options.refreshImpl()
       return current
     },
-    async selectBot(botId: string) {
-      calls.push({ method: 'selectBot', args: [botId] })
-      return options.selectBot ? options.selectBot(botId) : bridgeResult('select-bot-ok')
+    async selectBot(botId: string, chatId?: string) {
+      calls.push({ method: 'selectBot', args: chatId ? [botId, chatId] : [botId] })
+      return options.selectBot ? options.selectBot(botId, chatId) : bridgeResult('select-bot-ok')
     },
     async setMirror(enabled: boolean) {
       calls.push({ method: 'setMirror', args: [enabled] })
@@ -288,12 +288,20 @@ test('all panel requests are forwarded and return JSON-safe snapshots / action r
 
   fake.emit(loggedInSnapshot())
 
-  const selected = await worker.request('wechat.selectBot', { botId: 'bot-2' })
+  const selected = await worker.request('wechat.selectBot', { botId: 'bot-2', chatId: 'chat-xiaohei' })
   assert.equal(selected.ok, true)
   assert.equal(selected.kind, 'select-bot-ok')
   assert.equal(selected.snapshot.login.state, 'logged_in')
   assert.equal(hasUndefined(selected), false)
-  assert.deepEqual(fake.calls.find((call) => call.method === 'selectBot')?.args, ['bot-2'])
+  assert.deepEqual(fake.calls.find((call) => call.method === 'selectBot')?.args, ['bot-2', 'chat-xiaohei'])
+
+  // Backward compat: omitting chatId still forwards botId cleanly (defaults to Home Chat).
+  const legacySelected = await worker.request('wechat.selectBot', { botId: 'bot-1' })
+  assert.equal(legacySelected.ok, true)
+  assert.deepEqual(
+    fake.calls.filter((call) => call.method === 'selectBot').slice(-1)[0]?.args,
+    ['bot-1']
+  )
 
   // Panel model switching, direct WeChat send and context-action entries are removed.
   await assert.rejects(
@@ -685,7 +693,6 @@ test('real coordinator: logged-in activate starts polling and snapshots/status b
     assert.ok(!serialized.includes(TOKEN))
     assert.ok(!serialized.includes(OWNER))
     assert.ok(!serialized.includes(ACCOUNT))
-    assert.ok(!serialized.includes(HOME_CHAT_ID))
 
     await waitFor(() => statusBarCalls(host).some((call) => call.text === '微信在线'), {
       label: 'online status bar',
@@ -694,9 +701,10 @@ test('real coordinator: logged-in activate starts polling and snapshots/status b
     const bar = statusBarCalls(host).slice(-1)[0]
     assert.equal(bar.tone, 'neutral')
     assert.match(String(bar.tooltip), /^微信 · 在线 · /)
-    assert.match(String(bar.tooltip), /管家（claude）/)
+    assert.match(String(bar.tooltip), /管家（claude） \/ 主聊天/)
     assert.match(String(bar.tooltip), /Model A（high）/)
     assert.ok(!JSON.stringify(bar).includes(TOKEN))
+    assert.ok(!JSON.stringify(bar).includes(HOME_CHAT_ID))
 
     const started = Date.now()
     await worker.deactivate()

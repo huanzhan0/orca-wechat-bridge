@@ -38,7 +38,7 @@ export interface WorkerBridge {
   cancelLogin(): void
   logout(): Promise<void>
   refresh(): Promise<BridgeSnapshotV2>
-  selectBot(botId: string): Promise<BridgeActionResult>
+  selectBot(botId: string, chatId?: string): Promise<BridgeActionResult>
   setMirror(enabled: boolean): Promise<BridgeActionResult>
   importLegacy(): Promise<BridgeActionResult>
 }
@@ -135,6 +135,8 @@ const KNOWN_ACTION_KINDS: ReadonlySet<ActionResultKind> = new Set<ActionResultKi
   'no_home',
   'home_closed',
   'home_chat',
+  'chat_closed',
+  'chat_missing',
   'runtime_unavailable',
   'fence',
   'select-bot-ok',
@@ -609,7 +611,7 @@ function registerHandlers(state: WorkerRuntimeState, orca: OrcaWorkerApi): void 
     const bridge = state.bridge
     if (!bridge) return failureAction(state, state.initError ?? 'Bridge is not ready')
     try {
-      return fromCoordinator(state, await bridge.selectBot(input?.botId ?? ''))
+      return fromCoordinator(state, await bridge.selectBot(input?.botId ?? '', input?.chatId))
     } catch (error) {
       return failureAction(state, error)
     }

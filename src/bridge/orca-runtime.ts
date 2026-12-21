@@ -430,6 +430,14 @@ export function findHomeChat(chats: BotChat[]): BotChat | null {
   return chats.find((chat) => chat.home && chat.homeOf === 'owner') ?? chats.find((chat) => chat.home) ?? null
 }
 
+/** Open (non-closed) chats with the Home Chat placed first, preserving Orca's order for the rest. */
+export function openBotChats(chats: BotChat[]): BotChat[] {
+  const open = chats.filter((chat) => !chat.closed)
+  const home = findHomeChat(open)
+  if (!home) return open
+  return [home, ...open.filter((chat) => chat.id !== home.id)]
+}
+
 export function normalizeAgentShow(payload: unknown): AgentShowResult {
   const record = asRecord(payload)
   const rawPlaces = Array.isArray(record.places) ? record.places : []

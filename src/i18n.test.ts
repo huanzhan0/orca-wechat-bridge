@@ -4,6 +4,10 @@ import {
   actionResultTone,
   badgeView,
   botOptionLabel,
+  chatDisplayLabel,
+  chatSelectOptions,
+  decodeChatTarget,
+  encodeChatTarget,
   normalizeLanguageSetting,
   noticeTitle,
   resolveUiLanguage,
@@ -95,13 +99,13 @@ test('zh-CN and en have exactly the same non-empty string keys', () => {
   }
   // First-use guide and legacy import copy mention the steps and the single-poller warning.
   assert.match(zh.loginGuideStep1, /登录微信/)
-  assert.match(zh.loginGuideStep3, /Home Chat/)
+  assert.match(zh.loginGuideStep3, /默认主聊天/)
   assert.match(zh.legacyImportHint, /只读复制旧版登录数据/)
   assert.match(zh.legacyImportHint, /com\.orca\.bot\.im-bridge\.weixin/)
   assert.match(zh.legacyImportHint, /消息会丢失/)
   assert.match(zh.legacyImportRunningWarning, /旧版桥的连接文件/)
   assert.match(en.loginGuideStep1, /Sign in with WeChat/)
-  assert.match(en.loginGuideStep3, /Home Chat/)
+  assert.match(en.loginGuideStep3, /Home by default/)
   assert.match(en.legacyImportHint, /com\.orca\.bot\.im-bridge\.weixin/)
   assert.match(en.legacyImportHint, /messages will be lost/)
   assert.match(en.legacyImportRunningWarning, /legacy bridge endpoint file/)
@@ -130,10 +134,38 @@ test('header badge reflects connection status', () => {
   assert.deepEqual(badgeView('en', loggedIn()), { text: 'Connected', tone: 'success' })
 })
 
-test('bot labels localize', () => {
+test('bot labels and flat chat select options localize', () => {
   assert.equal(botOptionLabel('zh-CN', { name: '管家', agent: 'claude' }), '管家 · claude')
   assert.equal(botOptionLabel('zh-CN', { name: '管家', agent: 'claude', paused: true }), '管家 · claude（已暂停）')
   assert.equal(botOptionLabel('en', { name: 'Butler', agent: 'claude', paused: true }), 'Butler · claude (paused)')
+
+  assert.equal(chatDisplayLabel('zh-CN', { title: 'Home', home: true }), '主聊天')
+  assert.equal(chatDisplayLabel('en', { title: 'Home', home: true }), 'Home')
+  assert.equal(chatDisplayLabel('zh-CN', { title: '小黑', home: false }), '小黑')
+  assert.equal(chatDisplayLabel('zh-CN', { title: '', home: false }), '未命名聊天')
+  assert.deepEqual(decodeChatTarget(encodeChatTarget('bot-1', 'chat-9')), { botId: 'bot-1', chatId: 'chat-9' })
+  assert.deepEqual(decodeChatTarget('bot-1'), { botId: 'bot-1' })
+
+  const options = chatSelectOptions('zh-CN', [
+    {
+      id: 'b1',
+      name: '管家',
+      agent: 'claude',
+      hasHomeChat: true,
+      chats: [
+        { id: 'c-home', title: 'Home', home: true },
+        { id: 'c-xiaohei', title: '小黑', home: false }
+      ]
+    },
+    { id: 'b2', name: '写作助手', agent: 'codex', paused: true, hasHomeChat: true, chats: [] },
+    { id: 'b3', name: '旧格式', agent: 'claude', hasHomeChat: true }
+  ])
+  assert.deepEqual(options, [
+    { value: 'b1|c-home', label: '管家 / 主聊天' },
+    { value: 'b1|c-xiaohei', label: '管家 / 小黑' },
+    { value: 'b2', label: '写作助手（已暂停） · codex（无可用聊天）', disabled: true },
+    { value: 'b3', label: '旧格式 · claude' }
+  ])
 })
 
 test('status bar shows neutral, bridge-free localized online / signed out / signing in / expired / reconnecting states', () => {
@@ -212,11 +244,17 @@ test('status bar shows neutral, bridge-free localized online / signed out / sign
 
 test('action results localize every kind and keep raw errors as-is', () => {
   const select = actionResultText('zh-CN', result({ kind: 'select-bot-ok' }))
-  assert.match(select, /已切换到 管家（claude）/)
-  assert.match(select, /Home Chat「Home」/)
+  assert.match(select, /已切换到 管家 \/ 主聊天（claude）/)
   const selectEn = actionResultText('en', result({ kind: 'select-bot-ok' }))
-  assert.match(selectEn, /Switched to 管家 \(claude\)/)
-  assert.match(selectEn, /Home Chat "Home"/)
+  assert.match(selectEn, /Switched to 管家 \/ Home \(claude\)/)
+  const selectSide = actionResultText(
+    'zh-CN',
+    result({
+      kind: 'select-bot-ok',
+      snapshot: loggedIn({ homeChat: { chatId: 'c-2', chatIdShort: 'c-2', title: '小黑', state: 'ok', home: false } })
+    })
+  )
+  assert.match(selectSide, /已切换到 管家 \/ 小黑（claude）/)
 
   assert.match(actionResultText('zh-CN', result({ kind: 'set-model-ok' })), /Model A · effort high/)
   assert.equal(
@@ -271,6 +309,8 @@ test('action results localize every kind and keep raw errors as-is', () => {
     'no_home',
     'home_closed',
     'home_chat',
+    'chat_closed',
+    'chat_missing',
     'runtime_unavailable',
     'fence',
     'open-qr-ok',

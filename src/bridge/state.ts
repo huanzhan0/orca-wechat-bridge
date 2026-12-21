@@ -33,6 +33,8 @@ export interface HomeChatState {
   title?: string
   nativeSid?: string
   resolvedAt?: number
+  /** True when the bound chat is the Bot's Home Chat. Absent in v1.3.1 state -> treated as true. */
+  home?: boolean
 }
 
 export interface PendingTurnRecord {
@@ -502,6 +504,7 @@ function isHomeChatState(value: unknown): value is HomeChatState {
   if (record.title !== undefined && typeof record.title !== 'string') return false
   if (record.nativeSid !== undefined && typeof record.nativeSid !== 'string') return false
   if (record.resolvedAt !== undefined && typeof record.resolvedAt !== 'number') return false
+  if (record.home !== undefined && typeof record.home !== 'boolean') return false
   return true
 }
 

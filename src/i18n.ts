@@ -4,6 +4,7 @@
 import type {
   ActionResultKind,
   ActionResultV2,
+  BridgeBotChatView,
   BridgeBotView,
   BridgeConnectionSnapshot,
   BridgeSnapshotV2,
@@ -107,11 +108,18 @@ export interface UiStrings {
   botMissingTitle: string
   botMissingText: string
   botNone: string
+  homeChatTitle: string
+  untitledChat: string
+  chatNoneShort: string
   homeChatNone: string
   homeChatMissingTitle: string
   homeChatMissingText: string
   homeChatClosedTitle: string
   homeChatClosedText: string
+  boundChatClosedTitle: (title: string) => string
+  boundChatClosedText: string
+  boundChatMissingTitle: (title: string) => string
+  boundChatMissingText: string
   mirrorLabel: string
   mirrorHint: string
 
@@ -160,8 +168,8 @@ const ZH: UiStrings = {
   loginLoggedOutTitle: '尚未登录微信',
   loginLoggedOutText: '点击下方按钮获取登录二维码，然后用手机微信扫码并确认。',
   loginGuideStep1: '1. 点击「登录微信」，用手机微信扫码并在手机上确认。',
-  loginGuideStep2: '2. 登录后，在下方选择一个已有的 Orca Bot。',
-  loginGuideStep3: '3. 之后发给这个微信的消息会进入该 Bot 的 Home Chat。',
+  loginGuideStep2: '2. 登录后，在下方选择一个已有的 Orca Bot 及其聊天。',
+  loginGuideStep3: '3. 之后发给这个微信的消息会进入该聊天（默认主聊天）。',
   legacyImportButton: '从旧版 orca-im-bridge 导入登录态（免扫码）',
   legacyImportHint: '只读复制旧版登录数据，不改动旧版；导入前请先停止/禁用旧版计划任务 com.orca.bot.im-bridge.weixin，同一微信登录态不能同时被旧桥和新桥轮询，否则消息会丢失。',
   legacyImportRunningWarning: '检测到旧版桥的连接文件，旧桥可能仍在运行。请先停止/禁用旧版计划任务 com.orca.bot.im-bridge.weixin 再导入；同一微信登录态不能同时被旧桥和新桥轮询，否则消息会丢失。',
@@ -198,20 +206,27 @@ const ZH: UiStrings = {
   runtimeUnavailableTitle: '无法连接 Orca',
   runtimeUnavailableText: '无法连接 Orca（请确认 Orca 正在运行），然后点击右上角刷新。',
 
-  botCardTitle: '绑定的 Bot',
-  botSelectLabel: 'Bot',
-  botSelectPlaceholder: '请选择已有 Bot',
+  botCardTitle: '绑定的聊天',
+  botSelectLabel: '聊天',
+  botSelectPlaceholder: '请选择已有聊天',
   botPausedSuffix: '（已暂停）',
   botMissingTitle: '所选 Bot 已不在本机',
-  botMissingText: '所选 Bot 可能已被删除。请重新选择一个已有 Bot。',
+  botMissingText: '所选 Bot 可能已被删除。请重新选择一个已有聊天。',
   botNone: '本机没有可用的 Bot。请先在 Orca 中配置本机 Bot。',
-  homeChatNone: '还没有可用的 Home Chat：请先在 Orca 中为所选 Bot 打开 Home Chat（连接器不会新建会话）。',
-  homeChatMissingTitle: 'Home Chat 不存在',
-  homeChatMissingText: '该 Bot 的 Home Chat 不存在：请先在 Orca 中为它打开 Home Chat；连接器不会新建会话。',
-  homeChatClosedTitle: 'Home Chat 已关闭',
-  homeChatClosedText: 'Home Chat 当前处于关闭状态；发送微信消息或切换 Bot 时会尝试自动打开。',
+  homeChatTitle: '主聊天',
+  untitledChat: '未命名聊天',
+  chatNoneShort: '无可用聊天',
+  homeChatNone: '还没有可用的主聊天：请先在 Orca 中为所选 Bot 打开主聊天（连接器不会新建会话）。',
+  homeChatMissingTitle: '主聊天不存在',
+  homeChatMissingText: '该 Bot 的主聊天不存在：请先在 Orca 中为它打开主聊天；连接器不会新建会话。',
+  homeChatClosedTitle: '主聊天已关闭',
+  homeChatClosedText: '主聊天当前处于关闭状态；发送微信消息或切换 Bot 时会尝试自动打开。',
+  boundChatClosedTitle: (title) => `聊天「${title}」已关闭`,
+  boundChatClosedText: '该聊天已关闭或不可用（不会自动切回主聊天）。请在上方重新选择聊天，或在微信发送 /chat home / /bot。',
+  boundChatMissingTitle: (title) => `聊天「${title}」不可用`,
+  boundChatMissingText: '找不到该聊天（不会自动切回主聊天）。请在上方重新选择聊天，或在微信发送 /chat home / /bot。',
   mirrorLabel: '同步桌面聊天到微信',
-  mirrorHint: '只镜像之后的新消息（最终文本）；不回放旧历史，旧内容可发送 /history 查看。',
+  mirrorHint: '只镜像当前聊天之后的新消息（最终文本）；不回放旧历史，旧内容可发送 /history 查看。',
 
   moreActionsTitle: '更多操作',
 
@@ -258,8 +273,8 @@ const EN: UiStrings = {
   loginLoggedOutTitle: 'WeChat is not signed in',
   loginLoggedOutText: 'Click the button below to get a login QR code, then scan it with WeChat on your phone and confirm.',
   loginGuideStep1: '1. Click "Sign in with WeChat" and scan the QR code with WeChat on your phone.',
-  loginGuideStep2: '2. After signing in, choose an existing Orca Bot below.',
-  loginGuideStep3: '3. Messages sent to this WeChat then go to that Bot\'s Home Chat.',
+  loginGuideStep2: '2. After signing in, choose an existing Orca Bot and chat below.',
+  loginGuideStep3: '3. Messages sent to this WeChat then go to that chat (Home by default).',
   legacyImportButton: 'Import sign-in from legacy orca-im-bridge (no scan)',
   legacyImportHint: 'Copies the legacy sign-in read-only without changing the old data; stop/disable the legacy scheduled task com.orca.bot.im-bridge.weixin first — the same WeChat session must not be polled by both bridges, or messages will be lost.',
   legacyImportRunningWarning: 'A legacy bridge endpoint file was found, so the old bridge may still be running. Stop/disable the legacy scheduled task com.orca.bot.im-bridge.weixin before importing; the same WeChat session must not be polled by both bridges, or messages will be lost.',
@@ -296,20 +311,27 @@ const EN: UiStrings = {
   runtimeUnavailableTitle: 'Cannot reach Orca',
   runtimeUnavailableText: 'Cannot reach Orca (make sure Orca is running), then refresh in the top-right corner.',
 
-  botCardTitle: 'Bound Bot',
-  botSelectLabel: 'Bot',
-  botSelectPlaceholder: 'Choose an existing Bot',
+  botCardTitle: 'Bound chat',
+  botSelectLabel: 'Chat',
+  botSelectPlaceholder: 'Choose an existing chat',
   botPausedSuffix: ' (paused)',
   botMissingTitle: 'Selected Bot is missing',
-  botMissingText: 'The selected Bot may have been deleted. Pick another existing Bot.',
+  botMissingText: 'The selected Bot may have been deleted. Pick another open chat.',
   botNone: 'No local Bots found. Configure a local Bot in Orca first.',
+  homeChatTitle: 'Home',
+  untitledChat: 'Untitled chat',
+  chatNoneShort: 'no open chats',
   homeChatNone: 'No Home Chat yet: open the Home Chat for the selected Bot in Orca first (the bridge never creates a chat).',
   homeChatMissingTitle: 'Home Chat missing',
   homeChatMissingText: 'This Bot has no Home Chat: open it in Orca first; the bridge never creates one.',
   homeChatClosedTitle: 'Home Chat is closed',
   homeChatClosedText: 'The Home Chat is closed; it will be reopened automatically when a WeChat message arrives or the Bot changes.',
+  boundChatClosedTitle: (title) => `Chat "${title}" is closed`,
+  boundChatClosedText: 'This chat is closed or unavailable (messages will not fall back to Home). Pick another chat above or send /chat home or /bot in WeChat.',
+  boundChatMissingTitle: (title) => `Chat "${title}" is unavailable`,
+  boundChatMissingText: 'This chat could not be found (messages will not fall back to Home). Pick another chat above or send /chat home or /bot in WeChat.',
   mirrorLabel: 'Sync desktop chat to WeChat',
-  mirrorHint: 'Only new messages after enabling are mirrored (final text); old history is not replayed — use /history for that.',
+  mirrorHint: 'Only new messages in the current chat after enabling are mirrored (final text); old history is not replayed — use /history for that.',
 
   moreActionsTitle: 'More actions',
 
@@ -377,6 +399,62 @@ export function botOptionLabel(lang: UiLanguage, bot: Pick<BridgeBotView, 'name'
   return `${bot.name} · ${bot.agent}${bot.paused ? t.botPausedSuffix : ''}`
 }
 
+/** Localizes a chat title (`主聊天` / `Home` for Home Chats with default title). */
+export function chatDisplayLabel(
+  lang: UiLanguage,
+  chat: Pick<BridgeBotChatView, 'title'> & { home?: boolean }
+): string {
+  const t = uiStrings(lang)
+  const raw = (chat.title ?? '').trim()
+  if (chat.home !== false && (!raw || raw.toLowerCase() === 'home')) return t.homeChatTitle
+  return raw || t.untitledChat
+}
+
+/** Encodes a `(botId, chatId)` pair into a single flat Select option value. */
+export function encodeChatTarget(botId: string, chatId: string): string {
+  return `${botId}|${chatId}`
+}
+
+/** Decodes a flat Select option value back into `{ botId, chatId? }`. */
+export function decodeChatTarget(value: string): { botId: string; chatId?: string } {
+  const sep = value.indexOf('|')
+  if (sep < 0) return { botId: value }
+  const botId = value.slice(0, sep)
+  const chatId = value.slice(sep + 1)
+  return chatId ? { botId, chatId } : { botId }
+}
+
+/** Builds flat `Bot / Chat` options for Orca's Select component (which has no `<optgroup>`). */
+export function chatSelectOptions(
+  lang: UiLanguage,
+  bots: readonly BridgeBotView[]
+): Array<{ value: string; label: string; disabled?: boolean }> {
+  const t = uiStrings(lang)
+  const options: Array<{ value: string; label: string; disabled?: boolean }> = []
+  for (const bot of bots) {
+    const botLabel = bot.paused ? `${bot.name}${t.botPausedSuffix}` : bot.name
+    if (Array.isArray(bot.chats)) {
+      if (bot.chats.length === 0) {
+        options.push({
+          value: bot.id,
+          label: `${botLabel} · ${bot.agent}（${t.chatNoneShort}）`,
+          disabled: true
+        })
+        continue
+      }
+      for (const chat of bot.chats) {
+        options.push({
+          value: encodeChatTarget(bot.id, chat.id),
+          label: `${botLabel} / ${chatDisplayLabel(lang, chat)}`
+        })
+      }
+      continue
+    }
+    options.push({ value: bot.id, label: botOptionLabel(lang, bot) })
+  }
+  return options
+}
+
 // --- Action results ----------------------------------------------------------
 
 export function actionResultTone(result: Pick<ActionResultV2, 'ok' | 'kind'>): NoticeTone {
@@ -405,14 +483,12 @@ export function actionResultText(
   switch (kind) {
     case 'select-bot-ok': {
       const bot = snapshot.selectedBot
-      if (!bot) return zh ? '已切换 Bot。' : 'Switched Bot.'
+      if (!bot) return zh ? '已切换聊天。' : 'Switched chat.'
       const agent = bot.agent ? (zh ? `（${bot.agent}）` : ` (${bot.agent})`) : ''
-      const home = snapshot.homeChat?.title
-        ? zh
-          ? ` · Home Chat「${snapshot.homeChat.title}」`
-          : ` · Home Chat "${snapshot.homeChat.title}"`
+      const chat = snapshot.homeChat
+        ? ` / ${chatDisplayLabel(lang, snapshot.homeChat)}`
         : ''
-      return zh ? `已切换到 ${bot.name}${agent}${home}。` : `Switched to ${bot.name}${agent}${home}.`
+      return zh ? `已切换到 ${bot.name}${chat}${agent}。` : `Switched to ${bot.name}${chat}${agent}.`
     }
     case 'set-model-ok': {
       const model = snapshot.model
@@ -465,7 +541,11 @@ export function actionResultText(
     case 'home_closed':
       return `${zh ? 'Home Chat 已关闭，无法自动打开；请先在 Orca 中打开' : 'The Home Chat is closed and could not be reopened; open it in Orca first'}${errorTail(zh, error)}`
     case 'home_chat':
-      return `${zh ? '无法解析 Home Chat' : 'Could not resolve the Home Chat'}${errorTail(zh, error)}`
+      return `${zh ? '无法解析当前聊天' : 'Could not resolve the current chat'}${errorTail(zh, error)}`
+    case 'chat_closed':
+      return `${zh ? '所选聊天已关闭或不可用（不会自动切回主聊天）' : 'The selected chat is closed or unavailable (no fallback to Home)'}${errorTail(zh, error)}`
+    case 'chat_missing':
+      return `${zh ? '找不到所选聊天（不会自动切回主聊天）' : 'The selected chat was not found (no fallback to Home)'}${errorTail(zh, error)}`
     case 'runtime_unavailable':
       return `${zh ? '无法连接 Orca（请确认 Orca 正在运行）' : 'Cannot reach Orca (make sure Orca is running)'}${errorTail(zh, error)}`
     case 'fence':
@@ -491,8 +571,9 @@ function statusBarDetails(lang: UiLanguage, snapshot: BridgeSnapshotV2): string 
   const parts: string[] = []
   if (snapshot.selectedBot) {
     const bot = snapshot.selectedBot
+    const chatPart = snapshot.homeChat ? ` / ${chatDisplayLabel(lang, snapshot.homeChat)}` : ''
     parts.push(
-      `${t.statusBotLabel}${zh ? '：' : ': '}${bot.name}${bot.agent ? (zh ? `（${bot.agent}）` : ` (${bot.agent})`) : ''}`
+      `${t.statusBotLabel}${zh ? '：' : ': '}${bot.name}${bot.agent ? (zh ? `（${bot.agent}）` : ` (${bot.agent})`) : ''}${chatPart}`
     )
   } else {
     parts.push(t.statusNoBot)

@@ -34,11 +34,29 @@ const loggedInBase: Partial<BridgeSnapshotV2> = {
   },
   connection: { state: 'online', failures: 0 },
   bots: [
-    { id: 'bot-demo-1', name: '管家', agent: 'claude', hasHomeChat: true },
-    { id: 'bot-demo-2', name: '写作助手', agent: 'codex', paused: true, hasHomeChat: true }
+    {
+      id: 'bot-demo-1',
+      name: '管家',
+      agent: 'claude',
+      hasHomeChat: true,
+      chats: [
+        { id: 'chat-demo-home', title: 'Home', home: true },
+        { id: 'chat-demo-xiaohei', title: '小黑', home: false },
+        { id: 'chat-demo-xiaogo', title: '小go', home: false },
+        { id: 'chat-demo-xiaoco', title: '小co', home: false }
+      ]
+    },
+    {
+      id: 'bot-demo-2',
+      name: '写作助手',
+      agent: 'codex',
+      paused: true,
+      hasHomeChat: true,
+      chats: [{ id: 'chat-demo-2-home', title: 'Home', home: true }]
+    }
   ],
   selectedBot: { id: 'bot-demo-1', name: '管家', agent: 'claude' },
-  homeChat: { chatIdShort: 'a1b2c3d4', title: 'Home', state: 'ok' },
+  homeChat: { chatId: 'chat-demo-home', chatIdShort: 'chat-dem', title: 'Home', state: 'ok', home: true },
   model: {
     id: 'claude-sonnet',
     label: 'Claude Sonnet',
@@ -72,7 +90,11 @@ const snapshots = {
   }),
   homeChatClosed: snapshot({
     ...loggedInBase,
-    homeChat: { chatIdShort: 'a1b2c3d4', title: 'Home', state: 'closed' }
+    homeChat: { chatId: 'chat-demo-home', chatIdShort: 'chat-dem', title: 'Home', state: 'closed', home: true }
+  }),
+  boundChatClosed: snapshot({
+    ...loggedInBase,
+    homeChat: { chatId: 'chat-demo-old', chatIdShort: 'old-chat', title: '小黑', state: 'closed', home: false }
   }),
   expired: snapshot({
     login: { state: 'expired' },
@@ -106,6 +128,7 @@ export default defineCheck({
   'online-idle': scenario(snapshots.onlineIdle, 'zh-CN'),
   'mirror-off': scenario(snapshots.mirrorOff, 'zh-CN'),
   'home-chat-closed': scenario(snapshots.homeChatClosed, 'zh-CN'),
+  'bound-chat-closed': scenario(snapshots.boundChatClosed, 'zh-CN'),
   expired: scenario(snapshots.expired, 'en'),
   'runtime-unreachable': scenario(snapshots.runtimeUnreachable, 'zh-CN')
 })

@@ -35,7 +35,8 @@ import {
   findHomeChat,
   formatRuntimeError,
   isFenceStaleError,
-  isSessionNotFoundError
+  isSessionNotFoundError,
+  openBotChats
 } from './orca-runtime'
 import type {
   BotChat,
@@ -100,18 +101,27 @@ export interface BridgeConnectionSnapshot {
   lastError?: string
 }
 
+export interface BridgeBotChatView {
+  id: string
+  title: string
+  home: boolean
+}
+
 export interface BridgeBotView {
   id: string
   name: string
   agent: string
   paused?: boolean
   hasHomeChat: boolean
+  chats?: BridgeBotChatView[]
 }
 
 export interface BridgeHomeChatView {
+  chatId?: string
   chatIdShort: string
   title: string
   state: 'ok' | 'closed' | 'missing' | 'unknown'
+  home?: boolean
 }
 
 export interface BridgeModelView {
@@ -174,6 +184,8 @@ export class BridgeUserError extends Error {
 export const NATIVE_COMMANDS: ReadonlySet<string> = new Set([
   'bot',
   'b',
+  'chat',
+  'chats',
   'model',
   'models',
   'm',
@@ -248,31 +260,33 @@ export function composeInboundText(texts: string[], media: InboundMediaSummary[]
 
 export const HELP_TEXT = [
   '微信连接器命令：',
-  '/bot — 查看本机 Bot 列表',
-  '/bot <序号|名称> [首句] — 切换绑定到该 Bot（消息进它的 Home Chat，可带首句立即发送）',
+  '/bot — 查看本机 Bot 列表（含当前聊天与开放聊天数）',
+  '/bot <序号|名称> [首句] — 切换绑定到该 Bot 的主聊天（可带首句立即发送）',
+  '/chat — 查看当前 Bot 下所有未关闭的聊天（别名：/chats）',
+  '/chat <序号|名称|home> [首句] — 切换到指定聊天（可带首句立即发送）',
   '/model — 查看可用模型列表',
-  '/model <序号|id> [effort] — 切换当前模型（可同时调整推理强度）',
-  '/effort <low|medium|high|xhigh|max> — 调整当前模型的推理强度（可用级别以 /model 显示为准）',
-  '/status — 查看连接、当前 Bot、模型和运行状态',
+  '/model <序号|id> [effort] — 切换当前聊天模型（可同时调整推理强度）',
+  '/effort <low|medium|high|xhigh|max> — 调整当前聊天的推理强度（可用级别以 /model 显示为准）',
+  '/status — 查看连接、当前 Bot / 聊天、模型和运行状态',
   '/stop — 停止当前这轮回复并清空待发队列（只停微信发起的任务，不影响桌面发起的任务）',
-  '/compact [说明] — 压缩当前主聊天的上下文（可选保留重点）',
-  '/clear — 清空当前主聊天的上下文（与桌面共享，请谨慎）',
-  '/history [N] — 查看主聊天最近 N 条文字对话（默认 10，最多 30）',
-  '/sync — 查看桌面聊天同步到微信的开关状态',
+  '/compact [说明] — 压缩当前聊天的上下文（可选保留重点）',
+  '/clear — 清空当前聊天的上下文（与桌面共享，请谨慎）',
+  '/history [N] — 查看当前聊天最近 N 条文字对话（默认 10，最多 30）',
+  '/sync — 查看当前聊天同步到微信的开关状态',
   '/sync on|off — 打开或关闭桌面聊天同步到微信',
   '/help — 显示本帮助',
-  '/new、/reset — 已取消（每个 Bot 只有一个 Home Chat，换话题请用 /clear 或 /bot）'
+  '/new、/reset — 已取消（连接器不新建会话；请用 /clear 清空、/chat 切换聊天或 /bot 切换 Bot）'
 ].join('\n')
 
 export const NEW_SESSION_TEXT =
-  '已与桌面共享 Home Chat，不再新建会话。要清空上下文请发送 /clear；要切换 Bot 请发送 /bot。'
+  '连接器不会新建会话。要清空当前聊天上下文请发送 /clear；要切换聊天请发送 /chat；要切换 Bot 请发送 /bot。'
 
 export const HISTORY_DEFAULT_COUNT = 10
 export const HISTORY_MAX_COUNT = 30
 export const HISTORY_MESSAGE_MAX_CHARS = 800
 export const HISTORY_USAGE_TEXT = `用法：/history [N]，N 为 1–${HISTORY_MAX_COUNT} 的整数（默认 ${HISTORY_DEFAULT_COUNT}）。`
 export const HISTORY_EMPTY_TEXT = '还没有可显示的文字聊天记录。'
-export const SYNC_USAGE_TEXT = '用法：/sync [on|off]；不带参数查看当前主聊天同步开关状态。'
+export const SYNC_USAGE_TEXT = '用法：/sync [on|off]；不带参数查看当前聊天同步开关状态。'
 export const MIRROR_TURN_LIMIT = 200
 export const MIRROR_TAIL_LIMIT = 50
 
@@ -323,7 +337,7 @@ export interface HistoryEntry {
 
 /** Format the digest sent back to WeChat: one header and one `【你】`/`【Bot】` line per entry. */
 export function formatHistoryDigest(title: string, botName: string, entries: HistoryEntry[]): string {
-  const heading = (title ?? '').trim() || '主聊天'
+  const heading = (title ?? '').trim() || '当前聊天'
   const displayBot = (botName ?? '').trim() || 'Bot'
   const lines = [`— ${heading} · 最近 ${entries.length} 条 —`]
   for (const entry of entries) {
@@ -331,6 +345,16 @@ export function formatHistoryDigest(title: string, botName: string, entries: His
     lines.push(`${prefix}${truncateHistoryMessage(entry.text)}`)
   }
   return lines.join('\n')
+}
+
+export function chatDisplayTitle(chat: { title?: string; home?: boolean; id?: string }): string {
+  const raw = (chat.title ?? '').trim()
+  if (chat.home) {
+    if (!raw || raw.toLowerCase() === 'home') return '主聊天'
+    return raw
+  }
+  if (raw) return raw
+  return chat.id ? shortId(chat.id) : '未命名聊天'
 }
 
 function formatBridgeError(error: unknown): string {
@@ -679,6 +703,7 @@ export class BridgeCoordinator {
   private runtimeOk = true
   private runtimeError?: string
   private localBots: LocalBot[] = []
+  private chatsByBot = new Map<string, BridgeBotChatView[]>()
   private selectedBotAgent = ''
   private homeChatView?: BridgeHomeChatView
   private modelView?: BridgeModelView
@@ -701,6 +726,7 @@ export class BridgeCoordinator {
   private pumpRunning = false
   private commandChain: Promise<void> = Promise.resolve()
   private lastBotMenu?: { shownAt: number; ids: string[] }
+  private lastChatMenu?: { botId: string; shownAt: number; ids: string[] }
   private lastModelMenu?: { shownAt: number; ids: string[] }
 
   private logs: BridgeLogEntry[] = []
@@ -808,13 +834,17 @@ export class BridgeCoordinator {
       login,
       connection: { ...this.connection },
       runtime: { ok: this.runtimeOk, ...(this.runtimeError ? { error: this.runtimeError } : {}) },
-      bots: this.localBots.map((bot) => ({
-        id: bot.id,
-        name: bot.name,
-        agent: bot.agent,
-        ...(bot.paused ? { paused: true } : {}),
-        hasHomeChat: bot.hasHomeChat
-      })),
+      bots: this.localBots.map((bot) => {
+        const chats = this.chatsByBot.get(bot.id)
+        return {
+          id: bot.id,
+          name: bot.name,
+          agent: bot.agent,
+          ...(bot.paused ? { paused: true } : {}),
+          hasHomeChat: bot.hasHomeChat,
+          ...(chats ? { chats: chats.map((chat) => ({ ...chat })) } : {})
+        }
+      }),
       ...(selectedBot ? { selectedBot } : {}),
       ...(this.homeChatView ? { homeChat: { ...this.homeChatView } } : {}),
       ...(this.modelView
@@ -1065,6 +1095,50 @@ export class BridgeCoordinator {
     }
   }
 
+  private boundTargetChat(): { chatId: string; title: string; home: boolean } | undefined {
+    const saved = this.state.homeChat
+    if (!saved?.chatId) return undefined
+    return {
+      chatId: saved.chatId,
+      title: (saved.title ?? '').trim() || (saved.home === false ? '' : 'Home'),
+      // Legacy v1.3.1 state.json has no `home` field -> treat as Home Chat.
+      home: saved.home !== false
+    }
+  }
+
+  private recordBotChats(botId: string, chats: BotChat[]): BotChat[] {
+    const open = openBotChats(chats)
+    this.chatsByBot.set(
+      botId,
+      open.map((chat) => ({
+        id: chat.id,
+        title: chat.title || (chat.home ? 'Home' : ''),
+        home: chat.home
+      }))
+    )
+    return open
+  }
+
+  private async refreshAllBotChats(bots: LocalBot[]): Promise<Map<string, BotChat[]>> {
+    const allByBot = new Map<string, BotChat[]>()
+    const activeIds = new Set(bots.map((bot) => bot.id))
+    for (const id of this.chatsByBot.keys()) {
+      if (!activeIds.has(id)) this.chatsByBot.delete(id)
+    }
+    await Promise.all(
+      bots.map(async (bot) => {
+        try {
+          const { chats } = await this.runtime.listBotChats(bot.id, true)
+          allByBot.set(bot.id, chats)
+          this.recordBotChats(bot.id, chats)
+        } catch (error) {
+          this.log('warn', `bot chats read failed (${bot.name}): ${formatRuntimeError(error)}`)
+        }
+      })
+    )
+    return allByBot
+  }
+
   private async refreshRuntimeInfo(): Promise<void> {
     try {
       const bots = await this.runtime.listLocalBots()
@@ -1075,11 +1149,13 @@ export class BridgeCoordinator {
       this.runtimeOk = false
       this.runtimeError = formatRuntimeError(error)
       this.localBots = []
+      this.chatsByBot.clear()
       this.homeChatView = undefined
       this.modelView = undefined
       this.selectedBotAgent = ''
       return
     }
+    const allByBot = await this.refreshAllBotChats(this.localBots)
     const selected = this.state.selectedBot
     if (!selected) {
       this.homeChatView = undefined
@@ -1095,15 +1171,37 @@ export class BridgeCoordinator {
     }
     this.selectedBotAgent = bot.agent
     try {
-      const resolved = await this.resolveHomeChat(bot, { reopen: false, persist: false })
+      const resolved = await this.resolveBotChat(bot, {
+        mode: 'bound',
+        reopen: false,
+        persist: false,
+        preloadedChats: allByBot.get(bot.id)
+      })
       this.homeChatView = resolved.view
       if (resolved.nativeSid) await this.refreshModelInfo(resolved.nativeSid, resolved.chat.id)
     } catch (error) {
       const kind = error instanceof BridgeUserError ? error.kind : 'failed'
-      this.homeChatView = {
-        chatIdShort: shortId(this.state.homeChat?.chatId ?? ''),
-        title: this.state.homeChat?.title || 'Home',
-        state: kind === 'home_closed' ? 'closed' : 'missing'
+      const bound = this.boundTargetChat()
+      if (kind === 'chat_closed' || kind === 'chat_missing') {
+        this.modelView = undefined
+        return
+      }
+      if (bound && !bound.home) {
+        this.homeChatView = {
+          chatId: bound.chatId,
+          chatIdShort: shortId(bound.chatId),
+          title: bound.title || shortId(bound.chatId),
+          state: 'missing',
+          home: false
+        }
+      } else {
+        this.homeChatView = {
+          ...(bound?.chatId ? { chatId: bound.chatId } : {}),
+          chatIdShort: shortId(bound?.chatId ?? ''),
+          title: bound?.title || 'Home',
+          state: kind === 'home_closed' ? 'closed' : 'missing',
+          home: true
+        }
       }
       this.modelView = undefined
     }
@@ -1144,11 +1242,105 @@ export class BridgeCoordinator {
     if (emit && changed) this.emitSnapshot()
   }
 
-  private async resolveHomeChat(
+  private async resolveBotChat(
     bot: LocalBot,
-    options: { reopen: boolean; persist?: boolean }
+    options: {
+      mode: 'bound' | 'home' | 'chat'
+      chatId?: string
+      reopen: boolean
+      persist?: boolean
+      preloadedChats?: BotChat[]
+    }
   ): Promise<ResolvedHome> {
-    const { chats } = await this.runtime.listBotChats(bot.id, true)
+    const chats = options.preloadedChats ?? (await this.runtime.listBotChats(bot.id, true)).chats
+    this.recordBotChats(bot.id, chats)
+    const bound = this.boundTargetChat()
+    const explicitChatId = options.mode === 'chat' ? (options.chatId ?? '').trim() : undefined
+    const useSpecific =
+      options.mode === 'chat' || (options.mode === 'bound' && bound !== undefined && !bound.home)
+
+    if (useSpecific) {
+      const targetId = explicitChatId ?? bound!.chatId
+      const targetTitleFallback =
+        options.mode === 'bound' && bound ? bound.title : ''
+      const found = chats.find((candidate) => candidate.id === targetId)
+      if (!found) {
+        const title = targetTitleFallback || shortId(targetId)
+        if (options.mode === 'bound') {
+          this.homeChatView = {
+            chatId: targetId,
+            chatIdShort: shortId(targetId),
+            title,
+            state: 'missing',
+            home: false
+          }
+        }
+        throw new BridgeUserError(
+          'chat_missing',
+          options.mode === 'bound'
+            ? `已绑定的聊天「${title}」已不可用或不存在（不会自动切回主聊天）。请发送 /chat home 或 /bot 重新选择。`
+            : `未找到指定的聊天（不会自动切回主聊天）。请发送 /chat 查看当前可用聊天。`
+        )
+      }
+      if (found.closed) {
+        const title = found.title || targetTitleFallback || shortId(found.id)
+        if (found.home && options.mode === 'chat' && options.reopen) {
+          try {
+            await this.runtime.openChat(bot.name, found.id)
+          } catch (error) {
+            throw new BridgeUserError(
+              'home_closed',
+              `主聊天处于关闭状态，自动打开失败（${formatRuntimeError(error)}）；请在 Orca 中打开该 Bot 后再试。`
+            )
+          }
+        } else {
+          if (options.mode === 'bound') {
+            this.homeChatView = {
+              chatId: found.id,
+              chatIdShort: shortId(found.id),
+              title,
+              state: 'closed',
+              home: found.home
+            }
+          }
+          throw new BridgeUserError(
+            'chat_closed',
+            options.mode === 'bound'
+              ? `已绑定的聊天「${title}」已关闭或不可用（不会自动切回主聊天）。请发送 /chat home 或 /bot 重新选择。`
+              : `聊天「${title}」已关闭或不可用，未切换。请发送 /chat 查看当前可用聊天。`
+          )
+        }
+      }
+      const chat = found.closed ? { ...found, closed: false } : found
+      let nativeSid: string
+      try {
+        const resolved = await this.runtime.resolveNativeSessionId(chat.id)
+        nativeSid = resolved.nativeSid
+      } catch (error) {
+        this.log('warn', `agent.show failed: ${formatRuntimeError(error)}`)
+        nativeSid = chat.id
+      }
+      const view: BridgeHomeChatView = {
+        chatId: chat.id,
+        chatIdShort: shortId(chat.id),
+        title: chat.title || (chat.home ? 'Home' : ''),
+        state: 'ok',
+        home: chat.home
+      }
+      this.homeChatView = view
+      if (options.persist !== false) {
+        this.state.homeChat = {
+          chatId: chat.id,
+          title: chat.title || (chat.home ? 'Home' : ''),
+          nativeSid,
+          resolvedAt: this.now(),
+          home: chat.home
+        }
+        await this.saveStateSafe()
+      }
+      return { bot, chat, nativeSid, view }
+    }
+
     const home = findHomeChat(chats)
     if (!home) {
       throw new BridgeUserError(
@@ -1160,9 +1352,11 @@ export class BridgeCoordinator {
     if (home.closed) {
       if (!options.reopen) {
         const view: BridgeHomeChatView = {
+          chatId: home.id,
           chatIdShort: shortId(home.id),
           title: home.title || 'Home',
-          state: 'closed'
+          state: 'closed',
+          home: true
         }
         this.homeChatView = view
         return { bot, chat: home, view }
@@ -1186,9 +1380,11 @@ export class BridgeCoordinator {
       nativeSid = chat.id
     }
     const view: BridgeHomeChatView = {
+      chatId: chat.id,
       chatIdShort: shortId(chat.id),
       title: chat.title || 'Home',
-      state: 'ok'
+      state: 'ok',
+      home: true
     }
     this.homeChatView = view
     if (options.persist !== false) {
@@ -1196,7 +1392,8 @@ export class BridgeCoordinator {
         chatId: chat.id,
         title: chat.title || 'Home',
         nativeSid,
-        resolvedAt: this.now()
+        resolvedAt: this.now(),
+        home: true
       }
       await this.saveStateSafe()
     }
@@ -1212,16 +1409,16 @@ export class BridgeCoordinator {
     this.selectedBotAgent = bot.agent
     let resolved: ResolvedHome
     try {
-      resolved = await this.resolveHomeChat(bot, { reopen: true, persist: true })
+      resolved = await this.resolveBotChat(bot, { mode: 'bound', reopen: true, persist: true })
     } catch (error) {
       if (error instanceof BridgeUserError) throw error
-      throw new BridgeUserError('home_chat', `无法解析 Home Chat：${formatRuntimeError(error)}`)
+      throw new BridgeUserError('home_chat', `无法解析当前聊天：${formatRuntimeError(error)}`)
     }
     return {
       bot,
       chat: resolved.chat,
       nativeSid: resolved.nativeSid ?? resolved.chat.id,
-      title: resolved.chat.title || 'Home',
+      title: chatDisplayTitle(resolved.chat),
       chatIdShort: shortId(resolved.chat.id)
     }
   }
@@ -1829,6 +2026,7 @@ export class BridgeCoordinator {
       if (name === 'help' || name === 'start') await this.sendReply(HELP_TEXT)
       else if (name === 'new' || name === 'reset') await this.sendReply(NEW_SESSION_TEXT)
       else if (name === 'bot' || name === 'b') await this.handleBotCommand(command.args)
+      else if (name === 'chat' || name === 'chats') await this.handleChatCommand(command.args)
       else if (name === 'model' || name === 'models' || name === 'm') await this.handleModelCommand(command.args)
       else if (name === 'effort') await this.handleEffortCommand(command.args)
       else if (name === 'status') await this.handleStatusCommand()
@@ -1850,6 +2048,7 @@ export class BridgeCoordinator {
   private async handleBotCommand(args: string): Promise<void> {
     if (!args.trim()) {
       const bots = await this.loadLocalBotsOrThrow()
+      await this.refreshAllBotChats(bots)
       this.lastBotMenu = { shownAt: this.now(), ids: bots.map((bot) => bot.id) }
       this.emitSnapshot()
       if (bots.length === 0) {
@@ -1859,12 +2058,18 @@ export class BridgeCoordinator {
       const lines = ['本机 Bot 列表（不会新建 Bot 或会话）：']
       bots.forEach((bot, index) => {
         const tags: string[] = []
-        if (this.state.selectedBot?.id === bot.id) tags.push('当前')
+        if (this.state.selectedBot?.id === bot.id) {
+          const bound = this.boundTargetChat()
+          tags.push(bound ? `当前：${chatDisplayTitle({ title: bound.title, home: bound.home, id: bound.chatId })}` : '当前')
+        }
+        const openChats = this.chatsByBot.get(bot.id)
+        if (openChats) tags.push(`${openChats.length} 个聊天`)
         if (bot.paused) tags.push('已暂停')
         if (!bot.hasHomeChat) tags.push('暂无 Home Chat')
         lines.push(`${index + 1}. ${bot.name}（${bot.agent || '未知 agent'}）${tags.length > 0 ? ` · ${tags.join(' · ')}` : ''}`)
       })
-      lines.push('发送 /bot <序号|名称> [首句] 切换，例如：/bot 2 你好')
+      lines.push('发送 /bot <序号|名称> [首句] 切换到该 Bot 的主聊天，例如：/bot 2 你好')
+      lines.push('查看/切换当前 Bot 下的具体聊天请发送 /chat')
       await this.sendReply(lines.join('\n'))
       return
     }
@@ -1879,7 +2084,117 @@ export class BridgeCoordinator {
     if (result.ok && remainder) this.enqueueSyntheticMessage(remainder)
   }
 
-  private async selectBotByToken(token: string): Promise<BridgeActionResult> {
+  private async handleChatCommand(args: string): Promise<void> {
+    const selected = this.state.selectedBot
+    if (!selected) {
+      await this.sendReply('还没有选择 Bot。请先发送 /bot 选择本机已有 Bot。')
+      return
+    }
+    const bots = await this.loadLocalBotsOrThrow()
+    const bot = bots.find((candidate) => candidate.id === selected.id)
+    if (!bot) {
+      await this.sendReply('所选 Bot 不在本机或已被移除，请发送 /bot 重新选择。')
+      return
+    }
+    this.selectedBotAgent = bot.agent
+    const { chats } = await this.runtime.listBotChats(bot.id, true)
+    const openChats = this.recordBotChats(bot.id, chats)
+    if (!args.trim()) {
+      this.lastChatMenu = { botId: bot.id, shownAt: this.now(), ids: openChats.map((chat) => chat.id) }
+      this.emitSnapshot()
+      if (openChats.length === 0) {
+        await this.sendReply(`Bot「${bot.name}」当前没有未关闭的聊天（不会新建）。请先在 Orca 中打开聊天。`)
+        return
+      }
+      const bound = this.boundTargetChat()
+      const lines = [`当前 Bot「${bot.name}」的聊天（共 ${openChats.length} 个）：`]
+      if (bound && !bound.home) {
+        const boundRow = chats.find((chat) => chat.id === bound.chatId)
+        if (!boundRow || boundRow.closed) {
+          const title = boundRow?.title || bound.title || shortId(bound.chatId)
+          lines.push(`⚠️ 当前绑定的「${title}」已关闭或不可用（不会自动切回主聊天），请选择以下聊天：`)
+        }
+      }
+      openChats.forEach((chat, index) => {
+        const tags: string[] = []
+        if (chat.home) tags.push('[主聊天]')
+        if (bound?.chatId === chat.id) tags.push('[当前]')
+        const label = chatDisplayTitle(chat)
+        lines.push(`${index + 1}. ${label}${tags.length > 0 ? ` ${tags.join(' ')}` : ''}`)
+      })
+      lines.push('发送 /chat <序号|名称|home> [首句] 切换，例如：/chat 2 你好')
+      await this.sendReply(lines.join('\n'))
+      return
+    }
+    const { token, remainder } = parseBotArgs(args)
+    let result: BridgeActionResult
+    try {
+      result = await this.selectChatByToken(bot, chats, openChats, token)
+    } catch (error) {
+      result = actionError(error)
+    }
+    await this.sendReply(result.message)
+    if (result.ok && remainder) this.enqueueSyntheticMessage(remainder)
+  }
+
+  private async selectChatByToken(
+    bot: LocalBot,
+    allChats: BotChat[],
+    openChats: BotChat[],
+    token: string
+  ): Promise<BridgeActionResult> {
+    if (this.isBusyForControl()) {
+      return { ok: false, kind: 'busy', message: '正在忙，请等回复或发送 /stop 后再切换聊天。' }
+    }
+    const raw = token.trim()
+    if (!raw) return { ok: false, kind: 'missing', message: '请提供聊天序号、名称或 home；发送 /chat 查看列表。' }
+    const lower = raw.toLowerCase()
+    if (/^\d+$/.test(raw)) {
+      const menu = this.lastChatMenu
+      if (!menu || menu.botId !== bot.id || this.now() - menu.shownAt > this.menuTtlMs) {
+        return { ok: false, kind: 'missing', message: '请先发送 /chat 查看当前 Bot 的聊天列表。' }
+      }
+      const id = menu.ids[Number(raw) - 1]
+      if (!id) return { ok: false, kind: 'missing', message: `未找到序号为 ${raw} 的聊天；发送 /chat 查看列表。` }
+      const row = allChats.find((chat) => chat.id === id)
+      if (!row) return { ok: false, kind: 'chat_missing', message: '该聊天已不可用或不存在，未切换。请发送 /chat 查看最新列表。' }
+      if (row.closed) {
+        const title = chatDisplayTitle(row)
+        return { ok: false, kind: 'chat_closed', message: `聊天「${title}」已关闭或不可用，未切换。请发送 /chat 查看最新列表。` }
+      }
+      return await this.switchToChat(bot, row, { allChats, reopenIfHome: row.home })
+    }
+    if (lower === 'home' || raw === '主聊天') {
+      return await this.switchToBot(bot, { allChats })
+    }
+    const byId = allChats.find((chat) => chat.id === raw)
+    if (byId) {
+      if (byId.closed) {
+        const title = chatDisplayTitle(byId)
+        return { ok: false, kind: 'chat_closed', message: `聊天「${title}」已关闭或不可用，未切换。请发送 /chat 查看最新列表。` }
+      }
+      return await this.switchToChat(bot, byId, { allChats, reopenIfHome: byId.home })
+    }
+    const exactOpen = openChats.filter((chat) => (chat.title ?? '').trim().toLowerCase() === lower)
+    if (exactOpen.length > 1) {
+      return {
+        ok: false,
+        kind: 'missing',
+        message: `有 ${exactOpen.length} 个未关闭的聊天都叫「${raw}」，请先发送 /chat 后用序号切换。`
+      }
+    }
+    if (exactOpen.length === 1) {
+      return await this.switchToChat(bot, exactOpen[0], { allChats, reopenIfHome: exactOpen[0].home })
+    }
+    const closedMatch = allChats.find((chat) => chat.closed && (chat.title ?? '').trim().toLowerCase() === lower)
+    if (closedMatch) {
+      const title = chatDisplayTitle(closedMatch)
+      return { ok: false, kind: 'chat_closed', message: `聊天「${title}」已关闭或不可用，未切换。请发送 /chat 查看最新列表。` }
+    }
+    return { ok: false, kind: 'missing', message: `未找到未关闭的聊天「${raw}」。发送 /chat 查看列表。` }
+  }
+
+  private async selectBotByToken(token: string, chatId?: string): Promise<BridgeActionResult> {
     if (this.isBusyForControl()) {
       return { ok: false, kind: 'busy', message: '正在忙，请等回复或发送 /stop 后再切换 Bot。' }
     }
@@ -1901,31 +2216,109 @@ export class BridgeCoordinator {
         bots.find((bot) => bot.name.toLowerCase() === lower)
     }
     if (!target) return { ok: false, kind: 'missing', message: `未找到本机 Bot「${raw}」。发送 /bot 查看列表。` }
+    const wantedChat = (chatId ?? '').trim()
+    if (wantedChat) {
+      const { chats } = await this.runtime.listBotChats(target.id, true)
+      const row = chats.find((chat) => chat.id === wantedChat)
+      if (!row) {
+        return { ok: false, kind: 'chat_missing', message: '未找到指定的聊天（不会自动切回主聊天）。请重新选择。' }
+      }
+      if (row.closed) {
+        const title = chatDisplayTitle(row)
+        return { ok: false, kind: 'chat_closed', message: `聊天「${title}」已关闭或不可用（不会自动切回主聊天）。请重新选择。` }
+      }
+      return await this.switchToChat(target, row, { allChats: chats, reopenIfHome: row.home })
+    }
     return await this.switchToBot(target)
   }
 
-  private async switchToBot(bot: LocalBot): Promise<BridgeActionResult> {
+  private async switchToChat(
+    bot: LocalBot,
+    chat: BotChat,
+    options: { allChats?: BotChat[]; reopenIfHome?: boolean } = {}
+  ): Promise<BridgeActionResult> {
+    if (this.isBusyForControl()) {
+      return { ok: false, kind: 'busy', message: '正在忙，请等回复或发送 /stop 后再切换聊天。' }
+    }
+    let resolved: ResolvedHome
+    try {
+      resolved = await this.resolveBotChat(bot, {
+        mode: 'chat',
+        chatId: chat.id,
+        reopen: options.reopenIfHome === true && chat.home,
+        persist: false,
+        preloadedChats: options.allChats
+      })
+    } catch (error) {
+      return actionError(error)
+    }
+    const previousBotId = this.state.selectedBot?.id
+    const previousChatId = this.state.homeChat?.chatId
+    const changed = previousBotId !== bot.id || previousChatId !== resolved.chat.id
+    this.state.selectedBot = { id: bot.id, name: bot.name }
+    this.selectedBotAgent = bot.agent
+    this.state.homeChat = {
+      chatId: resolved.chat.id,
+      title: resolved.chat.title || (resolved.chat.home ? 'Home' : ''),
+      nativeSid: resolved.nativeSid,
+      resolvedAt: this.now(),
+      home: resolved.chat.home
+    }
+    this.homeChatView = resolved.view
+    this.lastModelMenu = undefined
+    if (previousBotId !== bot.id) this.lastChatMenu = undefined
+    this.resetMirrorBaseline({ clearDedupe: changed })
+    this.ensureMirrorState().scope = {
+      botId: bot.id,
+      chatId: resolved.chat.id,
+      nativeSid: resolved.nativeSid ?? resolved.chat.id
+    }
+    await this.saveStateSafe()
+    await this.refreshModelInfo(resolved.nativeSid ?? resolved.chat.id, resolved.chat.id)
+    const displayTitle = chatDisplayTitle(resolved.chat)
+    this.log('info', `selected chat ${bot.name} / ${displayTitle} (${shortId(resolved.chat.id)})`)
+    this.emitSnapshot()
+    return {
+      ok: true,
+      kind: 'select-bot-ok',
+      message: `已切换到 ${bot.name} / ${displayTitle}（${bot.agent || '未知 agent'}）${changed ? '' : '（未变化）'}`
+    }
+  }
+
+  private async switchToBot(
+    bot: LocalBot,
+    options: { allChats?: BotChat[] } = {}
+  ): Promise<BridgeActionResult> {
     if (this.isBusyForControl()) {
       return { ok: false, kind: 'busy', message: '正在忙，请等回复或发送 /stop 后再切换 Bot。' }
     }
     let resolved: ResolvedHome
     try {
-      resolved = await this.resolveHomeChat(bot, { reopen: true, persist: false })
+      resolved = await this.resolveBotChat(bot, {
+        mode: 'home',
+        reopen: true,
+        persist: false,
+        preloadedChats: options.allChats
+      })
     } catch (error) {
       return actionError(error)
     }
-    const previousId = this.state.selectedBot?.id
+    const previousBotId = this.state.selectedBot?.id
+    const previousChatId = this.state.homeChat?.chatId
+    const changed = previousBotId !== bot.id || previousChatId !== resolved.chat.id
     this.state.selectedBot = { id: bot.id, name: bot.name }
     this.selectedBotAgent = bot.agent
     this.state.homeChat = {
       chatId: resolved.chat.id,
       title: resolved.chat.title || 'Home',
       nativeSid: resolved.nativeSid,
-      resolvedAt: this.now()
+      resolvedAt: this.now(),
+      home: true
     }
     this.homeChatView = resolved.view
     this.lastModelMenu = undefined
-    this.resetMirrorBaseline({ clearDedupe: previousId !== bot.id })
+    if (previousBotId !== bot.id) this.lastChatMenu = undefined
+    this.resetMirrorBaseline({ clearDedupe: changed })
     this.ensureMirrorState().scope = {
       botId: bot.id,
       chatId: resolved.chat.id,
@@ -1938,7 +2331,7 @@ export class BridgeCoordinator {
     return {
       ok: true,
       kind: 'select-bot-ok',
-      message: `已切换到 ${bot.name}（${bot.agent || '未知 agent'}）· Home Chat「${resolved.chat.title || 'Home'}」${previousId === bot.id ? '（未变化）' : ''}`
+      message: `已切换到 ${bot.name} / 主聊天（${bot.agent || '未知 agent'}）${changed ? '' : '（未变化）'}`
     }
   }
 
@@ -2006,7 +2399,7 @@ export class BridgeCoordinator {
     } catch (error) {
       await this.sendReply(
         isSessionNotFoundError(error)
-          ? '无法读取 Home Chat 会话，请在 Orca 中打开该 Bot 的 Home Chat 后重试。'
+          ? '无法读取当前聊天会话，请在 Orca 中打开该聊天后重试。'
           : actionError(error).message
       )
     }
@@ -2037,11 +2430,11 @@ export class BridgeCoordinator {
       )
       this.updateActivity(page)
       if (page.working || page.actionablePromptIds.length > 0 || page.queuedMessages.length > 0) {
-        return { ok: false, kind: 'busy', message: 'Home Chat 正在执行或排队中，请等结束后再切换模型。' }
+        return { ok: false, kind: 'busy', message: '当前聊天正在执行或排队中，请等结束后再切换模型。' }
       }
     } catch (error) {
       if (isSessionNotFoundError(error)) throw error
-      return { ok: false, kind: 'failed', message: `无法读取 Home Chat 状态：${formatRuntimeError(error)}` }
+      return { ok: false, kind: 'failed', message: `无法读取当前聊天状态：${formatRuntimeError(error)}` }
     }
     const previousEffort = typeof options.current.effort === 'string' ? options.current.effort : undefined
     let desiredEffort: string | undefined
@@ -2135,7 +2528,7 @@ export class BridgeCoordinator {
       )
       this.updateActivity(page)
       if (page.working || page.actionablePromptIds.length > 0 || page.queuedMessages.length > 0) {
-        await this.sendReply('Home Chat 正在执行或排队中，请等结束后再调整。')
+        await this.sendReply('当前聊天正在执行或排队中，请等结束后再调整。')
         return
       }
       this.busyAction = 'setModel'
@@ -2159,7 +2552,7 @@ export class BridgeCoordinator {
     } catch (error) {
       await this.sendReply(
         isSessionNotFoundError(error)
-          ? '无法读取 Home Chat 会话，请在 Orca 中打开该 Bot 的 Home Chat 后重试。'
+          ? '无法读取当前聊天会话，请在 Orca 中打开该聊天后重试。'
           : actionError(error).message
       )
     }
@@ -2199,11 +2592,25 @@ export class BridgeCoordinator {
       const bot = this.localBots.find((candidate) => candidate.id === selected.id)
       lines.push(`- Bot：${selected.name}（${bot?.agent ?? this.selectedBotAgent ?? '未知 agent'}）${bot ? '' : ' · 当前列表未找到'}`)
       if (freshCtx) {
-        lines.push(`- Home Chat：${freshCtx.title}（${freshCtx.chatIdShort}）· ok`)
+        lines.push(`- 当前聊天：${selected.name} / ${freshCtx.title}（${freshCtx.chatIdShort}）· ok`)
       } else if (this.homeChatView) {
-        lines.push(`- Home Chat：${this.homeChatView.title}（${this.homeChatView.chatIdShort}）· ${this.homeChatView.state}`)
+        const display = chatDisplayTitle({
+          title: this.homeChatView.title,
+          home: this.homeChatView.home !== false,
+          id: this.homeChatView.chatId
+        })
+        const stateNote =
+          this.homeChatView.home === false && (this.homeChatView.state === 'closed' || this.homeChatView.state === 'missing')
+            ? `${this.homeChatView.state}（已关闭/不可用，不会自动切回主聊天；可用 /chat home 或 /bot 切回）`
+            : this.homeChatView.state
+        lines.push(`- 当前聊天：${selected.name} / ${display}（${this.homeChatView.chatIdShort}）· ${stateNote}`)
       } else if (this.state.homeChat) {
-        lines.push(`- Home Chat：${this.state.homeChat.title || 'Home'}（${shortId(this.state.homeChat.chatId)}）`)
+        const display = chatDisplayTitle({
+          title: this.state.homeChat.title,
+          home: this.state.homeChat.home !== false,
+          id: this.state.homeChat.chatId
+        })
+        lines.push(`- 当前聊天：${selected.name} / ${display}（${shortId(this.state.homeChat.chatId)}）`)
       }
     }
     if (freshCtx && this.runtimeOk) {
@@ -2270,8 +2677,8 @@ export class BridgeCoordinator {
   }
 
   /**
-   * Resolve the selected Bot's Home Chat without opening a closed chat or persisting state, so
-   * `/history` stays read-only even while the Home Chat is working.
+   * Resolve the currently bound chat without opening a closed chat or persisting state, so
+   * `/history` stays read-only even while the chat is working.
    */
   private async resolveHistoryContext(): Promise<SessionContext> {
     const selected = this.state.selectedBot
@@ -2282,10 +2689,10 @@ export class BridgeCoordinator {
     this.selectedBotAgent = bot.agent
     let resolved: ResolvedHome
     try {
-      resolved = await this.resolveHomeChat(bot, { reopen: false, persist: false })
+      resolved = await this.resolveBotChat(bot, { mode: 'bound', reopen: false, persist: false })
     } catch (error) {
       if (error instanceof BridgeUserError) throw error
-      throw new BridgeUserError('home_chat', `无法解析 Home Chat：${formatRuntimeError(error)}`)
+      throw new BridgeUserError('home_chat', `无法解析当前聊天：${formatRuntimeError(error)}`)
     }
     let nativeSid = resolved.nativeSid
     if (!nativeSid) {
@@ -2299,7 +2706,7 @@ export class BridgeCoordinator {
       bot,
       chat: resolved.chat,
       nativeSid,
-      title: (resolved.chat.title ?? '').trim() || '主聊天',
+      title: chatDisplayTitle(resolved.chat),
       chatIdShort: shortId(resolved.chat.id)
     }
   }
@@ -2382,7 +2789,7 @@ export class BridgeCoordinator {
       ctx = await this.resolveHistoryContext()
     } catch (error) {
       if (error instanceof BridgeUserError) await this.sendReply(error.message)
-      else await this.sendReply(`无法解析主聊天：${formatRuntimeError(error)}`)
+      else await this.sendReply(`无法解析当前聊天：${formatRuntimeError(error)}`)
       return
     }
     let entries: HistoryEntry[]
@@ -2392,9 +2799,9 @@ export class BridgeCoordinator {
       )
     } catch (error) {
       if (isSessionNotFoundError(error)) {
-        await this.sendReply('无法读取主聊天记录，请在 Orca 中打开该 Bot 的 Home Chat 后重试。')
+        await this.sendReply('无法读取当前聊天记录，请在 Orca 中打开该聊天后重试。')
       } else {
-        await this.sendReply(`读取主聊天记录失败：${formatRuntimeError(error)}`)
+        await this.sendReply(`读取当前聊天记录失败：${formatRuntimeError(error)}`)
       }
       return
     }
@@ -2421,14 +2828,14 @@ export class BridgeCoordinator {
     return {
       ok: true,
       kind: 'mirror-ok',
-      message: next ? '已开启主聊天同步到微信（只同步之后的新消息）。' : '已关闭主聊天同步到微信。'
+      message: next ? '已开启当前聊天同步到微信（只同步之后的新消息）。' : '已关闭当前聊天同步到微信。'
     }
   }
 
   private async handleSyncCommand(args: string): Promise<void> {
     const raw = (args ?? '').trim().toLowerCase()
     if (!raw) {
-      await this.sendReply(`主聊天同步到微信：${this.mirrorEnabled() ? '已开启' : '已关闭'}。`)
+      await this.sendReply(`当前聊天同步到微信：${this.mirrorEnabled() ? '已开启' : '已关闭'}。`)
       return
     }
     if (raw === 'on' || raw === 'off') {
@@ -2511,9 +2918,9 @@ export class BridgeCoordinator {
   }
 
   private async resolveMirrorContext(bot: LocalBot): Promise<SessionContext> {
-    const resolved = await this.resolveHomeChat(bot, { reopen: false, persist: false })
+    const resolved = await this.resolveBotChat(bot, { mode: 'bound', reopen: false, persist: false })
     if (resolved.view.state === 'closed') {
-      throw new BridgeUserError('home_closed', 'Home Chat 处于关闭状态')
+      throw new BridgeUserError('chat_closed', '当前聊天处于关闭状态')
     }
     let nativeSid = resolved.nativeSid
     if (!nativeSid) {
@@ -2527,7 +2934,7 @@ export class BridgeCoordinator {
       bot,
       chat: resolved.chat,
       nativeSid,
-      title: (resolved.chat.title ?? '').trim() || '主聊天',
+      title: chatDisplayTitle(resolved.chat),
       chatIdShort: shortId(resolved.chat.id)
     }
   }
@@ -2750,12 +3157,16 @@ export class BridgeCoordinator {
     }
     this.mirrorReadFailures = 0
     this.updateActivity(tailPage)
-    // Agent/model switches can move the Home Chat to a new native session: start a fresh
-    // baseline there so an old sequence cursor neither blocks nor replays turns.
+    // Switching Bot, chat, or native session resets the baseline so old turns are never replayed.
     const mirrorScope = this.state.mirror?.scope
-    if (mirrorScope && mirrorScope.chatId === ctx.chat.id && mirrorScope.nativeSid && mirrorScope.nativeSid !== ctx.nativeSid) {
+    if (
+      mirrorScope &&
+      (mirrorScope.botId !== ctx.bot.id ||
+        mirrorScope.chatId !== ctx.chat.id ||
+        (mirrorScope.nativeSid && mirrorScope.nativeSid !== ctx.nativeSid))
+    ) {
       this.mirrorBaselinePending = true
-    } else if (mirrorScope && mirrorScope.chatId === ctx.chat.id && !mirrorScope.nativeSid) {
+    } else if (mirrorScope && mirrorScope.botId === ctx.bot.id && mirrorScope.chatId === ctx.chat.id && !mirrorScope.nativeSid) {
       mirrorScope.nativeSid = ctx.nativeSid
       void this.saveStateSafe()
     }
@@ -2843,6 +3254,7 @@ export class BridgeCoordinator {
         continue
       }
       if (signal.aborted || this.stopped) return 'idle'
+      if (this.state.selectedBot?.id !== ctx.bot.id || this.state.homeChat?.chatId !== ctx.chat.id) return 'idle'
       const sent = await this.sendMirrorTurn(userText, replies, signal)
       if (!sent) {
         this.mirrorSendFailures += 1
@@ -2939,8 +3351,8 @@ export class BridgeCoordinator {
       await this.refreshHomeSessionAfterCommand()
       this.resetMirrorBaseline()
       await this.saveStateSafe()
-      this.log('info', 'cleared shared Home Chat context')
-      return { ok: true, kind: 'clear-ok', message: '已清空与桌面共享的 Home Chat 上下文。' }
+      this.log('info', 'cleared shared chat context')
+      return { ok: true, kind: 'clear-ok', message: '已清空与桌面共享的当前聊天上下文。' }
     } catch (error) {
       return { ok: false, kind: 'failed', message: `清空失败：${formatRuntimeError(error)}` }
     } finally {
@@ -3052,7 +3464,7 @@ export class BridgeCoordinator {
         return { ok: true, kind: 'compact-skipped', message: 'Orca 跳过了压缩，当前会话无需压缩。' }
       }
       if (body.presentation === 'compaction' && turn.outcome === 'success') {
-        return { ok: true, kind: 'compact-ok', message: '已压缩与桌面共享的 Home Chat 上下文。' }
+        return { ok: true, kind: 'compact-ok', message: '已压缩与桌面共享的当前聊天上下文。' }
       }
       if (body.tone === 'error' && typeof body.text === 'string' && body.text) {
         return { ok: false, kind: 'compact-failed', message: `Orca 压缩失败：${body.text}` }
@@ -3078,7 +3490,7 @@ export class BridgeCoordinator {
       this.runtimeError = undefined
       const bot = bots.find((candidate) => candidate.id === selected.id)
       if (!bot) return
-      const resolved = await this.resolveHomeChat(bot, { reopen: false, persist: true })
+      const resolved = await this.resolveBotChat(bot, { mode: 'bound', reopen: false, persist: true })
       this.homeChatView = resolved.view
       if (resolved.nativeSid) await this.refreshModelInfo(resolved.nativeSid, resolved.chat.id)
       await this.saveStateSafe()
@@ -3226,7 +3638,7 @@ export class BridgeCoordinator {
       notices.push(`⚠️ 部分微信媒体超出限制，未下载：${reasons.join('、')}。`)
     }
     if (failedCount > 0) {
-      notices.push('⚠️ 部分微信媒体下载失败，未发送到 Home Chat。')
+      notices.push('⚠️ 部分微信媒体下载失败，未发送到当前聊天。')
     }
     return { files, notices }
   }
@@ -3265,10 +3677,10 @@ export class BridgeCoordinator {
     this.selectedBotAgent = bot.agent
     let resolved: ResolvedHome
     try {
-      resolved = await this.resolveHomeChat(bot, { reopen: true, persist: true })
+      resolved = await this.resolveBotChat(bot, { mode: 'bound', reopen: true, persist: true })
     } catch (error) {
       if (error instanceof BridgeUserError) await this.sendReply(error.message)
-      else await this.sendReply(`无法解析 Home Chat：${formatRuntimeError(error)}`)
+      else await this.sendReply(`无法解析当前聊天：${formatRuntimeError(error)}`)
       return
     }
     const sessionRef = { nativeSid: resolved.nativeSid ?? resolved.chat.id }
@@ -3280,23 +3692,23 @@ export class BridgeCoordinator {
       )
     } catch (error) {
       if (isSessionNotFoundError(error)) {
-        await this.sendReply('无法读取 Home Chat 会话，请在 Orca 中打开该 Bot 的 Home Chat 后重试。')
+        await this.sendReply('无法读取当前聊天会话，请在 Orca 中打开该聊天后重试。')
       } else {
-        await this.sendReply(`无法读取 Home Chat 状态：${formatRuntimeError(error)}`)
+        await this.sendReply(`无法读取当前聊天状态：${formatRuntimeError(error)}`)
       }
       return
     }
     const nativeSid = sessionRef.nativeSid
     this.updateActivity(preflight)
     if (preflight.actionablePromptIds.length > 0) {
-      await this.sendReply('当前 Home Chat 正在等待你在电脑上确认（权限 / 提问），本条消息未发送；请先在 Orca 中处理。')
+      await this.sendReply('当前聊天正在等待你在电脑上确认（权限 / 提问），本条消息未发送；请先在 Orca 中处理。')
       return
     }
     if (preflight.working) {
-      await this.sendReply('当前 Home Chat 正在执行桌面任务，你的消息已排队，前面任务结束后处理。')
+      await this.sendReply('当前聊天正在执行桌面任务，你的消息已排队，前面任务结束后处理。')
     }
     if (!Number.isInteger(preflight.fence) || preflight.fence <= 0) {
-      await this.sendReply('无法确认 Orca 会话的运行版本，请在 Orca 打开该 Home Chat 后重试。')
+      await this.sendReply('无法确认 Orca 会话的运行版本，请在 Orca 打开该聊天后重试。')
       return
     }
     let deliveredMedia: InboundMediaSummary[] = []
@@ -3362,7 +3774,7 @@ export class BridgeCoordinator {
     } catch (error) {
       resolveSend(false)
       if (isFenceStaleError(error)) {
-        await this.sendReply('发送消息失败：Orca 会话版本已变化，重试后仍未成功，请在 Orca 查看 Home Chat。')
+        await this.sendReply('发送消息失败：Orca 会话版本已变化，重试后仍未成功，请在 Orca 查看当前聊天。')
       } else {
         this.log('warn', `turn failed: ${formatBridgeError(error)}`)
         await this.sendReply(`发送消息失败：${formatBridgeError(error)}`)
@@ -3398,11 +3810,11 @@ export class BridgeCoordinator {
         readFailures = 0
       } catch (error) {
         if (isSessionNotFoundError(error)) {
-          return { kind: 'error', message: 'Home Chat 会话不存在或已关闭，请在 Orca 中查看后重试。' }
+          return { kind: 'error', message: '当前聊天会话不存在或已关闭，请在 Orca 中查看后重试。' }
         }
         readFailures += 1
         if (readFailures >= 3) {
-          return { kind: 'error', message: `读取 Home Chat 记录失败：${formatRuntimeError(error)}` }
+          return { kind: 'error', message: `读取当前聊天记录失败：${formatRuntimeError(error)}` }
         }
         await this.sleepImpl(this.turnPollIntervalMs)
         continue
@@ -3721,7 +4133,7 @@ export class BridgeCoordinator {
     } else if (outcome.kind === 'timeout') {
       await this.sendReply('等待 Bot 回复超时（30 分钟）；请发送 /status 查看会话状态。')
     } else if (outcome.kind === 'unconfirmed') {
-      await this.sendReply('投递结果未确认：在 Home Chat 中找不到本轮记录，请在 Orca 查看。')
+      await this.sendReply('投递结果未确认：在当前聊天中找不到本轮记录，请在 Orca 查看。')
     } else if (outcome.kind === 'error') {
       await this.sendReply(outcome.message)
     }
@@ -3787,7 +4199,7 @@ export class BridgeCoordinator {
         this.runtime.getHistory(turn.nativeSid, { direction: 'tail', limit: 60 })
       )
     } catch (error) {
-      return { kind: 'failed', message: `未能读取 Home Chat 状态：${formatRuntimeError(error)}` }
+      return { kind: 'failed', message: `未能读取当前聊天状态：${formatRuntimeError(error)}` }
     }
     this.updateActivity(page)
     const submission = findSubmission(page, turn.operationId)
@@ -3901,7 +4313,7 @@ export class BridgeCoordinator {
     this.state.pendingTurn = null
     await this.saveStateSafe()
     if (this.state.ownerUserId) {
-      await this.sendReply(`上一轮微信消息的投递结果未确认，未自动重发；请在 Orca 的 Home Chat 查看${detail}。`)
+      await this.sendReply(`上一轮微信消息的投递结果未确认，未自动重发；请在 Orca 的对应聊天中查看${detail}。`)
     }
     this.emitSnapshot()
   }
@@ -3913,11 +4325,11 @@ export class BridgeCoordinator {
     return this.getSnapshot()
   }
 
-  async selectBot(botId: string): Promise<BridgeActionResult> {
+  async selectBot(botId: string, chatId?: string): Promise<BridgeActionResult> {
     const id = (botId ?? '').trim()
     if (!id) return { ok: false, kind: 'missing', message: '缺少 Bot id。' }
     try {
-      return await this.selectBotByToken(id)
+      return await this.selectBotByToken(id, chatId)
     } catch (error) {
       return actionError(error)
     }

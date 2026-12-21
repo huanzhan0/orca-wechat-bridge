@@ -1,6 +1,6 @@
 # orca-wechat-bridge v2 设计文档：Orca 原生微信连接器
 
-> 状态：已实现（插件 1.3.1，Implemented in 1.0.0；v1–v4 实施备注及 v1.0.1 / v1.1.0 / v1.2.0 / v1.3.0 / v1.3.1 备注见 §9；最初为设计 + 可行性调研）
+> 状态：已实现（插件 1.4.0，Implemented in 1.0.0；v1–v4 实施备注及 v1.0.1 / v1.1.0 / v1.2.0 / v1.3.0 / v1.3.1 / v1.4.0 备注见 §9；最初为设计 + 可行性调研）
 > 日期：2026-12-21
 > 分支：`zrishen/wechat-bridge-v2`（基于 v0.4.0 `992256c`；`main` 上已有 v0.5.0 `9b35504`（移除日志区），实施前先合并 / rebase `main`）
 > 目标版本：插件 v1.0.0（文档中按里程碑 v1 / v2 / v3 / v4 拆分）
@@ -1050,6 +1050,14 @@ export interface BridgeSnapshotV2 {
 > - 协议 / worker / i18n / 测试同步清理：删除 `PluginRequests` 的 `wechat.compact` / `wechat.clear` 及 worker handlers、`WorkerBridge.compactContext/clearContext`、`WorkerDependencies.contextWaitMs` 与后台等待/推送实现（`runContextAction`、`publishBackgroundNotice`、`timers` / `cancelWaits`、`SnapshotNotice`、`BridgeSnapshot.lastResult`）；`ActionResultKind`、`KNOWN_ACTION_KINDS`、`actionResultText` 删除 `clear-ok/running`、`compact-ok/skipped/failed/running`、`running`；删除仅面板上下文控件使用的 i18n 文案键；`BridgeModelView.compactInstructions` 从快照视图/协议移除（`/compact` 是否支持说明仍由 coordinator 读取 `agentSession.options.compactInstructions` 判断）。coordinator 的 `clearContext()` / `compactContext()` 与微信侧全部命令（`/compact`、`/clear`、`/model`、`/effort`、`/stop`、`/history`、`/sync`、`/status`、`/bot`、`/help`）保持原有行为不变。
 > - 微信 `/help` 重写为逐条中文说明：每条命令一行，写清 `/bot`（列表 + 切换绑定）、`/model` / `/effort`（模型列表、切换、推理强度级别）、`/status`、`/stop`（仅停止微信发起的任务）、`/compact [说明]`、`/clear`（与桌面共享请谨慎）、`/history [N]`、`/sync` 与 `/sync on|off`、`/help`、`/new` `/reset`（已取消）。`coordinator.test.ts` 更新为断言回复等于 `HELP_TEXT` 且包含每条命令与关键字；`README.md` / `docs/README.zh-CN.md` 微信命令表同步重写为清晰的「命令 → 作用」。
 > - 检查 / 截图 / 版本：`panel.check` 仍为 8 个场景（fixture 移除 `compactInstructions`）；`panel.test.tsx` 更新为断言折叠内只有镜像 Switch 且面板不会请求 `wechat.setModel` / `wechat.send` / `wechat.compact` / `wechat.clear`；`worker.test.ts` 断言 `wechat.compact` / `wechat.clear` 无处理器并移除后台推送测试；`docs/screenshot.png` 默认折叠首屏未变（画面：微信连接器 · 已连接 / 绑定的 Bot 管家 · claude / 更多操作 / 退出登录），无需重拍。版本升至 `1.3.1`，测试 188 项。
+>
+> **v1.4.0 备注**
+> - 绑定目标从「Bot（固定 Home Chat）」扩展为「`(botId, chatId)`（Bot 下任意未关闭聊天：主聊天、`小黑`、`小go` 等）」。`bots.chats` 过滤 `closed: true` 并按 Home 优先排序（`openBotChats`）。`state.json` 保持 `STATE_VERSION = 1` 向后兼容：`HomeChatState` 新增可选 `home?: boolean`（缺省按 `true` 处理），旧版仅含 `selectedBot` 或无 `home` 字段的 `homeChat` 自动视为该 Bot 的 Home Chat。
+> - 全链路跟随选中聊天：`resolveBotChat` 支持 `mode: 'bound' | 'home' | 'chat'`，消息收发、并发/忙检测、`/status`、`/history [N]`、`/sync`、`/compact`、`/clear`、`/stop`、`/model`、`/effort` 全部作用于当前 `(botId, chatId)`。跨 Agent/模型对齐逻辑不变（每轮重新 `agent.show` 解析 nativeSid、`session-not-found` 重试一次）。
+> - 已关闭/失效的非主聊天绝不静默回退到 Home Chat 或自动重开：`resolveBotChat` 保留原标题并将 `homeChat.state` 设为 `closed` / `missing`、`home: false`，抛出 `chat_closed` / `chat_missing`，微信提示可用 `/chat home` 或 `/bot` 切回，面板显示原标题与异常 Callout 且下拉框仍可重选。
+> - 镜像作用域按 `(botId, chatId, nativeSid)` 隔离：切换聊天（包括同一 Bot 下从 Home 切到 `小黑`）清空去重并重置基线到该聊天最新位置，绝不回放旧消息；发送前复核当前仍绑定在同一 `(botId, chatId)` 以防切换竞态。
+> - 微信命令：新增 `/chat`（别名 `/chats`）列出当前 Bot 所有未关闭聊天（标注序号、`[主聊天]`、`[当前]`）及 `/chat <序号|名称|home> [首句]`（重名提示用序号，已关闭/缺失拒绝且不回退）；`/bot` 标注当前聊天与开放聊天数，`/bot <序号|名称> [首句]` 仍切到该 Bot 的主聊天；`/status` 显示 `管家 / 小黑` 或 `管家 / 主聊天`；`/help`、`/new`、`/reset` 与 `/clear`/`/history`/`/sync` 文案同步从「主聊天」调整为「当前聊天」。
+> - 面板与协议：`BridgeBotView` 增加 `chats?: BridgeBotChatView[]`（仅未关闭聊天），`BridgeHomeChatView` 增加可选 `chatId` / `home`；`wechat.selectBot` 输入扩展为 `{ botId: string; chatId?: string }`（省略 `chatId` 时默认切到 Home Chat）；`ActionResultKind` 增加 `chat_closed` / `chat_missing`。由于 Orca `components` 面板的 `Select` 组件不支持 `<optgroup>`（仅接收扁平 `{ value, label, disabled? }[]`），面板使用单个扁平下拉框「绑定的聊天 / Bound chat」（选项如 `管家 / 主聊天`、`管家 / 小黑`）。`panel.check` 新增 `bound-chat-closed` 场景（共 9 个场景）。版本升至 `1.4.0`，测试 193 项。
 
 ### 测试策略
 
