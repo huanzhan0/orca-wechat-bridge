@@ -102,6 +102,7 @@ export interface UiStrings {
   runtimeUnavailableText: string
 
   botCardTitle: string
+  botRowLabel: string
   botSelectLabel: string
   botSelectPlaceholder: string
   botPausedSuffix: string
@@ -109,8 +110,12 @@ export interface UiStrings {
   botMissingText: string
   botNone: string
   homeChatTitle: string
+  sideChatBadge: string
   untitledChat: string
   chatNoneShort: string
+  switchToHomeButton: string
+  chatStatusClosed: string
+  chatStatusMissing: string
   homeChatNone: string
   homeChatMissingTitle: string
   homeChatMissingText: string
@@ -207,24 +212,29 @@ const ZH: UiStrings = {
   runtimeUnavailableText: '无法连接 Orca（请确认 Orca 正在运行），然后点击右上角刷新。',
 
   botCardTitle: '绑定的聊天',
+  botRowLabel: 'Bot',
   botSelectLabel: '聊天',
-  botSelectPlaceholder: '请选择已有聊天',
+  botSelectPlaceholder: '请选择聊天',
   botPausedSuffix: '（已暂停）',
   botMissingTitle: '所选 Bot 已不在本机',
-  botMissingText: '所选 Bot 可能已被删除。请重新选择一个已有聊天。',
+  botMissingText: '所选 Bot 可能已被删除。请重新选择一个已有 Bot。',
   botNone: '本机没有可用的 Bot。请先在 Orca 中配置本机 Bot。',
   homeChatTitle: '主聊天',
+  sideChatBadge: '分支聊天',
   untitledChat: '未命名聊天',
   chatNoneShort: '无可用聊天',
+  switchToHomeButton: '切回主聊天',
+  chatStatusClosed: '已关闭',
+  chatStatusMissing: '不可用',
   homeChatNone: '还没有可用的主聊天：请先在 Orca 中为所选 Bot 打开主聊天（连接器不会新建会话）。',
   homeChatMissingTitle: '主聊天不存在',
   homeChatMissingText: '该 Bot 的主聊天不存在：请先在 Orca 中为它打开主聊天；连接器不会新建会话。',
   homeChatClosedTitle: '主聊天已关闭',
   homeChatClosedText: '主聊天当前处于关闭状态；发送微信消息或切换 Bot 时会尝试自动打开。',
   boundChatClosedTitle: (title) => `聊天「${title}」已关闭`,
-  boundChatClosedText: '该聊天已关闭或不可用（不会自动切回主聊天）。请在上方重新选择聊天，或在微信发送 /chat home / /bot。',
+  boundChatClosedText: '该聊天已关闭或不可用，消息不会自动切回主聊天。',
   boundChatMissingTitle: (title) => `聊天「${title}」不可用`,
-  boundChatMissingText: '找不到该聊天（不会自动切回主聊天）。请在上方重新选择聊天，或在微信发送 /chat home / /bot。',
+  boundChatMissingText: '找不到该聊天，消息不会自动切回主聊天。',
   mirrorLabel: '同步桌面聊天到微信',
   mirrorHint: '只镜像当前聊天之后的新消息（最终文本）；不回放旧历史，旧内容可发送 /history 查看。',
 
@@ -312,24 +322,29 @@ const EN: UiStrings = {
   runtimeUnavailableText: 'Cannot reach Orca (make sure Orca is running), then refresh in the top-right corner.',
 
   botCardTitle: 'Bound chat',
+  botRowLabel: 'Bot',
   botSelectLabel: 'Chat',
-  botSelectPlaceholder: 'Choose an existing chat',
+  botSelectPlaceholder: 'Choose a chat',
   botPausedSuffix: ' (paused)',
   botMissingTitle: 'Selected Bot is missing',
-  botMissingText: 'The selected Bot may have been deleted. Pick another open chat.',
+  botMissingText: 'The selected Bot may have been deleted. Pick another local Bot.',
   botNone: 'No local Bots found. Configure a local Bot in Orca first.',
   homeChatTitle: 'Home',
+  sideChatBadge: 'Side chat',
   untitledChat: 'Untitled chat',
   chatNoneShort: 'no open chats',
+  switchToHomeButton: 'Switch to Home',
+  chatStatusClosed: 'Closed',
+  chatStatusMissing: 'Unavailable',
   homeChatNone: 'No Home Chat yet: open the Home Chat for the selected Bot in Orca first (the bridge never creates a chat).',
   homeChatMissingTitle: 'Home Chat missing',
   homeChatMissingText: 'This Bot has no Home Chat: open it in Orca first; the bridge never creates one.',
   homeChatClosedTitle: 'Home Chat is closed',
   homeChatClosedText: 'The Home Chat is closed; it will be reopened automatically when a WeChat message arrives or the Bot changes.',
   boundChatClosedTitle: (title) => `Chat "${title}" is closed`,
-  boundChatClosedText: 'This chat is closed or unavailable (messages will not fall back to Home). Pick another chat above or send /chat home or /bot in WeChat.',
+  boundChatClosedText: 'This chat is closed or unavailable; messages will not fall back to Home.',
   boundChatMissingTitle: (title) => `Chat "${title}" is unavailable`,
-  boundChatMissingText: 'This chat could not be found (messages will not fall back to Home). Pick another chat above or send /chat home or /bot in WeChat.',
+  boundChatMissingText: 'This chat could not be found; messages will not fall back to Home.',
   mirrorLabel: 'Sync desktop chat to WeChat',
   mirrorHint: 'Only new messages in the current chat after enabling are mirrored (final text); old history is not replayed — use /history for that.',
 

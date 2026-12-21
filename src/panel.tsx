@@ -1,14 +1,15 @@
 // The sidebar panel (components UI). No build step: Orca strips the types and compiles the JSX
 // when the panel loads. State lives in atoms; the worker answers plugin.request and pushes
 // `wechat.state` posts (throttled, on change). All copy comes from src/i18n.ts so the language
-// toggle re-renders the whole panel immediately. Layout: header + connection status, login
-// (QR / states) or minimal bound-Bot card with folded "More actions" and low-key sign-out.
+// toggle re-renders the whole panel immediately. Layout follows Orca's native settings style:
+// hairline-bordered card surfaces, aligned settings rows (Bot + Chat), folded "More actions",
+// and a quiet sign-out footer.
 import {
   atom,
   Badge,
+  Box,
   Button,
   Callout,
-  Card,
   Code,
   Collapsible,
   env,
@@ -18,6 +19,7 @@ import {
   read,
   Row,
   Select,
+  Separator,
   set,
   settings,
   Spinner,
@@ -30,9 +32,7 @@ import {
   actionResultText,
   actionResultTone,
   badgeView,
-  chatSelectOptions,
-  decodeChatTarget,
-  encodeChatTarget,
+  chatDisplayLabel,
   normalizeLanguageSetting,
   noticeTitle,
   resolveUiLanguage,
@@ -288,14 +288,12 @@ function logoutClick(): void {
   })()
 }
 
-function selectTarget(value: string): void {
-  if (!value) return
-  const target = decodeChatTarget(value)
-  if (!target.botId) return
+function selectTarget(botId: string, chatId?: string): void {
+  if (!botId) return
   void runActionResult('select-bot', () =>
     plugin.request(
       'wechat.selectBot',
-      target.chatId ? { botId: target.botId, chatId: target.chatId } : { botId: target.botId },
+      chatId ? { botId, chatId } : { botId },
       { timeoutMs: 60_000 }
     )
   )
@@ -346,28 +344,38 @@ function Header({
   return (
     <Row justify="between" align="center" gap="xs" wrap>
       <Row gap="xs" align="center">
-        <Heading>{t.title}</Heading>
+        <Heading level={2}>{t.title}</Heading>
         {badge && <Badge tone={badge.tone}>{badge.text}</Badge>}
       </Row>
       <Row gap="xs" align="center">
-        <Button
-          size="sm"
-          variant={lang === 'zh-CN' ? 'solid' : 'ghost'}
-          tone="neutral"
-          tooltip={t.langZhTooltip}
-          onPress={() => void chooseLanguage('zh-CN')}
+        <Box
+          direction="row"
+          gap="none"
+          padding="none"
+          border
+          radius="md"
+          background="muted"
+          shrink={false}
         >
-          {t.langZh}
-        </Button>
-        <Button
-          size="sm"
-          variant={lang === 'en' ? 'solid' : 'ghost'}
-          tone="neutral"
-          tooltip={t.langEnTooltip}
-          onPress={() => void chooseLanguage('en')}
-        >
-          {t.langEn}
-        </Button>
+          <Button
+            size="xs"
+            variant={lang === 'zh-CN' ? 'solid' : 'ghost'}
+            tone="neutral"
+            tooltip={t.langZhTooltip}
+            onPress={() => void chooseLanguage('zh-CN')}
+          >
+            {t.langZh}
+          </Button>
+          <Button
+            size="xs"
+            variant={lang === 'en' ? 'solid' : 'ghost'}
+            tone="neutral"
+            tooltip={t.langEnTooltip}
+            onPress={() => void chooseLanguage('en')}
+          >
+            {t.langEn}
+          </Button>
+        </Box>
         {busy === 'refresh' ? (
           <Spinner label={t.loading} labelHidden />
         ) : (
@@ -383,6 +391,16 @@ function Header({
         )}
       </Row>
     </Row>
+  )
+}
+
+function SectionLabel({ children }: { children: string }) {
+  return (
+    <Box paddingX="xs">
+      <Text size="xs" weight="medium" muted>
+        {children}
+      </Text>
+    </Box>
   )
 }
 
@@ -446,8 +464,9 @@ function LoginCard({
   const showLegacyImport = showGuide && login.legacyImportAvailable === true
 
   return (
-    <Card title={t.loginCardTitle}>
-      <Stack gap="sm">
+    <Stack gap="xs">
+      <SectionLabel>{t.loginCardTitle}</SectionLabel>
+      <Box border radius="lg" background="card" padding="md" gap="sm">
         <Callout tone={calloutTone} title={calloutTitle}>
           {rawError ? (
             <Text size="sm">{rawError}</Text>
@@ -461,67 +480,78 @@ function LoginCard({
           )}
         </Callout>
         {showGuide && (
-          <Stack gap="xs">
-            <Text size="sm">{t.loginGuideStep1}</Text>
-            <Text size="sm">{t.loginGuideStep2}</Text>
-            <Text size="sm">{t.loginGuideStep3}</Text>
-          </Stack>
+          <Box background="muted" radius="md" paddingX="md" paddingY="sm" gap="xs">
+            <Text size="xs" muted>
+              {t.loginGuideStep1}
+            </Text>
+            <Text size="xs" muted>
+              {t.loginGuideStep2}
+            </Text>
+            <Text size="xs" muted>
+              {t.loginGuideStep3}
+            </Text>
+          </Box>
         )}
         {login.state === 'logged_out' && (
           <Row>
-            <Button variant="solid" tone="accent" disabled={locked} onPress={loginStart}>
+            <Button size="sm" variant="solid" tone="accent" disabled={locked} onPress={loginStart}>
               {t.loginButton}
             </Button>
           </Row>
         )}
         {login.state === 'expired' && (
           <Row>
-            <Button variant="solid" tone="accent" disabled={locked} onPress={loginStart}>
+            <Button size="sm" variant="solid" tone="accent" disabled={locked} onPress={loginStart}>
               {t.loginReloginButton}
             </Button>
           </Row>
         )}
         {showLegacyImport && (
-          <Stack gap="xs">
-            <Row wrap>
-              <Button size="sm" variant="outline" disabled={locked} onPress={importLegacy}>
-                {t.legacyImportButton}
-              </Button>
-            </Row>
-            {login.legacyBridgeRunning ? (
-              <Text size="xs" tone="warning">
-                {t.legacyImportRunningWarning}
-              </Text>
-            ) : (
-              <Text size="xs" muted>
-                {t.legacyImportHint}
-              </Text>
-            )}
-          </Stack>
+          <>
+            <Separator />
+            <Stack gap="xs">
+              <Row wrap>
+                <Button size="xs" variant="outline" disabled={locked} onPress={importLegacy}>
+                  {t.legacyImportButton}
+                </Button>
+              </Row>
+              {login.legacyBridgeRunning ? (
+                <Text size="xs" tone="warning">
+                  {t.legacyImportRunningWarning}
+                </Text>
+              ) : (
+                <Text size="xs" muted>
+                  {t.legacyImportHint}
+                </Text>
+              )}
+            </Stack>
+          </>
         )}
         {login.state === 'logging_in' && (
           <Row>
-            <Button variant="ghost" disabled={locked} onPress={loginCancel}>
+            <Button size="sm" variant="ghost" disabled={locked} onPress={loginCancel}>
               {t.qrCancelButton}
             </Button>
           </Row>
         )}
         {(login.state === 'error' || login.state === 'qr_expired') && (
           <Row gap="xs" wrap>
-            <Button variant="solid" tone="accent" icon="refresh" disabled={locked} onPress={loginStart}>
+            <Button size="sm" variant="solid" tone="accent" icon="refresh" disabled={locked} onPress={loginStart}>
               {t.qrRegenerateButton}
             </Button>
-            <Button variant="ghost" disabled={locked} onPress={loginCancel}>
+            <Button size="sm" variant="ghost" disabled={locked} onPress={loginCancel}>
               {t.qrCancelButton}
             </Button>
           </Row>
         )}
         {showQr && qr && (
           <>
-            <QrCodeView content={qr.content} label={t.qrLabel} unavailableLabel={t.qrUnavailable} />
+            <Box paddingY="xs" align="center">
+              <QrCodeView content={qr.content} label={t.qrLabel} unavailableLabel={t.qrUnavailable} />
+            </Box>
             <Row gap="xs" wrap>
               <Button
-                size="sm"
+                size="xs"
                 variant="outline"
                 icon="open-external"
                 disabled={locked}
@@ -530,7 +560,7 @@ function LoginCard({
                 {t.qrOpenButton}
               </Button>
               <Button
-                size="sm"
+                size="xs"
                 variant="outline"
                 icon="refresh"
                 disabled={locked}
@@ -538,7 +568,7 @@ function LoginCard({
               >
                 {t.qrRegenerateButton}
               </Button>
-              <Button size="sm" variant="ghost" disabled={locked} onPress={loginCancel}>
+              <Button size="xs" variant="ghost" disabled={locked} onPress={loginCancel}>
                 {t.qrCancelButton}
               </Button>
             </Row>
@@ -552,8 +582,8 @@ function LoginCard({
             <Code block>{qr.content}</Code>
           </Stack>
         )}
-      </Stack>
-    </Card>
+      </Box>
+    </Stack>
   )
 }
 
@@ -631,64 +661,171 @@ function BotCard({
   const selectedBotRow = selected ? bots.find((bot) => bot.id === selected.id) : undefined
   const selectedInList = !!selectedBotRow
   const home = snap.homeChat
-  const options = chatSelectOptions(lang, bots)
-  const hasSelectableOption = options.some((opt) => !opt.disabled)
-  const hasChatList = Array.isArray(selectedBotRow?.chats)
-  let selectValue = ''
-  if (selected) {
-    if (home?.chatId && options.some((opt) => opt.value === encodeChatTarget(selected.id, home.chatId!))) {
-      selectValue = encodeChatTarget(selected.id, home.chatId)
-    } else if (!hasChatList) {
-      selectValue = selected.id
-    }
-  }
+  const botOptions = bots.map((bot) => ({
+    value: bot.id,
+    label: `${bot.name}${bot.paused ? t.botPausedSuffix : ''}`
+  }))
+  const chats = selectedBotRow?.chats
+  const hasChatList = Array.isArray(chats)
+  const chatOptions = hasChatList
+    ? chats.map((chat) => ({ value: chat.id, label: chatDisplayLabel(lang, chat) }))
+    : []
+  const selectedChatValue =
+    hasChatList && home?.chatId && chats.some((chat) => chat.id === home.chatId) ? home.chatId : ''
   const boundNonHome = home?.home === false
   const boundTitle = home?.title || home?.chatIdShort || ''
 
+  const botMeta = selectedBotRow
+    ? `${selectedBotRow.agent}${selectedBotRow.paused ? t.botPausedSuffix : ''}`
+    : selected?.agent || ''
+
+  let chatMeta = ''
+  let chatMetaTone: 'neutral' | 'warning' | 'danger' | undefined
+  if (home) {
+    if (home.state === 'closed') {
+      chatMeta = t.chatStatusClosed
+      chatMetaTone = 'warning'
+    } else if (home.state === 'missing') {
+      chatMeta = t.chatStatusMissing
+      chatMetaTone = 'danger'
+    } else {
+      chatMeta = home.home === false ? t.sideChatBadge : t.homeChatTitle
+    }
+  } else if (hasChatList && chats.length === 0) {
+    chatMeta = t.chatNoneShort
+    chatMetaTone = 'warning'
+  }
+
   return (
-    <Card title={t.botCardTitle}>
-      <Stack gap="sm">
-        <Select
-          label={t.botSelectLabel}
-          value={selectValue}
-          placeholder={t.botSelectPlaceholder}
-          options={options}
-          disabled={locked || !runtimeOk || !hasSelectableOption}
-          onChange={(value) => selectTarget(value)}
-        />
-        {runtimeOk && bots.length === 0 && (
-          <Text size="sm" tone="warning">
-            {t.botNone}
-          </Text>
+    <Stack gap="xs">
+      <SectionLabel>{t.botCardTitle}</SectionLabel>
+      <Box border radius="lg" background="card">
+        {runtimeOk && bots.length === 0 ? (
+          <Box paddingX="md" paddingY="sm">
+            <Text size="sm" tone="warning">
+              {t.botNone}
+            </Text>
+          </Box>
+        ) : (
+          <>
+            <Box direction="row" justify="between" align="center" gap="sm" paddingX="md" paddingY="sm">
+              <Box gap="none" grow minWidth={64}>
+                <Text size="sm" weight="medium">
+                  {t.botRowLabel}
+                </Text>
+                {botMeta ? (
+                  <Text size="xs" muted truncate>
+                    {botMeta}
+                  </Text>
+                ) : null}
+              </Box>
+              <Box width="58%" minWidth={130} shrink={false}>
+                <Select
+                  label={t.botRowLabel}
+                  labelHidden
+                  value={selected?.id ?? ''}
+                  placeholder={t.botSelectPlaceholder}
+                  options={botOptions}
+                  disabled={locked || !runtimeOk || bots.length === 0}
+                  onChange={(value) => selectTarget(value)}
+                />
+              </Box>
+            </Box>
+            <Separator />
+            <Box direction="row" justify="between" align="center" gap="sm" paddingX="md" paddingY="sm">
+              <Box gap="none" grow minWidth={64}>
+                <Text size="sm" weight="medium">
+                  {t.botSelectLabel}
+                </Text>
+                {chatMeta ? (
+                  <Text
+                    size="xs"
+                    muted={!chatMetaTone}
+                    tone={chatMetaTone}
+                    truncate
+                  >
+                    {chatMeta}
+                  </Text>
+                ) : null}
+              </Box>
+              <Box width="58%" minWidth={130} shrink={false}>
+                <Select
+                  label={t.botSelectLabel}
+                  labelHidden
+                  value={selectedChatValue}
+                  placeholder={
+                    hasChatList && chats.length === 0 ? t.chatNoneShort : t.botSelectPlaceholder
+                  }
+                  options={chatOptions}
+                  disabled={locked || !runtimeOk || !selected || !hasChatList || chats.length === 0}
+                  onChange={(chatId) => {
+                    if (selected?.id && chatId) selectTarget(selected.id, chatId)
+                  }}
+                />
+              </Box>
+            </Box>
+          </>
         )}
-        {runtimeOk && selected && !selectedInList && (
-          <Callout tone="warning" title={t.botMissingTitle}>
-            <Text size="sm">{t.botMissingText}</Text>
-          </Callout>
-        )}
-        {runtimeOk && selected && !home && (
-          <Text size="sm" tone="warning">
-            {t.homeChatNone}
-          </Text>
-        )}
-        {runtimeOk && selected && home?.state === 'missing' && (
-          <Callout
-            tone="danger"
-            title={boundNonHome ? t.boundChatMissingTitle(boundTitle) : t.homeChatMissingTitle}
-          >
-            <Text size="sm">{boundNonHome ? t.boundChatMissingText : t.homeChatMissingText}</Text>
-          </Callout>
-        )}
-        {runtimeOk && selected && home?.state === 'closed' && (
-          <Callout
-            tone="warning"
-            title={boundNonHome ? t.boundChatClosedTitle(boundTitle) : t.homeChatClosedTitle}
-          >
-            <Text size="sm">{boundNonHome ? t.boundChatClosedText : t.homeChatClosedText}</Text>
-          </Callout>
-        )}
-      </Stack>
-    </Card>
+      </Box>
+      {runtimeOk && selected && !selectedInList && (
+        <Callout tone="warning" title={t.botMissingTitle}>
+          <Text size="xs">{t.botMissingText}</Text>
+        </Callout>
+      )}
+      {runtimeOk && selected && !home && (
+        <Callout tone="warning" title={t.homeChatMissingTitle}>
+          <Text size="xs">{t.homeChatNone}</Text>
+        </Callout>
+      )}
+      {runtimeOk && selected && home?.state === 'missing' && (
+        <Callout
+          tone="danger"
+          title={boundNonHome ? t.boundChatMissingTitle(boundTitle) : t.homeChatMissingTitle}
+        >
+          <Stack gap="xs">
+            <Text size="xs">
+              {boundNonHome ? t.boundChatMissingText : t.homeChatMissingText}
+            </Text>
+            {boundNonHome && selectedInList && (
+              <Row>
+                <Button
+                  size="xs"
+                  variant="outline"
+                  disabled={locked}
+                  onPress={() => selectTarget(selected.id)}
+                >
+                  {t.switchToHomeButton}
+                </Button>
+              </Row>
+            )}
+          </Stack>
+        </Callout>
+      )}
+      {runtimeOk && selected && home?.state === 'closed' && (
+        <Callout
+          tone="warning"
+          title={boundNonHome ? t.boundChatClosedTitle(boundTitle) : t.homeChatClosedTitle}
+        >
+          <Stack gap="xs">
+            <Text size="xs">
+              {boundNonHome ? t.boundChatClosedText : t.homeChatClosedText}
+            </Text>
+            {boundNonHome && selectedInList && (
+              <Row>
+                <Button
+                  size="xs"
+                  variant="outline"
+                  disabled={locked}
+                  onPress={() => selectTarget(selected.id)}
+                >
+                  {t.switchToHomeButton}
+                </Button>
+              </Row>
+            )}
+          </Stack>
+        </Callout>
+      )}
+    </Stack>
   )
 }
 
@@ -696,34 +833,38 @@ function LogoutCard({ t, busy }: { t: UiStrings; busy: string | null }) {
   const confirm = read(logoutConfirmAtom)
   const locked = busy !== null
   return (
-    <Row justify="end" gap="xs" align="center" wrap>
-      {confirm ? (
-        <>
-          <Button size="sm" tone="danger" variant="solid" disabled={locked} onPress={logoutClick}>
-            {t.logoutConfirmButton}
+    <Stack gap="xs">
+      <Separator />
+      <Row justify="end" gap="xs" align="center" wrap>
+        {confirm ? (
+          <>
+            <Button size="xs" tone="danger" variant="solid" disabled={locked} onPress={logoutClick}>
+              {t.logoutConfirmButton}
+            </Button>
+            <Button
+              size="xs"
+              variant="ghost"
+              tone="neutral"
+              disabled={locked}
+              onPress={() => set(logoutConfirmAtom, false)}
+            >
+              {t.cancelButton}
+            </Button>
+          </>
+        ) : (
+          <Button size="sm" tone="danger" variant="ghost" disabled={locked} onPress={logoutClick}>
+            {t.logoutButton}
           </Button>
-          <Button
-            size="sm"
-            variant="ghost"
-            disabled={locked}
-            onPress={() => set(logoutConfirmAtom, false)}
-          >
-            {t.cancelButton}
-          </Button>
-        </>
-      ) : (
-        <Button size="sm" tone="danger" variant="outline" disabled={locked} onPress={logoutClick}>
-          {t.logoutButton}
-        </Button>
-      )}
-    </Row>
+        )}
+      </Row>
+    </Stack>
   )
 }
 
 function MoreActionsCard({ snap, t, busy }: { snap: BridgeSnapshot; t: UiStrings; busy: string | null }) {
   return (
     <Collapsible title={t.moreActionsTitle} defaultOpen={false}>
-      <Stack gap="xs">
+      <Box border radius="lg" background="card" paddingX="md" paddingY="sm" gap="xs">
         <Switch
           label={t.mirrorLabel}
           checked={snap.mirror?.enabled !== false}
@@ -733,7 +874,7 @@ function MoreActionsCard({ snap, t, busy }: { snap: BridgeSnapshot; t: UiStrings
         <Text size="xs" muted>
           {t.mirrorHint}
         </Text>
-      </Stack>
+      </Box>
     </Collapsible>
   )
 }
@@ -754,7 +895,7 @@ export default function Panel() {
 
   if (snap === null) {
     return (
-      <Stack gap="sm">
+      <Stack gap="md">
         <Header lang={lang} t={t} badge={badge} busy={busy} />
         {noticeArea ?? (
           <Text muted size="sm">
@@ -768,7 +909,7 @@ export default function Panel() {
   const loggedIn = snap.login.state === 'logged_in'
 
   return (
-    <Stack gap="sm">
+    <Stack gap="md">
       <Header lang={lang} t={t} badge={badge} busy={busy} />
       {noticeArea}
       <RuntimeCallout snap={snap} t={t} />

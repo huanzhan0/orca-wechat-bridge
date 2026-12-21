@@ -1057,7 +1057,7 @@ export interface BridgeSnapshotV2 {
 > - 已关闭/失效的非主聊天绝不静默回退到 Home Chat 或自动重开：`resolveBotChat` 保留原标题并将 `homeChat.state` 设为 `closed` / `missing`、`home: false`，抛出 `chat_closed` / `chat_missing`，微信提示可用 `/chat home` 或 `/bot` 切回，面板显示原标题与异常 Callout 且下拉框仍可重选。
 > - 镜像作用域按 `(botId, chatId, nativeSid)` 隔离：切换聊天（包括同一 Bot 下从 Home 切到 `小黑`）清空去重并重置基线到该聊天最新位置，绝不回放旧消息；发送前复核当前仍绑定在同一 `(botId, chatId)` 以防切换竞态。
 > - 微信命令：新增 `/chat`（别名 `/chats`）列出当前 Bot 所有未关闭聊天（标注序号、`[主聊天]`、`[当前]`）及 `/chat <序号|名称|home> [首句]`（重名提示用序号，已关闭/缺失拒绝且不回退）；`/bot` 标注当前聊天与开放聊天数，`/bot <序号|名称> [首句]` 仍切到该 Bot 的主聊天；`/status` 显示 `管家 / 小黑` 或 `管家 / 主聊天`；`/help`、`/new`、`/reset` 与 `/clear`/`/history`/`/sync` 文案同步从「主聊天」调整为「当前聊天」。
-> - 面板与协议：`BridgeBotView` 增加 `chats?: BridgeBotChatView[]`（仅未关闭聊天），`BridgeHomeChatView` 增加可选 `chatId` / `home`；`wechat.selectBot` 输入扩展为 `{ botId: string; chatId?: string }`（省略 `chatId` 时默认切到 Home Chat）；`ActionResultKind` 增加 `chat_closed` / `chat_missing`。由于 Orca `components` 面板的 `Select` 组件不支持 `<optgroup>`（仅接收扁平 `{ value, label, disabled? }[]`），面板使用单个扁平下拉框「绑定的聊天 / Bound chat」（选项如 `管家 / 主聊天`、`管家 / 小黑`）。`panel.check` 新增 `bound-chat-closed` 场景（共 9 个场景）。版本升至 `1.4.0`，测试 193 项。
+> - 面板与协议：`BridgeBotView` 增加 `chats?: BridgeBotChatView[]`（仅未关闭聊天），`BridgeHomeChatView` 增加可选 `chatId` / `home`；`wechat.selectBot` 输入扩展为 `{ botId: string; chatId?: string }`（省略 `chatId` 时默认切到 Home Chat）；`ActionResultKind` 增加 `chat_closed` / `chat_missing`。面板采用 Orca 原生设置页风格：分段式 `中文 | EN` 切换、发丝边框圆角 `Box` 分组卡片 + 1px `Separator` 对齐设置行（`Bot` 一行、`聊天` 一行，选 Bot 后聊天下拉只展示该 Bot 的未关闭聊天）、非主聊天关闭/不可用时内联提示保留原标题并带一键「切回主聊天」按钮、展开的「更多操作」沿用同一卡片表面、footer 的「退出登录」改为低调 ghost 样式；未登录 / 扫码 / 旧版导入卡片同步对齐同一套视觉规范。`panel.check` 新增 `bound-chat-closed` 场景（共 9 个场景）。版本保持 `1.4.0`，测试 193 项。
 
 ### 测试策略
 

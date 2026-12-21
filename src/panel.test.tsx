@@ -422,13 +422,20 @@ test('logged in: only connection status, bound Bot, More actions and low-key log
   const view = await mount(panel, { host })
 
   assert.ok(view.find({ type: 'Badge', text: '已连接' }))
-  assert.ok(view.find({ type: 'Card', label: '绑定的聊天' }))
+  assert.ok(view.find({ text: '绑定的聊天' }))
+  const botSelect = view.find({ type: 'Select', label: 'Bot' })
   const chatSelect = view.find({ type: 'Select', label: '聊天' })
+  assert.ok(botSelect)
   assert.ok(chatSelect)
-  assert.equal(view.valueOf({ label: '聊天' }), 'bot-1|chat-home-1')
+  assert.equal(view.valueOf({ label: 'Bot' }), 'bot-1')
+  assert.equal(view.valueOf({ label: '聊天' }), 'chat-home-1')
+  assert.deepEqual(
+    (botSelect.props.options as Array<{ value: string; label: string }>).map((option) => option.label),
+    ['管家', '写作助手（已暂停）']
+  )
   assert.deepEqual(
     (chatSelect.props.options as Array<{ value: string; label: string }>).map((option) => option.label),
-    ['管家 / 主聊天', '管家 / 小黑', '管家 / 小go', '写作助手（已暂停） / 主聊天']
+    ['主聊天', '小黑', '小go']
   )
 
   // Slim panel: no account/owner/time, Home Chat details, model controls, activity or send box.
@@ -487,12 +494,18 @@ test('language toggle and refresh: updates the UI and persists settings.language
   await view.settled()
   assert.ok(view.find({ text: 'WeChat Bridge' }))
   assert.ok(view.find({ type: 'Badge', text: 'Connected' }))
-  assert.ok(view.find({ type: 'Card', label: 'Bound chat' }))
-  const enSelect = view.find({ type: 'Select', label: 'Chat' })
-  assert.ok(enSelect)
+  assert.ok(view.find({ text: 'Bound chat' }))
+  const enBotSelect = view.find({ type: 'Select', label: 'Bot' })
+  const enChatSelect = view.find({ type: 'Select', label: 'Chat' })
+  assert.ok(enBotSelect)
+  assert.ok(enChatSelect)
   assert.deepEqual(
-    (enSelect.props.options as Array<{ value: string; label: string }>).map((option) => option.label),
-    ['管家 / Home', '管家 / 小黑', '管家 / 小go', '写作助手 (paused) / Home']
+    (enBotSelect.props.options as Array<{ value: string; label: string }>).map((option) => option.label),
+    ['管家', '写作助手 (paused)']
+  )
+  assert.deepEqual(
+    (enChatSelect.props.options as Array<{ value: string; label: string }>).map((option) => option.label),
+    ['Home', '小黑', '小go']
   )
   assert.equal(host.data().settings.language, 'en')
   assert.ok(view.find({ type: 'Collapsible', label: MORE_TITLE_EN }))
@@ -510,7 +523,7 @@ test('language toggle and refresh: updates the UI and persists settings.language
   await view.unmount()
 })
 
-test('chat selection sends wechat.selectBot with botId and chatId and no model controls exist', async () => {
+test('Bot and chat selection send wechat.selectBot cleanly and no model controls exist', async () => {
   const initial = loggedInSnapshot()
   const afterSide = loggedInSnapshot({
     selectedBot: { id: 'bot-1', name: '管家', agent: 'claude' },
@@ -536,15 +549,16 @@ test('chat selection sends wechat.selectBot with botId and chatId and no model c
   })
   const view = await mount(panel, { host })
 
-  await view.select({ label: '聊天' }, 'bot-1|chat-xiaohei')
+  await view.select({ label: '聊天' }, 'chat-xiaohei')
   assert.deepEqual(seen[0], { botId: 'bot-1', chatId: 'chat-xiaohei' })
   assert.ok(view.find({ text: '已切换到 管家 / 小黑（claude）。' }))
-  assert.equal(view.valueOf({ label: '聊天' }), 'bot-1|chat-xiaohei')
+  assert.equal(view.valueOf({ label: '聊天' }), 'chat-xiaohei')
 
-  await view.select({ label: '聊天' }, 'bot-2|chat-home-2')
-  assert.deepEqual(seen[1], { botId: 'bot-2', chatId: 'chat-home-2' })
+  await view.select({ label: 'Bot' }, 'bot-2')
+  assert.deepEqual(seen[1], { botId: 'bot-2' })
   assert.ok(view.find({ text: '已切换到 写作助手 / 主聊天（codex）。' }))
-  assert.equal(view.valueOf({ label: '聊天' }), 'bot-2|chat-home-2')
+  assert.equal(view.valueOf({ label: 'Bot' }), 'bot-2')
+  assert.equal(view.valueOf({ label: '聊天' }), 'chat-home-2')
   assert.equal(view.find({ label: '模型' }), null)
   assert.equal(view.find({ label: '推理强度' }), null)
   assert.equal(view.find({ type: 'Button', text: '应用' }), null)
@@ -636,7 +650,7 @@ test('timeouts and thrown request errors surface as readable notices', async () 
     }
   })
   const view = await mount(panel, { host })
-  await view.select({ label: '聊天' }, 'bot-2|chat-home-2')
+  await view.select({ label: 'Bot' }, 'bot-2')
   assert.ok(view.find({ text: '操作超时，请稍后重试。' }))
 
   await view.toggle(view.find({ type: 'Collapsible', label: MORE_TITLE_ZH })!)
@@ -740,18 +754,7 @@ test('push updates: connection badge, runtime unreachable and Bot/Home Chat anom
   assert.ok(view.find({ type: 'Callout', label: '主聊天已关闭' }))
   assert.ok(view.find({ text: /发送微信消息或切换 Bot 时会尝试自动打开/ }))
 
-  // Non-home bound chat closed: keeps original title, warns no fallback to Home, dropdown stays selectable.
-  await view.post('wechat.state', {
-    snapshot: loggedInSnapshot({
-      homeChat: { chatId: 'chat-gone', chatIdShort: 'chat-gon', title: '小黑', state: 'closed', home: false }
-    })
-  })
-  assert.ok(view.find({ type: 'Callout', label: '聊天「小黑」已关闭' }))
-  assert.ok(view.find({ text: /不会自动切回主聊天/ }))
-  assert.ok(view.find({ text: /\/chat home/ }))
-  assert.equal(view.find({ type: 'Select', label: '聊天' })?.disabled, false)
-
-  // Non-home bound chat missing: keeps original title, warns unavailable, no fallback.
+  // Non-home bound chat missing: keeps original title, warns unavailable, offers Switch to Home.
   await view.post('wechat.state', {
     snapshot: loggedInSnapshot({
       homeChat: { chatId: 'chat-gone', chatIdShort: 'chat-gon', title: '旧侧边聊天', state: 'missing', home: false }
@@ -759,8 +762,36 @@ test('push updates: connection badge, runtime unreachable and Bot/Home Chat anom
   })
   assert.ok(view.find({ type: 'Callout', label: '聊天「旧侧边聊天」不可用' }))
   assert.ok(view.find({ text: /不会自动切回主聊天/ }))
+  assert.ok(view.find({ type: 'Button', text: '切回主聊天' }))
 
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])
   await view.unmount()
+
+  // Non-home bound chat closed: keeps original title, warns no fallback to Home, offers quick Switch to Home.
+  let switchedBackTo: unknown
+  const viewWithSwitch = await mount(panel, {
+    host: hostFor(
+      loggedInSnapshot({
+        homeChat: { chatId: 'chat-gone', chatIdShort: 'chat-gon', title: '小黑', state: 'closed', home: false }
+      }),
+      {
+        extras: {
+          'wechat.selectBot': (input: { botId: string; chatId?: string }) => {
+            switchedBackTo = input
+            return action(loggedInSnapshot(), { kind: 'select-bot-ok' })
+          }
+        }
+      }
+    )
+  })
+  assert.ok(viewWithSwitch.find({ type: 'Callout', label: '聊天「小黑」已关闭' }))
+  assert.ok(viewWithSwitch.find({ text: /不会自动切回主聊天/ }))
+  assert.equal(viewWithSwitch.find({ type: 'Select', label: '聊天' })?.disabled, false)
+  await viewWithSwitch.press({ type: 'Button', text: '切回主聊天' })
+  assert.deepEqual(switchedBackTo, { botId: 'bot-1' })
+  assert.ok(viewWithSwitch.find({ text: '已切换到 管家 / 主聊天（claude）。' }))
+  assert.deepEqual(viewWithSwitch.errors, [])
+  assert.deepEqual(viewWithSwitch.refusals, [])
+  await viewWithSwitch.unmount()
 })
