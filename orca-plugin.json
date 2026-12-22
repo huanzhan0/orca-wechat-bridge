@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "wechat-panel",
   "name": "WeChat Bridge Panel",
-  "version": "1.4.4",
+  "version": "1.4.5",
   "description": "An Orca-native WeChat (Weixin, 微信) connector: scan a QR code to link your personal WeChat, route messages to any open chat of an existing Orca Bot you pick, switch models in place, run /compact and /clear, and send or receive files.",
   "author": {
     "name": "zrishen",

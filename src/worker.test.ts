@@ -14,6 +14,7 @@ import { BridgeStateStore } from './bridge/state'
 import { FakeHttpServer, FakeOrcaRpc, delay, waitFor } from './bridge/test-utils'
 import { actionResultText } from './i18n'
 import type { ActionResultV2, BridgeSnapshot } from './protocol'
+import { SNAPSHOT_CACHE_FILE } from './snapshot-cache'
 import {
   createWorker,
   type QrViewer,
@@ -502,7 +503,7 @@ test('snapshot pushes are throttled, de-duplicated and only sent on change', asy
   await worker.deactivate()
 })
 
-test('status bar text and neutral tone follow the language setting, panel uiLang and connection state', async () => {
+test('status bar text and state tone follow the language setting, panel uiLang and connection state', async () => {
   const fake = createFakeBridge({ initial: loggedInSnapshot() })
   const host = mockHost({ settings: { language: 'zh-CN', dataDir: DATA_DIR } })
   const worker = await mountInstance(
@@ -512,7 +513,7 @@ test('status bar text and neutral tone follow the language setting, panel uiLang
   await waitFor(() => statusBarCalls(host).length >= 1, { label: 'status bar update' })
   let bar = statusBarCalls(host)
   assert.equal(bar[bar.length - 1].id, 'wechat-status')
-  assert.equal(bar[bar.length - 1].text, '微信在线')
+  assert.equal(bar[bar.length - 1].text, '微信')
   assert.equal(bar[bar.length - 1].tone, 'neutral')
   assert.match(String(bar[bar.length - 1].tooltip), /^微信 · 在线 · /)
   assert.match(String(bar[bar.length - 1].tooltip), /管家（claude）/)
@@ -523,28 +524,28 @@ test('status bar text and neutral tone follow the language setting, panel uiLang
   fake.emit(
     loggedInSnapshot({ connection: { state: 'backoff', failures: 2, nextRetryAt: Date.now() + 30_000 } })
   )
-  await waitFor(() => statusBarCalls(host).some((call) => call.text === '微信重连中'), {
+  await waitFor(() => statusBarCalls(host).some((call) => call.text === '微信 · 重连中'), {
     label: 'reconnecting status bar'
   })
   bar = statusBarCalls(host)
   const reconnecting = bar[bar.length - 1]
-  assert.equal(reconnecting.tone, 'neutral')
+  assert.equal(reconnecting.tone, 'warning')
   assert.match(String(reconnecting.tooltip), /^微信 · 正在重新连接微信 · /)
   assert.match(String(reconnecting.tooltip), /Claude Sonnet/)
 
   fake.emit(
     baseSnapshot({ login: { state: 'expired' }, connection: { state: 'expired', failures: 0 } })
   )
-  await waitFor(() => statusBarCalls(host).some((call) => call.text === '微信登录过期'), {
+  await waitFor(() => statusBarCalls(host).some((call) => call.text === '微信 · 已过期'), {
     label: 'expired status bar'
   })
-  assert.equal(statusBarCalls(host).slice(-1)[0].tone, 'neutral')
+  assert.equal(statusBarCalls(host).slice(-1)[0].tone, 'danger')
 
   fake.emit(baseSnapshot())
-  await waitFor(() => statusBarCalls(host).some((call) => call.text === '微信未登录'), {
+  await waitFor(() => statusBarCalls(host).some((call) => call.text === '微信 · 未登录'), {
     label: 'logged out status bar'
   })
-  assert.equal(statusBarCalls(host).slice(-1)[0].tone, 'neutral')
+  assert.equal(statusBarCalls(host).slice(-1)[0].tone, 'warning')
   await worker.deactivate()
 
   // auto language: English until the panel reports its resolved UI language via refresh.
@@ -556,18 +557,102 @@ test('status bar text and neutral tone follow the language setting, panel uiLang
   )
   await waitFor(() => statusBarCalls(autoHost).length >= 1, { label: 'auto status bar' })
   let autoBar = statusBarCalls(autoHost)
-  assert.equal(autoBar[autoBar.length - 1].text, 'WeChat online')
+  assert.equal(autoBar[autoBar.length - 1].text, 'WeChat')
   assert.equal(autoBar[autoBar.length - 1].tone, 'neutral')
   assert.match(String(autoBar[autoBar.length - 1].tooltip), /^WeChat · Online · /)
 
   await autoWorker.request('wechat.refresh', { uiLang: 'zh-CN' })
-  await waitFor(() => statusBarCalls(autoHost).some((call) => call.text === '微信在线'), {
+  await waitFor(() => statusBarCalls(autoHost).some((call) => call.text === '微信'), {
     label: 'zh status bar after uiLang'
   })
   autoBar = statusBarCalls(autoHost)
   assert.equal(autoBar[autoBar.length - 1].tone, 'neutral')
   assert.match(String(autoBar[autoBar.length - 1].tooltip), /模型：Claude Sonnet/)
   await autoWorker.deactivate()
+})
+
+test('wechat.cached serves the latest in-memory snapshot without probing or refreshing', async () => {
+  const fake = createFakeBridge({ initial: loggedInSnapshot() })
+  const host = mockHost({ settings: { language: 'zh-CN', dataDir: DATA_DIR } })
+  const worker = await mountInstance(
+    createWorker({ createBridge: fake.factory, postThrottleMs: 0 }),
+    host
+  )
+  await worker.request('wechat.state')
+  fake.emit(loggedInSnapshot({ activity: { working: true, queued: 1, awaitingUser: false } }))
+  const cached = await worker.request('wechat.cached')
+  assert.equal(cached.snapshot?.login.state, 'logged_in')
+  assert.deepEqual(cached.snapshot?.activity, { working: true, queued: 1, awaitingUser: false })
+  assert.equal(hasUndefined(cached), false)
+  assert.equal(fake.calls.some((call) => call.method === 'refresh'), false)
+  await worker.deactivate()
+})
+
+test('wechat.cached cold-starts from the persisted cache without waiting for bridge start or leaking QR data', async () => {
+  const dir = await makeDir()
+  let releaseStart: (() => void) | undefined
+  try {
+    const firstFake = createFakeBridge({ initial: loggedInSnapshot() })
+    const firstHost = mockHost({ settings: { language: 'zh-CN', dataDir: dir } })
+    const firstWorker = await mountInstance(
+      createWorker({ createBridge: firstFake.factory, postThrottleMs: 0 }),
+      firstHost
+    )
+    await firstWorker.request('wechat.state')
+    // A transient QR login-flow snapshot is never persisted; the stable logged-in snapshot is.
+    firstFake.emit(qrSnapshot())
+    await firstWorker.deactivate()
+
+    const saved = await readFile(join(dir, SNAPSHOT_CACHE_FILE), 'utf8')
+    assert.ok(!saved.includes(QR_CONTENT))
+    assert.ok(!saved.includes(TOKEN))
+    assert.ok(!saved.includes(ACCOUNT))
+    assert.equal((JSON.parse(saved) as BridgeSnapshot).login.state, 'logged_in')
+
+    const startGate = new Promise<void>((resolve) => {
+      releaseStart = resolve
+    })
+    const coldFake = createFakeBridge({ initial: baseSnapshot(), startImpl: () => startGate })
+    const coldHost = mockHost({ settings: { language: 'zh-CN', dataDir: dir } })
+    const coldWorker = await mountInstance(
+      createWorker({ createBridge: coldFake.factory, postThrottleMs: 0 }),
+      coldHost
+    )
+    const cached = await coldWorker.request('wechat.cached')
+    assert.equal(cached.snapshot?.login.state, 'logged_in')
+    assert.equal(cached.snapshot?.selectedBot?.name, '管家')
+    assert.equal(hasUndefined(cached), false)
+    assert.equal(coldFake.calls.some((call) => call.method === 'refresh'), false)
+    releaseStart?.()
+    await coldWorker.deactivate()
+  } finally {
+    releaseStart?.()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('wechat.cached returns null on a cold start with no cache yet', async () => {
+  const dir = await makeDir()
+  let releaseStart: (() => void) | undefined
+  try {
+    const startGate = new Promise<void>((resolve) => {
+      releaseStart = resolve
+    })
+    const fake = createFakeBridge({ initial: baseSnapshot(), startImpl: () => startGate })
+    const host = mockHost({ settings: { language: 'zh-CN', dataDir: dir } })
+    const worker = await mountInstance(
+      createWorker({ createBridge: fake.factory, postThrottleMs: 0 }),
+      host
+    )
+    const cached = await worker.request('wechat.cached')
+    assert.equal(cached.snapshot, null)
+    assert.equal(hasUndefined(cached), false)
+    releaseStart?.()
+    await worker.deactivate()
+  } finally {
+    releaseStart?.()
+    await rm(dir, { recursive: true, force: true })
+  }
 })
 
 test('deactivate stops the bridge within 2 seconds even when stop is slow', async () => {
@@ -694,7 +779,7 @@ test('real coordinator: logged-in activate starts polling and snapshots/status b
     assert.ok(!serialized.includes(OWNER))
     assert.ok(!serialized.includes(ACCOUNT))
 
-    await waitFor(() => statusBarCalls(host).some((call) => call.text === '微信在线'), {
+    await waitFor(() => statusBarCalls(host).some((call) => call.text === '微信'), {
       label: 'online status bar',
       timeoutMs: 5000
     })
@@ -755,8 +840,8 @@ test('real coordinator: logged-out activate stays idle without polling or creati
     await delay(150)
     assert.equal(getUpdatesCount, 0)
     const bar = statusBarCalls(host).slice(-1)[0]
-    assert.equal(bar.text, '微信未登录')
-    assert.equal(bar.tone, 'neutral')
+    assert.equal(bar.text, '微信 · 未登录')
+    assert.equal(bar.tone, 'warning')
     assert.match(String(bar.tooltip), /^微信 · 未登录。/)
     const serialized = JSON.stringify({ posts: worker.posts, state })
     assert.ok(!serialized.includes(TOKEN))

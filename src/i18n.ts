@@ -238,11 +238,11 @@ const ZH: UiStrings = {
   mirrorLabel: '同步桌面聊天到微信',
   mirrorHint: '只镜像当前聊天之后的新消息（最终文本）；不回放旧历史，旧内容可发送 /history 查看。',
 
-  statusOnline: '微信在线',
-  statusLoggedOut: '微信未登录',
-  statusSigningIn: '微信登录中',
-  statusExpired: '微信登录过期',
-  statusReconnecting: '微信重连中',
+  statusOnline: '微信',
+  statusLoggedOut: '微信 · 未登录',
+  statusSigningIn: '微信 · 登录中',
+  statusExpired: '微信 · 已过期',
+  statusReconnecting: '微信 · 重连中',
   statusNotSignedInTooltip: '微信 · 未登录。打开面板扫码登录微信。',
   statusSigningInTooltip: '微信 · 正在登录微信。',
   statusLoginErrorPrefix: '微信 · 登录失败：',
@@ -347,11 +347,11 @@ const EN: UiStrings = {
   mirrorLabel: 'Sync desktop chat to WeChat',
   mirrorHint: 'Only new messages in the current chat after enabling are mirrored (final text); old history is not replayed — use /history for that.',
 
-  statusOnline: 'WeChat online',
-  statusLoggedOut: 'WeChat not signed in',
-  statusSigningIn: 'WeChat signing in',
-  statusExpired: 'WeChat sign-in expired',
-  statusReconnecting: 'WeChat reconnecting',
+  statusOnline: 'WeChat',
+  statusLoggedOut: 'WeChat · Not signed in',
+  statusSigningIn: 'WeChat · Signing in',
+  statusExpired: 'WeChat · Expired',
+  statusReconnecting: 'WeChat · Reconnecting',
   statusNotSignedInTooltip: 'WeChat · Not signed in. Open the panel to sign in with WeChat.',
   statusSigningInTooltip: 'WeChat · Signing in with WeChat.',
   statusLoginErrorPrefix: 'WeChat · Sign-in failed: ',
@@ -570,10 +570,12 @@ export function actionResultText(
 
 // --- Status bar --------------------------------------------------------------
 
+export type StatusBarTone = 'neutral' | 'accent' | 'success' | 'warning' | 'danger'
+
 export interface StatusBarView {
   text: string
-  /** Status bar items use the host's default color; every state is neutral. */
-  tone: 'neutral'
+  /** Online stays neutral; abnormal states use restrained warning/danger tones. */
+  tone: StatusBarTone
   tooltip: string
 }
 
@@ -601,11 +603,10 @@ function statusBarDetails(lang: UiLanguage, snapshot: BridgeSnapshotV2): string 
 export function statusBarView(lang: UiLanguage, snapshot: BridgeSnapshotV2): StatusBarView {
   const zh = lang === 'zh-CN'
   const t = uiStrings(lang)
-  const tone = 'neutral' as const
   if (snapshot.login.state === 'expired' || snapshot.connection.state === 'expired') {
     return {
       text: t.statusExpired,
-      tone,
+      tone: 'danger',
       tooltip: zh
         ? '微信 · 登录已过期，请打开面板重新登录微信。'
         : 'WeChat · Sign-in expired. Open the panel to sign in again.'
@@ -620,13 +621,13 @@ export function statusBarView(lang: UiLanguage, snapshot: BridgeSnapshotV2): Sta
     if (snapshot.login.state === 'error' && snapshot.login.error) {
       return {
         text: t.statusLoggedOut,
-        tone,
+        tone: 'warning',
         tooltip: `${t.statusLoginErrorPrefix}${snapshot.login.error}`
       }
     }
     return {
       text: signingIn ? t.statusSigningIn : t.statusLoggedOut,
-      tone,
+      tone: signingIn ? 'accent' : 'warning',
       tooltip: signingIn ? t.statusSigningInTooltip : t.statusNotSignedInTooltip
     }
   }
@@ -634,13 +635,13 @@ export function statusBarView(lang: UiLanguage, snapshot: BridgeSnapshotV2): Sta
   if (isReconnecting(snapshot.connection)) {
     return {
       text: t.statusReconnecting,
-      tone,
+      tone: 'warning',
       tooltip: `${t.statusReconnectingTooltip}${zh ? ' · ' : ' · '}${details}`
     }
   }
   return {
     text: t.statusOnline,
-    tone,
+    tone: 'neutral',
     tooltip: `${t.statusOnlineTooltip}${zh ? ' · ' : ' · '}${details}`
   }
 }

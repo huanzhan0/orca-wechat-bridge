@@ -118,7 +118,8 @@ function scenario(snap: BridgeSnapshot, language: 'zh-CN' | 'en') {
     settings: { language, dataDir: DATA_DIR },
     requests: {
       'wechat.refresh': { snapshot: snap },
-      'wechat.state': { snapshot: snap }
+      'wechat.state': { snapshot: snap },
+      'wechat.cached': { snapshot: snap }
     }
   }
 }

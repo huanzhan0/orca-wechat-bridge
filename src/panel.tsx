@@ -25,6 +25,7 @@ import {
   Separator,
   set,
   settings,
+  Skeleton,
   Spinner,
   Stack,
   Switch,
@@ -58,6 +59,9 @@ import { QrCodeView } from './panel-qr'
 const snapshotAtom = atom<BridgeSnapshot | null>(null)
 /** Which foreground request is in flight (action key); null when idle. */
 const busyAtom = atom<string | null>(null)
+/** Token of the background (silent) refresh in flight; 0 when idle. */
+const revalidatingTokenAtom = atom(0)
+let refreshTokenSeq = 0
 /** The persisted `language` setting: auto / zh-CN / en. */
 const languageAtom = atom<LanguageSetting>('auto')
 const noticeAtom = atom<Notice | null>(null)
@@ -167,18 +171,22 @@ async function loadLanguage(): Promise<void> {
   set(languageAtom, next)
 }
 
-async function refreshAll(initial = false): Promise<void> {
-  if (read(busyAtom)) return
-  set(busyAtom, 'refresh')
+async function refreshAll(options: { background?: boolean } = {}): Promise<void> {
+  if (read(busyAtom) || read(revalidatingTokenAtom) !== 0) return
+  const background = options.background === true
+  const token = background ? ++refreshTokenSeq : 0
+  if (background) set(revalidatingTokenAtom, token)
+  else set(busyAtom, 'refresh')
   try {
     for (let attempt = 0; attempt < 2; attempt++) {
       const uiLang = currentUiLang()
       const answer = await plugin.request('wechat.refresh', { uiLang }, { timeoutMs: 60_000 })
       set(lastReportedLangAtom, uiLang)
-      acceptSnapshot(answer.snapshot)
+      // A foreground action or push that finished meanwhile wins over an older refresh result.
+      const current = read(snapshotAtom)
+      if (!current || !(current.fetchedAt > answer.snapshot.fetchedAt)) acceptSnapshot(answer.snapshot)
       if (currentUiLang() === uiLang) break
     }
-    void initial
   } catch (err) {
     set(
       noticeAtom,
@@ -187,7 +195,25 @@ async function refreshAll(initial = false): Promise<void> {
         : { tone: 'danger', type: 'local', key: 'refresh-failed', detail: errorDetail(err) }
     )
   } finally {
-    set(busyAtom, null)
+    if (background) {
+      if (read(revalidatingTokenAtom) === token) set(revalidatingTokenAtom, 0)
+    } else {
+      set(busyAtom, null)
+    }
+  }
+}
+
+/** Renders the worker's cached snapshot (stale-while-revalidate) before the background refresh. */
+async function primeFromCache(): Promise<void> {
+  try {
+    const answer = await plugin.request('wechat.cached', undefined, { timeoutMs: 5_000 })
+    const cached = answer?.snapshot
+    if (!cached) return
+    const current = read(snapshotAtom)
+    if (current && current.fetchedAt > cached.fetchedAt) return
+    acceptSnapshot(cached)
+  } catch {
+    // An older worker or an unavailable cache falls through to the background refresh.
   }
 }
 
@@ -328,6 +354,7 @@ function setMirror(enabled: boolean): void {
 export function setup(ctx: PanelContext): void {
   set(botExpandedAtom, {})
   set(lastBoundBotIdAtom, null)
+  set(revalidatingTokenAtom, 0)
   ctx.subscriptions.push(
     plugin.on('wechat.state', ({ snapshot }) => {
       acceptSnapshot(snapshot)
@@ -340,8 +367,8 @@ export function setup(ctx: PanelContext): void {
     })
   )
   void (async () => {
-    await loadLanguage()
-    await refreshAll(true)
+    await Promise.all([loadLanguage(), primeFromCache()])
+    await refreshAll({ background: true })
   })()
 }
 
@@ -355,13 +382,16 @@ function Header({
   lang,
   t,
   badge,
-  busy
+  busy,
+  revalidating
 }: {
   lang: UiLanguage
   t: UiStrings
   badge: ReturnType<typeof badgeView> | null
   busy: string | null
+  revalidating: boolean
 }) {
+  const refreshing = busy === 'refresh' || revalidating
   return (
     <Row justify="between" align="center" gap="xs" wrap>
       <Row gap="xs" align="center">
@@ -397,7 +427,7 @@ function Header({
             {t.langEn}
           </Button>
         </Box>
-        {busy === 'refresh' ? (
+        {refreshing ? (
           <Spinner label={t.loading} labelHidden />
         ) : (
           <IconButton
@@ -406,7 +436,7 @@ function Header({
             tooltip={t.refreshTooltip}
             size="sm"
             variant="ghost"
-            disabled={busy !== null}
+            disabled={busy !== null || revalidating}
             onPress={() => void refreshAll()}
           />
         )}
@@ -1049,11 +1079,24 @@ function MirrorCard({ snap, t, busy }: { snap: BridgeSnapshot; t: UiStrings; bus
   )
 }
 
+function LoadingSkeleton({ t }: { t: UiStrings }) {
+  return (
+    <Stack gap="xs">
+      <SectionLabel>{t.loginCardTitle}</SectionLabel>
+      <Box border radius="lg" background="card" padding="md" gap="sm">
+        <Skeleton shape="text" lines={2} label={t.loadingStatus} />
+        <Skeleton shape="block" />
+      </Box>
+    </Stack>
+  )
+}
+
 export default function Panel() {
   const lang = currentUiLang()
   const t = uiStrings(lang)
   const snap = read(snapshotAtom)
   const busy = read(busyAtom)
+  const revalidating = read(revalidatingTokenAtom) !== 0
   const notice = read(noticeAtom)
   const badge = snap ? badgeView(lang, snap) : null
 
@@ -1066,12 +1109,8 @@ export default function Panel() {
   if (snap === null) {
     return (
       <Stack gap="md">
-        <Header lang={lang} t={t} badge={badge} busy={busy} />
-        {noticeArea ?? (
-          <Text muted size="sm">
-            {t.loadingStatus}
-          </Text>
-        )}
+        <Header lang={lang} t={t} badge={badge} busy={busy} revalidating={revalidating} />
+        {noticeArea ?? <LoadingSkeleton t={t} />}
       </Stack>
     )
   }
@@ -1080,7 +1119,7 @@ export default function Panel() {
 
   return (
     <Stack gap="md">
-      <Header lang={lang} t={t} badge={badge} busy={busy} />
+      <Header lang={lang} t={t} badge={badge} busy={busy} revalidating={revalidating} />
       {noticeArea}
       <RuntimeCallout snap={snap} t={t} />
       <ConnectionCallout snap={snap} t={t} />

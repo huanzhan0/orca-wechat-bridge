@@ -169,6 +169,11 @@ export type BridgeSnapshot = BridgeSnapshotV2
 
 declare module 'orca' {
   interface PluginRequests {
+    /**
+     * Last known snapshot from the worker's memory or persisted cache, without waiting for the
+     * bridge to start or probing Orca/iLink. `null` on a cold start with no cache yet.
+     */
+    'wechat.cached': { output: { snapshot: BridgeSnapshot | null } }
     /** Last snapshot without re-probing Orca or iLink. */
     'wechat.state': { output: { snapshot: BridgeSnapshot } }
     /** Re-reads login / Bot / Home Chat / activity state. `uiLang` drives the status bar under `auto`. */

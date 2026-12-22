@@ -21,10 +21,12 @@ import type {
   UiLanguage
 } from './protocol'
 import { encodeQrPng } from './qr-png'
+import { cacheableSnapshot, readSnapshotCache, writeSnapshotCache } from './snapshot-cache'
 
 const STATUS_BAR_ID = 'wechat-status'
 const DEFAULT_POST_THROTTLE_MS = 2_000
 const STOP_WAIT_MS = 1_500
+const SNAPSHOT_CACHE_DELAY_MS = 500
 
 // ---------------------------------------------------------------------------
 // Bridge seam (real coordinator by default; fake in worker tests)
@@ -206,6 +208,13 @@ interface WorkerRuntimeState {
   dataDir: string
   bridge?: WorkerBridge
   rawSnapshot?: BridgeSnapshotV2
+  /** Snapshot loaded from (or last written to) the persisted cold-start cache. */
+  diskSnapshot?: BridgeSnapshotV2
+  cacheReady: Promise<void>
+  markCacheReady: () => void
+  cacheTimer?: ReturnType<typeof setTimeout>
+  pendingCache?: { key: string; payload: BridgeSnapshotV2 }
+  lastCacheKey?: string
   initError?: string
   ready: Promise<void>
   language: LanguageSetting
@@ -265,6 +274,42 @@ function currentRawSnapshot(state: WorkerRuntimeState): BridgeSnapshotV2 {
 
 function currentSnapshot(state: WorkerRuntimeState): BridgeSnapshot {
   return currentRawSnapshot(state)
+}
+
+/** Latest snapshot the panel can render immediately (no bridge probe, no synthetic fallback). */
+function cachedSnapshotForPanel(state: WorkerRuntimeState): BridgeSnapshotV2 | undefined {
+  if (state.rawSnapshot) return state.rawSnapshot
+  return state.diskSnapshot
+}
+
+function scheduleSnapshotCacheWrite(state: WorkerRuntimeState): void {
+  if (state.disposed || !state.dataDir) return
+  const snapshot = state.rawSnapshot
+  if (!snapshot) return
+  const payload = cacheableSnapshot(snapshot)
+  if (!payload) return
+  const key = JSON.stringify(payload)
+  if (key === state.lastCacheKey || key === state.pendingCache?.key) return
+  state.pendingCache = { key, payload }
+  if (state.cacheTimer) return
+  state.cacheTimer = setTimeout(() => {
+    state.cacheTimer = undefined
+    void flushSnapshotCacheWrite(state)
+  }, SNAPSHOT_CACHE_DELAY_MS)
+  unrefTimer(state.cacheTimer)
+}
+
+async function flushSnapshotCacheWrite(state: WorkerRuntimeState): Promise<void> {
+  const pending = state.pendingCache
+  if (!pending || !state.dataDir) return
+  state.pendingCache = undefined
+  if (pending.key === state.lastCacheKey) return
+  const dataDir = state.dataDir
+  const written = await writeSnapshotCache(dataDir, pending.payload)
+  if (written && !state.disposed && state.dataDir === dataDir) {
+    state.lastCacheKey = pending.key
+    state.diskSnapshot = pending.payload
+  }
 }
 
 async function removeQrFile(dataDir: string): Promise<void> {
@@ -343,6 +388,7 @@ function handleBridgeSnapshot(state: WorkerRuntimeState, raw: BridgeSnapshotV2):
   state.lastQrPresent = hasQr
   updateStatusBarNow(state)
   schedulePush(state)
+  scheduleSnapshotCacheWrite(state)
 }
 
 function buildAction(
@@ -398,11 +444,19 @@ function createBridgeForState(state: WorkerRuntimeState): WorkerBridge {
 
 async function initializeState(state: WorkerRuntimeState): Promise<void> {
   try {
-    state.language = await languageOf(state.orca)
-    state.dataDir = await dataDirOf(state.orca, state.defaultDataDirOverride)
-  } catch (error) {
-    state.dataDir = state.defaultDataDirOverride ?? defaultDataDir()
-    logLine(state, `wechat: settings read failed (${errorText(error)})`)
+    try {
+      state.language = await languageOf(state.orca)
+      state.dataDir = await dataDirOf(state.orca, state.defaultDataDirOverride)
+    } catch (error) {
+      state.dataDir = state.defaultDataDirOverride ?? defaultDataDir()
+      logLine(state, `wechat: settings read failed (${errorText(error)})`)
+    }
+    state.diskSnapshot = await readSnapshotCache(state.dataDir)
+    if (state.diskSnapshot) {
+      state.lastCacheKey = JSON.stringify(state.diskSnapshot)
+    }
+  } finally {
+    state.markCacheReady()
   }
   let bridge: WorkerBridge
   try {
@@ -454,6 +508,17 @@ async function applyDataDirChange(state: WorkerRuntimeState): Promise<void> {
   if (state.disposed) return
   state.dataDir = nextDir
   state.rawSnapshot = undefined
+  if (state.cacheTimer) {
+    clearTimeout(state.cacheTimer)
+    state.cacheTimer = undefined
+  }
+  state.pendingCache = undefined
+  state.lastCacheKey = undefined
+  state.diskSnapshot = undefined
+  const diskSnapshot = await readSnapshotCache(nextDir)
+  if (state.disposed) return
+  state.diskSnapshot = diskSnapshot
+  if (diskSnapshot) state.lastCacheKey = JSON.stringify(diskSnapshot)
   state.lastQrPresent = false
   state.lastPostedComparable = ''
   state.lastBarKey = ''
@@ -477,6 +542,20 @@ async function applyDataDirChange(state: WorkerRuntimeState): Promise<void> {
 
 async function shutdownState(state: WorkerRuntimeState): Promise<void> {
   if (state.disposed) return
+  if (state.cacheTimer) {
+    clearTimeout(state.cacheTimer)
+    state.cacheTimer = undefined
+  }
+  const pendingCache = state.pendingCache
+  state.pendingCache = undefined
+  const persist = pendingCache && state.dataDir
+    ? writeSnapshotCache(state.dataDir, pendingCache.payload).then((written) => {
+        if (written) {
+          state.lastCacheKey = pendingCache.key
+          state.diskSnapshot = pendingCache.payload
+        }
+      })
+    : Promise.resolve()
   state.disposed = true
   if (state.postTimer) {
     clearTimeout(state.postTimer)
@@ -489,10 +568,17 @@ async function shutdownState(state: WorkerRuntimeState): Promise<void> {
   }
   state.settingsSub = undefined
   void removeQrFile(state.dataDir)
-  await stopBridgeWithDeadline(state.bridge)
+  await Promise.all([stopBridgeWithDeadline(state.bridge), persist])
 }
 
 function registerHandlers(state: WorkerRuntimeState, orca: OrcaWorkerApi): void {
+  orca.panels.handle('wechat.cached', async () => {
+    if (!state.rawSnapshot) await state.cacheReady
+    if (state.disposed) return jsonSafe({ snapshot: null })
+    const snapshot = cachedSnapshotForPanel(state)
+    return jsonSafe({ snapshot: snapshot ?? null })
+  })
+
   orca.panels.handle('wechat.state', async () => {
     await state.ready
     return jsonSafe({ snapshot: currentSnapshot(state) })
@@ -630,6 +716,10 @@ function registerHandlers(state: WorkerRuntimeState, orca: OrcaWorkerApi): void 
 }
 
 function activateInstance(orca: OrcaWorkerApi, deps: WorkerDependencies): WorkerRuntimeState {
+  let markCacheReady: () => void = () => undefined
+  const cacheReady = new Promise<void>((resolve) => {
+    markCacheReady = resolve
+  })
   const state: WorkerRuntimeState = {
     orca,
     createBridge: deps.createBridge ?? createDefaultBridge,
@@ -638,6 +728,8 @@ function activateInstance(orca: OrcaWorkerApi, deps: WorkerDependencies): Worker
     defaultDataDirOverride: deps.defaultDataDir,
     disposed: false,
     dataDir: '',
+    cacheReady,
+    markCacheReady: () => markCacheReady(),
     ready: Promise.resolve(),
     language: 'auto',
     lastQrPresent: false,

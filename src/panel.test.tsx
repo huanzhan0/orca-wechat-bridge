@@ -116,6 +116,7 @@ function hostFor(
     requests: {
       'wechat.refresh': { snapshot },
       'wechat.state': { snapshot },
+      'wechat.cached': { snapshot: null },
       ...(options.extras ?? {})
     }
   })
@@ -862,6 +863,70 @@ test('Bot rows render mascot Image when avatarAsset is valid and fall back to in
 
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])
+  await view.unmount()
+})
+
+test('first open without a cached snapshot shows a restrained skeleton placeholder', async () => {
+  const host = hostFor(baseSnapshot())
+  const view = await mount(panel.default, { host })
+  assert.ok(view.find({ type: 'Skeleton' }))
+  assert.equal(view.find({ text: '正在读取状态…' }), null)
+  assert.equal(view.find({ type: 'Button', text: '登录微信' }), null)
+  assert.deepEqual(view.errors, [])
+  await view.unmount()
+})
+
+test('panel renders the cached snapshot first and revalidates in the background', async () => {
+  const cached = loggedInSnapshot({
+    fetchedAt: 1_700_000_000_000,
+    selectedBot: { id: 'bot-1', name: '管家', agent: 'claude' },
+    homeChat: { chatId: 'chat-home-1', chatIdShort: 'chat-hom', title: 'Home', state: 'ok', home: true }
+  })
+  const fresh = loggedInSnapshot({
+    fetchedAt: 1_700_000_100_000,
+    selectedBot: { id: 'bot-2', name: '写作助手', agent: 'codex' },
+    homeChat: { chatId: 'chat-home-2', chatIdShort: 'chat-hom', title: 'Home', state: 'ok', home: true }
+  })
+  const order: string[] = []
+  const host = hostFor(fresh, {
+    extras: {
+      'wechat.cached': () => {
+        order.push('cached')
+        return { snapshot: cached }
+      },
+      'wechat.refresh': () => {
+        order.push('refresh')
+        return { snapshot: fresh }
+      }
+    }
+  })
+  const view = await mount(panel, { host })
+  assert.deepEqual(order, ['cached', 'refresh'])
+  assert.equal(view.find({ type: 'Skeleton' }), null)
+  // The background result replaced the cached snapshot.
+  assert.ok(view.find({ type: 'List', label: '写作助手' }))
+  assert.ok(view.find({ type: 'Badge', text: '已连接' }))
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+  await view.unmount()
+})
+
+test('cached snapshot stays visible when the background refresh fails', async () => {
+  const cached = loggedInSnapshot()
+  const host = hostFor(cached, {
+    extras: {
+      'wechat.cached': { snapshot: cached },
+      'wechat.refresh': () => {
+        throw hostError('internal', 'refresh boom')
+      }
+    }
+  })
+  const view = await mount(panel, { host })
+  assert.ok(view.find({ text: '管家' }))
+  assert.ok(view.find({ type: 'Switch', label: '同步桌面聊天到微信' }))
+  assert.ok(view.find({ text: '刷新失败：refresh boom' }))
+  assert.equal(view.find({ type: 'Skeleton' }), null)
+  assert.deepEqual(view.errors, [])
   await view.unmount()
 })
 
