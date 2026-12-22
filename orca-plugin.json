@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "wechat-panel",
   "name": "WeChat Bridge Panel",
-  "version": "1.4.5",
-  "description": "An Orca-native WeChat (Weixin, 微信) connector: scan a QR code to link your personal WeChat, route messages to any open chat of an existing Orca Bot you pick, switch models in place, run /compact and /clear, and send or receive files.",
+  "version": "1.4.6",
+  "description": "An Orca-native WeChat (Weixin, 微信) bridge for Orca Bots: scan a QR code with WeChat (ClawBot), then chat from mobile WeChat with any open Orca Bot chat — desktop sync, file and image transfer, and a bilingual 中文/English panel, with no Python or scheduled task needed.",
   "author": {
     "name": "zrishen",
     "url": "https://github.com/zrishen"
