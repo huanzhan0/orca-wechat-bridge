@@ -134,7 +134,7 @@ test('logged out: shows the login entry and never requests a QR automatically', 
     }
   })
   const view = await mount(panel, { host })
-  assert.ok(view.find({ text: '微信连接器' }))
+  assert.ok(view.find({ text: '微信连接器（非官方第三方）' }))
   assert.ok(view.find({ type: 'Badge', text: '未登录' }))
   assert.ok(view.find({ type: 'Callout', label: '尚未登录微信' }))
   assert.ok(view.find({ text: '点击下方按钮获取登录二维码，然后用手机微信扫码并确认。' }))
@@ -486,13 +486,13 @@ test('language toggle and refresh: updates the UI and persists settings.language
     }
   })
   const view = await mount(panel, { host })
-  assert.ok(view.find({ text: '微信连接器' }))
+  assert.ok(view.find({ text: '微信连接器（非官方第三方）' }))
   assert.equal(refreshCalls, 1)
   assert.equal(view.find({ label: '模型' }), null)
 
   await view.press({ type: 'Button', text: 'EN' })
   await view.settled()
-  assert.ok(view.find({ text: 'WeChat Bridge' }))
+  assert.ok(view.find({ text: 'WeChat Bridge (Unofficial Third-Party)' }))
   assert.ok(view.find({ type: 'Badge', text: 'Connected' }))
   assert.ok(view.find({ text: 'Bound chat' }))
   assert.equal(view.find({ type: 'Select' }), null)

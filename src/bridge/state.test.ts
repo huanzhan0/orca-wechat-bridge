@@ -115,7 +115,7 @@ test('store persists state, account, sync and context-token files atomically', a
     })
     // No temp files are left behind and the file is pretty-printed JSON.
     const files = await readdir(dir)
-    assert.deepEqual(files.sort(), ['accounts', 'state.json'])
+    assert.deepEqual(files.sort(), ['accounts', 'outbox', 'state.json'])
     const raw = await readFile(store.statePath, 'utf8')
     assert.ok(raw.endsWith('\n'))
     assert.deepEqual(JSON.parse(raw).selectedBot, { id: 'bot-1', name: '管家' })
@@ -172,6 +172,130 @@ test('store persists state, account, sync and context-token files atomically', a
     assert.equal(await store.loadAccount('bot-abc@im.bot'), null)
     assert.equal(await store.loadSyncBuf('bot-abc@im.bot'), '')
     assert.deepEqual(await store.loadContextTokens('bot-abc@im.bot'), {})
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('store keeps WeChat tokens in encrypted secrets and writes only metadata JSON files', async () => {
+  const dir = await makeDir()
+  try {
+    const secrets = new Map<string, string>()
+    const secretStore = {
+      get: async (key: string) => secrets.get(key) ?? null,
+      set: async (key: string, value: string) => {
+        secrets.set(key, value)
+      },
+      delete: async (key: string) => {
+        secrets.delete(key)
+      }
+    }
+    const store = new BridgeStateStore({ dir, secure: false, secrets: secretStore })
+    await store.ensure()
+    const account = {
+      token: 'secret-token-123',
+      base_url: 'https://ilinkai.weixin.qq.com',
+      user_id: 'owner-1',
+      saved_at: '2026-12-21T04:00:00Z'
+    }
+    await store.saveAccount('bot-abc@im.bot', account)
+    assert.equal(secrets.get('wechat.account.bot-abc@im.bot.token'), account.token)
+    const accountFile = JSON.parse(await readFile(store.accountPath('bot-abc@im.bot'), 'utf8')) as Record<string, unknown>
+    assert.equal('token' in accountFile, false)
+    assert.equal(accountFile.user_id, 'owner-1')
+    assert.deepEqual(await store.loadAccount('bot-abc@im.bot'), account)
+
+    await store.saveContextTokens('bot-abc@im.bot', { 'owner-1': 'ctx-1' })
+    assert.deepEqual(JSON.parse(secrets.get('wechat.account.bot-abc@im.bot.contextTokens') ?? '{}'), {
+      'owner-1': 'ctx-1'
+    })
+    await assert.rejects(readFile(store.contextTokensPath('bot-abc@im.bot'), 'utf8'))
+    assert.deepEqual(await store.loadContextTokens('bot-abc@im.bot'), { 'owner-1': 'ctx-1' })
+
+    await store.deleteAccount('bot-abc@im.bot')
+    assert.equal(secrets.size, 0)
+    assert.equal(await store.loadAccount('bot-abc@im.bot'), null)
+    assert.deepEqual(await store.loadContextTokens('bot-abc@im.bot'), {})
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('store migrates legacy plaintext account and context tokens into encrypted secrets', async () => {
+  const dir = await makeDir()
+  try {
+    const secrets = new Map<string, string>()
+    const secretStore = {
+      get: async (key: string) => secrets.get(key) ?? null,
+      set: async (key: string, value: string) => {
+        secrets.set(key, value)
+      },
+      delete: async (key: string) => {
+        secrets.delete(key)
+      }
+    }
+    const legacyStore = new BridgeStateStore({ dir, secure: false })
+    await legacyStore.ensure()
+    const account = {
+      token: 'legacy-token',
+      base_url: 'https://ilinkai.weixin.qq.com',
+      user_id: 'owner-legacy',
+      saved_at: '2026-12-21T04:00:00Z'
+    }
+    await legacyStore.saveAccount('bot-legacy', account)
+    await legacyStore.saveContextTokens('bot-legacy', { 'owner-legacy': 'ctx-legacy' })
+
+    const store = new BridgeStateStore({ dir, secure: false, secrets: secretStore })
+    assert.deepEqual(await store.loadAccount('bot-legacy'), account)
+    assert.equal(secrets.get('wechat.account.bot-legacy.token'), 'legacy-token')
+    const accountFile = JSON.parse(await readFile(store.accountPath('bot-legacy'), 'utf8')) as Record<string, unknown>
+    assert.equal('token' in accountFile, false)
+
+    assert.deepEqual(await store.loadContextTokens('bot-legacy'), { 'owner-legacy': 'ctx-legacy' })
+    assert.equal(secrets.get('wechat.account.bot-legacy.contextTokens'), JSON.stringify({ 'owner-legacy': 'ctx-legacy' }))
+    await assert.rejects(readFile(store.contextTokensPath('bot-legacy'), 'utf8'))
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('store falls back to private files when encrypted secrets are unavailable', async () => {
+  const dir = await makeDir()
+  try {
+    let fallbackCalls = 0
+    const secretStore = {
+      get: async () => {
+        throw new Error('unavailable')
+      },
+      set: async () => {
+        throw new Error('unavailable')
+      },
+      delete: async () => {
+        throw new Error('unavailable')
+      }
+    }
+    const store = new BridgeStateStore({
+      dir,
+      secure: false,
+      secrets: secretStore,
+      onSecretFallback: () => {
+        fallbackCalls += 1
+      }
+    })
+    await store.ensure()
+    const account = {
+      token: 'fallback-token',
+      base_url: 'https://ilinkai.weixin.qq.com',
+      user_id: 'owner-fallback',
+      saved_at: '2026-12-21T04:00:00Z'
+    }
+    await store.saveAccount('bot-fallback', account)
+    const accountFile = JSON.parse(await readFile(store.accountPath('bot-fallback'), 'utf8')) as Record<string, unknown>
+    assert.equal(accountFile.token, 'fallback-token')
+    assert.deepEqual(await store.loadAccount('bot-fallback'), account)
+    await store.saveContextTokens('bot-fallback', { 'owner-fallback': 'ctx-fallback' })
+    assert.deepEqual(await store.loadContextTokens('bot-fallback'), { 'owner-fallback': 'ctx-fallback' })
+    assert.equal(fallbackCalls, 1)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

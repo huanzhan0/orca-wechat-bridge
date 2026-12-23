@@ -793,8 +793,12 @@ export interface WeixinILinkClientOptions extends ILinkHttpOptions {
 }
 
 export interface SendFileOptions {
-  /** Bridge data directory: attachment reads inside it are refused (design §6.5). */
+  /** Bridge data directory (state/credentials/cache live here; only the outbox is readable). */
   dataDir: string
+  /** Extra allowlisted directories the user explicitly configured. */
+  allowedDirs?: string[]
+  /** Dedicated outbound directory; defaults to `<dataDir>/outbox`. */
+  outboxDir?: string
   signal?: AbortSignal
   /** Maximum plaintext size in bytes (defaults to 100 MiB). */
   maxBytes?: number
@@ -1174,6 +1178,8 @@ export class WeixinILinkClient {
     const attachment = await readAttachment({
       path: filePath,
       dataDir: options.dataDir,
+      ...(options.allowedDirs !== undefined ? { allowedDirs: options.allowedDirs } : {}),
+      ...(options.outboxDir !== undefined ? { outboxDir: options.outboxDir } : {}),
       ...(options.maxBytes !== undefined ? { maxBytes: options.maxBytes } : {})
     })
     const kind: OutboundMediaKind = mediaKindForMime(attachment.mime)

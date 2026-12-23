@@ -5,13 +5,14 @@
 // written to the data directory only when the person explicitly opens it in the system viewer.
 import { spawn } from 'node:child_process'
 import { rm, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { join, posix as pathPosix, win32 as pathWin32 } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { BridgeCoordinator } from './bridge/coordinator'
 import type { BridgeActionResult, BridgeLogEntry, BridgeSnapshotV2 } from './bridge/coordinator'
 import { WeixinILinkClient } from './bridge/ilink'
 import { OrcaRuntime } from './bridge/orca-runtime'
 import { BridgeStateStore, dataDirLabel, defaultDataDir, ensurePrivateDir } from './bridge/state'
+import type { SecretStore } from './bridge/state'
 import { actionResultText, normalizeLanguageSetting, statusBarView } from './i18n'
 import type {
   ActionResultKind,
@@ -47,8 +48,21 @@ export interface WorkerBridge {
 
 export interface WorkerBridgeFactoryOptions {
   dataDir: string
+  /** Extra allowlisted attachment directories from the `attachmentDirs` setting. */
+  allowedAttachmentDirs: string[]
+  /** Orca's encrypted plugin secrets (`secrets:own`), used for WeChat tokens when available. */
+  secrets?: SecretStore
   onSnapshot: (snapshot: BridgeSnapshotV2) => void
   onLog: (entry: BridgeLogEntry) => void
+}
+
+/** Adapter from the worker's `orca.secrets` to the state store's SecretStore interface. */
+export function orcaSecretStore(orca: OrcaWorkerApi): SecretStore {
+  return {
+    get: (key) => orca.secrets.get(key),
+    set: (key, value) => orca.secrets.set(key, value),
+    delete: (key) => orca.secrets.delete(key)
+  }
 }
 
 export type WorkerBridgeFactory = (options: WorkerBridgeFactoryOptions) => WorkerBridge
@@ -65,13 +79,24 @@ export interface WorkerDependencies {
 }
 
 export function createDefaultBridge(options: WorkerBridgeFactoryOptions): WorkerBridge {
-  const store = new BridgeStateStore({ dir: options.dataDir })
+  const store = new BridgeStateStore({
+    dir: options.dataDir,
+    ...(options.secrets ? { secrets: options.secrets } : {}),
+    onSecretFallback: () => {
+      options.onLog({
+        at: Date.now(),
+        level: 'warn',
+        message: 'encrypted secret store unavailable; WeChat credentials fall back to private data files'
+      })
+    }
+  })
   const runtime = new OrcaRuntime()
   const ilink = new WeixinILinkClient()
   return new BridgeCoordinator({
     stateStore: store,
     runtime,
     ilink,
+    allowedAttachmentDirs: options.allowedAttachmentDirs,
     onSnapshot: options.onSnapshot,
     onLog: options.onLog
   })
@@ -206,6 +231,7 @@ interface WorkerRuntimeState {
   defaultDataDirOverride?: string
   disposed: boolean
   dataDir: string
+  attachmentDirs: string[]
   bridge?: WorkerBridge
   rawSnapshot?: BridgeSnapshotV2
   /** Snapshot loaded from (or last written to) the persisted cold-start cache. */
@@ -250,6 +276,44 @@ async function dataDirOf(orca: OrcaWorkerApi, fallback?: string): Promise<string
     // fall back to the default location
   }
   return fallback ?? defaultDataDir()
+}
+
+/**
+ * Parse the `attachmentDirs` setting: absolute directory paths separated by newlines or by the
+ * platform path delimiter (`;` on Windows, `:` elsewhere). Relative, empty and malformed entries
+ * are ignored; duplicates are removed.
+ */
+export function parseAttachmentDirs(raw: unknown, platform: NodeJS.Platform = process.platform): string[] {
+  if (typeof raw !== 'string' || !raw.trim()) return []
+  const delimiter = platform === 'win32' ? ';' : ':'
+  const pathApi = platform === 'win32' ? pathWin32 : pathPosix
+  const result: string[] = []
+  const seen = new Set<string>()
+  for (const line of raw.split(/\r?\n/)) {
+    for (const part of line.split(delimiter)) {
+      let value = part.trim()
+      if (
+        value.length >= 2 &&
+        ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'")))
+      ) {
+        value = value.slice(1, -1).trim()
+      }
+      if (!value || /[\u0000-\u001f]/.test(value) || !pathApi.isAbsolute(value)) continue
+      const key = platform === 'win32' ? value.toLowerCase() : value
+      if (seen.has(key)) continue
+      seen.add(key)
+      result.push(value)
+    }
+  }
+  return result
+}
+
+async function attachmentDirsOf(orca: OrcaWorkerApi): Promise<string[]> {
+  try {
+    return parseAttachmentDirs(await orca.settings.get('attachmentDirs'))
+  } catch {
+    return []
+  }
 }
 
 function logLine(state: WorkerRuntimeState, message: string): void {
@@ -435,6 +499,8 @@ function failureAction(state: WorkerRuntimeState, error: unknown): ActionResultV
 function createBridgeForState(state: WorkerRuntimeState): WorkerBridge {
   const bridge = state.createBridge({
     dataDir: state.dataDir,
+    allowedAttachmentDirs: state.attachmentDirs,
+    secrets: orcaSecretStore(state.orca),
     onSnapshot: (snapshot) => handleBridgeSnapshot(state, snapshot),
     onLog: (entry) => logLine(state, `wechat: [${entry.level}] ${entry.message}`)
   })
@@ -447,6 +513,7 @@ async function initializeState(state: WorkerRuntimeState): Promise<void> {
     try {
       state.language = await languageOf(state.orca)
       state.dataDir = await dataDirOf(state.orca, state.defaultDataDirOverride)
+      state.attachmentDirs = await attachmentDirsOf(state.orca)
     } catch (error) {
       state.dataDir = state.defaultDataDirOverride ?? defaultDataDir()
       logLine(state, `wechat: settings read failed (${errorText(error)})`)
@@ -538,6 +605,36 @@ async function applyDataDirChange(state: WorkerRuntimeState): Promise<void> {
   } catch (error) {
     logLine(state, `wechat: bridge restart failed (${errorText(error)})`)
   }
+}
+
+async function applyAttachmentDirsChange(state: WorkerRuntimeState): Promise<void> {
+  if (state.disposed) return
+  const next = await attachmentDirsOf(state.orca)
+  const same =
+    next.length === state.attachmentDirs.length &&
+    next.every((dir, index) => dir === state.attachmentDirs[index])
+  if (state.disposed || same) return
+  state.attachmentDirs = next
+  const previousBridge = state.bridge
+  state.bridge = undefined
+  await stopBridgeWithDeadline(previousBridge)
+  if (state.disposed) return
+  let bridge: WorkerBridge
+  try {
+    bridge = createBridgeForState(state)
+  } catch (error) {
+    state.initError = errorText(error)
+    logLine(state, `wechat: bridge re-initialization failed (${state.initError})`)
+    updateStatusBarNow(state)
+    return
+  }
+  updateStatusBarNow(state)
+  try {
+    await bridge.start()
+  } catch (error) {
+    logLine(state, `wechat: bridge restart failed (${errorText(error)})`)
+  }
+  if (!state.disposed) handleBridgeSnapshot(state, bridge.getSnapshot())
 }
 
 async function shutdownState(state: WorkerRuntimeState): Promise<void> {
@@ -728,6 +825,7 @@ function activateInstance(orca: OrcaWorkerApi, deps: WorkerDependencies): Worker
     defaultDataDirOverride: deps.defaultDataDir,
     disposed: false,
     dataDir: '',
+    attachmentDirs: [],
     cacheReady,
     markCacheReady: () => markCacheReady(),
     ready: Promise.resolve(),
@@ -757,6 +855,13 @@ function activateInstance(orca: OrcaWorkerApi, deps: WorkerDependencies): Worker
           .then(() => applyDataDirChange(state))
           .catch((error: unknown) => {
             logLine(state, `wechat: dataDir change failed (${errorText(error)})`)
+          })
+      }
+      if (key === 'attachmentDirs') {
+        state.settingsChain = state.settingsChain
+          .then(() => applyAttachmentDirsChange(state))
+          .catch((error: unknown) => {
+            logLine(state, `wechat: attachmentDirs change failed (${errorText(error)})`)
           })
       }
     })

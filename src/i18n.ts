@@ -145,7 +145,7 @@ export interface UiStrings {
 }
 
 const ZH: UiStrings = {
-  title: '微信连接器',
+  title: '微信连接器（非官方第三方）',
   badgeLoggedIn: '已连接',
   badgeLoggedOut: '未登录',
   badgeExpired: '登录过期',
@@ -254,7 +254,7 @@ const ZH: UiStrings = {
 }
 
 const EN: UiStrings = {
-  title: 'WeChat Bridge',
+  title: 'WeChat Bridge (Unofficial Third-Party)',
   badgeLoggedIn: 'Connected',
   badgeLoggedOut: 'Not signed in',
   badgeExpired: 'Sign-in expired',

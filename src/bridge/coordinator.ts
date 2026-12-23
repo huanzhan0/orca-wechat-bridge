@@ -1,5 +1,7 @@
 // Bridge coordinator: login lifecycle, inbound debounce/queue, WeChat commands, Bot -> Home Chat
-// routing, turn tracking via Orca runtime RPC and snapshot emission for the panel.
+// routing, turn tracking via the public Orca CLI (`orca agent send|wait|read`) and snapshot
+// emission for the panel.
+import { createHash } from 'node:crypto'
 import { resolve as resolvePath } from 'node:path'
 import {
   ILINK_BASE_URL,
@@ -32,25 +34,23 @@ import {
 } from './media'
 import type { InboundMediaItem, MediaKind } from './media'
 import {
+  AGENT_READ_MAX_LIMIT,
+  AGENT_WAIT_MAX_SECONDS,
+  OrcaRuntimeError,
   createOperationId,
   findHomeChat,
   formatRuntimeError,
-  isFenceStaleError,
   isSessionNotFoundError,
   openBotChats
 } from './orca-runtime'
 import type {
+  AgentReadEntry,
+  AgentReadResult,
+  AgentWaitResult,
   BotChat,
-  CancelResult,
-  ConversationCommandResult,
-  HistoryPage,
-  JournalItem,
   LocalBot,
-  OrcaRuntimeApi,
-  QueuedDeleteResult,
-  SessionOptions,
-  SubmissionRow,
-  TurnBody
+  ModelOption,
+  OrcaRuntimeApi
 } from './orca-runtime'
 import {
   BridgeStateStore,
@@ -243,8 +243,12 @@ export function parseModelArgs(args: string): { token: string; effort?: string }
   return { token: parts[0], ...(parts.length > 1 ? { effort: parts.slice(1).join(' ') } : {}) }
 }
 
-export const WX_FILE_HINT =
-  '（来自微信；请直接回复正文；如需发送本地文件或图片，请在回复中写 [WX_FILE:绝对路径]）'
+export function wxFileHint(outboxDir?: string): string {
+  const where = outboxDir ? `出站目录 ${outboxDir}` : '出站目录'
+  return `（来自微信；请直接回复正文；如需发送本地文件或图片，请先把文件放入${where}或在插件设置允许的白名单目录中，再在回复中写 [WX_FILE:绝对路径]）`
+}
+
+export const WX_FILE_HINT = wxFileHint()
 
 export interface InboundMediaSummary {
   kind: MediaKind
@@ -252,9 +256,18 @@ export interface InboundMediaSummary {
   path: string
 }
 
-export function composeInboundText(texts: string[], media: InboundMediaSummary[] = []): string {
+export interface ComposeInboundOptions {
+  /** Dedicated outbox directory shown in the file hint so the Bot knows where to put files. */
+  outboxDir?: string
+}
+
+export function composeInboundText(
+  texts: string[],
+  media: InboundMediaSummary[] = [],
+  options: ComposeInboundOptions = {}
+): string {
   const head = texts.length > 0 ? `[微信·主人] ${texts.join('\n\n')}` : '[微信·主人]'
-  let body = `${head}\n${WX_FILE_HINT}`
+  let body = `${head}\n${wxFileHint(options.outboxDir)}`
   if (media.length > 0) {
     const lines = media.map((item) => `- ${mediaKindLabel(item.kind)} (${item.mime}): \`${item.path}\``)
     body += `\n\n【随消息发来的微信媒体】\n${lines.join('\n')}`
@@ -268,22 +281,25 @@ export const HELP_TEXT = [
   '/bot <序号|名称> [首句] — 切换绑定到该 Bot 的主聊天（可带首句立即发送）',
   '/chat — 查看当前 Bot 下所有未关闭的聊天（别名：/chats）',
   '/chat <序号|名称|home> [首句] — 切换到指定聊天（可带首句立即发送）',
-  '/model — 查看可用模型列表',
-  '/model <序号|id> [effort] — 切换当前聊天模型（可同时调整推理强度）',
-  '/effort <low|medium|high|xhigh|max> — 调整当前聊天的推理强度（可用级别以 /model 显示为准）',
-  '/status — 查看连接、当前 Bot / 聊天、模型和运行状态',
-  '/stop — 停止当前这轮回复并清空待发队列（只停微信发起的任务，不影响桌面发起的任务）',
-  '/compact [说明] — 压缩当前聊天的上下文（可选保留重点）',
-  '/clear — 清空当前聊天的上下文（与桌面共享，请谨慎）',
+  '/model — 查看当前 Bot 的 Agent 可用模型列表',
+  '/model <序号|id> [effort] — 设置该 Bot 的默认模型（可选默认推理强度）；对后续聊天及使用默认设置的聊天下一轮生效，不改变单个聊天的独立设置',
+  '/effort <low|medium|high|xhigh|max> — 设置该 Bot 的默认推理强度（可用级别以 /model 显示为准）',
+  '/status — 查看连接、当前 Bot / 聊天、Bot 默认模型和运行状态',
+  '/stop — 清空微信本地待发队列（正在运行的回合请在 Orca 桌面端停止）',
+  '/compact — 压缩当前聊天的上下文（仅支持不带参数；带说明请到 Orca 桌面端使用）',
   '/history [N] — 查看当前聊天最近 N 条文字对话（默认 10，最多 30）',
   '/sync — 查看当前聊天同步到微信的开关状态',
   '/sync on|off — 打开或关闭桌面聊天同步到微信',
   '/help — 显示本帮助',
-  '/new、/reset — 已取消（连接器不新建会话；请用 /clear 清空、/chat 切换聊天或 /bot 切换 Bot）'
+  '/clear — 已移除：请在 Orca 桌面端当前聊天中清空上下文',
+  '/new、/reset — 已取消（连接器不新建会话；清空上下文请在 Orca 桌面端操作，/chat 切换聊天，/bot 切换 Bot）'
 ].join('\n')
 
 export const NEW_SESSION_TEXT =
-  '连接器不会新建会话。要清空当前聊天上下文请发送 /clear；要切换聊天请发送 /chat；要切换 Bot 请发送 /bot。'
+  '连接器不会新建会话。要清空当前聊天上下文，请在 Orca 桌面端对应聊天中清空（公开 CLI 不支持 /clear）；要切换聊天请发送 /chat；要切换 Bot 请发送 /bot。'
+
+export const CLEAR_UNSUPPORTED_TEXT =
+  '/clear 已移除：公开 CLI 不支持清空远程会话，请在 Orca 桌面端当前聊天中清空上下文。'
 
 export const HISTORY_DEFAULT_COUNT = 10
 export const HISTORY_MAX_COUNT = 30
@@ -291,8 +307,6 @@ export const HISTORY_MESSAGE_MAX_CHARS = 800
 export const HISTORY_USAGE_TEXT = `用法：/history [N]，N 为 1–${HISTORY_MAX_COUNT} 的整数（默认 ${HISTORY_DEFAULT_COUNT}）。`
 export const HISTORY_EMPTY_TEXT = '还没有可显示的文字聊天记录。'
 export const SYNC_USAGE_TEXT = '用法：/sync [on|off]；不带参数查看当前聊天同步开关状态。'
-export const MIRROR_TURN_LIMIT = 200
-export const MIRROR_TAIL_LIMIT = 50
 
 const WECHAT_USER_PREFIX = '[微信·主人]'
 const WECHAT_MEDIA_HEADER = '【随消息发来的微信媒体】'
@@ -372,6 +386,10 @@ function formatBridgeError(error: unknown): string {
   return String(error)
 }
 
+function isCliAbort(error: unknown): boolean {
+  return isAbortError(error) || (error instanceof OrcaRuntimeError && error.code === 'aborted')
+}
+
 function formatByteLimit(bytes: number): string {
   if (bytes >= 1024 * 1024) return `${Number((bytes / (1024 * 1024)).toFixed(1))} MB`
   if (bytes >= 1024) return `${Number((bytes / 1024).toFixed(1))} KB`
@@ -389,123 +407,180 @@ function basenameOfPath(filePath: string): string {
   return parts.length > 0 ? parts[parts.length - 1] : filePath
 }
 
-function submissionMatches(row: SubmissionRow, operationId: string): boolean {
-  return (
-    row.clientMessageId === operationId ||
-    row.clientOperationId === operationId ||
-    row.queuedMessageId === operationId
-  )
-}
+// --- agent read entries helpers -------------------------------------------
 
-export function findSubmission(page: HistoryPage | undefined, operationId: string): SubmissionRow | undefined {
-  if (!page) return undefined
-  return page.submissions.find((row) => submissionMatches(row, operationId))
-}
-
-export function isQueuedInPage(page: HistoryPage | undefined, operationId: string): boolean {
-  if (!page) return false
-  return page.queuedMessages.some(
-    (row) => row.messageId === operationId || row.clientMessageId === operationId
-  )
-}
-
-export interface TurnMatch {
-  itemId: string
-  turn: TurnBody
-}
-
-export function findTurnItem(page: HistoryPage | undefined, providerItemId: string): TurnMatch | undefined {
-  if (!page) return undefined
-  for (const item of page.items) {
-    const body = item.body
-    if (body && body.kind === 'turn' && body.userItemId === providerItemId) {
-      return { itemId: item.itemId, turn: body as TurnBody }
+/** Stable fingerprint of one `orca agent read` entry, used to align successive tails. */
+export function entryFingerprint(entry: AgentReadEntry): string {
+  let normalized: unknown
+  if (entry.kind === 'message') {
+    normalized = {
+      k: 'm',
+      r: entry.role,
+      t: entry.text,
+      ...(entry.tools && entry.tools.length > 0 ? { tools: entry.tools.map((tool) => [tool.name, tool.state ?? '']) } : {}),
+      ...(entry.shortened ? { s: true } : {})
     }
+  } else if (entry.kind === 'tool') {
+    normalized = { k: 't', n: entry.name, s: entry.state ?? '', ...(entry.shortened ? { sh: true } : {}) }
+  } else if (entry.kind === 'approval' || entry.kind === 'question') {
+    normalized = { k: entry.kind, t: entry.text, p: entry.pending, ...(entry.shortened ? { sh: true } : {}) }
+  } else {
+    normalized = { k: 'e', t: entry.text, ...(entry.shortened ? { sh: true } : {}) }
   }
-  if (
-    page.latestTurn &&
-    page.latestTurn.turn.userItemId === providerItemId
-  ) {
-    return { itemId: page.latestTurn.itemId, turn: page.latestTurn.turn }
-  }
-  return undefined
+  return createHash('sha256').update(JSON.stringify(normalized), 'utf8').digest('hex').slice(0, 24)
+}
+
+export function agentEntryFingerprints(entries: readonly AgentReadEntry[]): string[] {
+  return entries.map((entry) => entryFingerprint(entry))
 }
 
 /**
- * Fallback turn lookup for agents/journals without `submissions`: associate the newest turn item
- * whose `userItemId` points at a user message with the text we just sent (and that is newer than
- * the baseline turn recorded before sending).
+ * Locate where the previously seen entries end in the new tail. Returns the index of the first
+ * new entry, or 'reset' when history was replaced (for example by `/clear`).
  */
-export function findTurnByUserText(
-  page: HistoryPage | undefined,
-  text: string,
-  baseline?: { turnItemId?: string; turnSequence?: number }
-): TurnMatch | undefined {
-  if (!page) return undefined
-  const want = (text ?? '').trim()
-  if (!want) return undefined
-  const userTexts = new Map<string, string>()
-  for (const item of page.items) {
-    const body = item.body
-    if (body && body.kind === 'message' && body.role === 'user') {
-      userTexts.set(item.itemId, extractMessageText(body).trim())
-    }
+export function alignEntryCursor(prev: readonly string[], curr: readonly string[]): number | 'reset' {
+  if (prev.length === 0) return curr.length === 0 ? 0 : 0
+  if (curr.length >= prev.length && prev.every((fp, index) => curr[index] === fp)) {
+    return prev.length
   }
-  let best: { match: TurnMatch; sequence: number } | undefined
-  for (const item of page.items) {
-    const body = item.body
-    if (!body || body.kind !== 'turn') continue
-    if (baseline?.turnItemId && item.itemId === baseline.turnItemId) continue
-    const sequence = typeof item.sequence === 'number' ? item.sequence : undefined
-    if (baseline?.turnSequence !== undefined && sequence !== undefined && sequence <= baseline.turnSequence) {
+  const maxOverlap = Math.min(prev.length, curr.length)
+  for (let overlap = maxOverlap; overlap >= 1; overlap -= 1) {
+    const prevSuffix = prev.slice(prev.length - overlap)
+    let matches = true
+    for (let index = 0; index < overlap; index += 1) {
+      if (curr[index] !== prevSuffix[index]) {
+        matches = false
+        break
+      }
+    }
+    if (matches) return overlap
+  }
+  return 'reset'
+}
+
+export function readActivityFrom(
+  read: AgentReadResult
+): { working: boolean; queued: number; awaitingUser: boolean } {
+  const pendingPrompt = read.entries.some(
+    (entry) => (entry.kind === 'approval' || entry.kind === 'question') && entry.pending
+  )
+  return {
+    working: read.state === 'working',
+    queued: 0,
+    awaitingUser: pendingPrompt || read.state === 'blocked' || read.state === 'waiting'
+  }
+}
+
+export function isReadBusy(read: AgentReadResult): boolean {
+  const activity = readActivityFrom(read)
+  return activity.working || activity.awaitingUser
+}
+
+export interface ExtractedReply {
+  text: string
+  fileTags: string[]
+}
+
+/** Assistant replies between a user entry at `userIndex` and the next user entry. */
+export function repliesAfterUserEntry(
+  entries: readonly AgentReadEntry[],
+  userIndex: number
+): ExtractedReply[] {
+  const replies: ExtractedReply[] = []
+  for (let index = userIndex + 1; index < entries.length; index += 1) {
+    const entry = entries[index]
+    if (entry.kind === 'message' && entry.role === 'user') break
+    if (entry.kind !== 'message' || entry.role !== 'assistant') continue
+    const rawText = entry.text.trim()
+    if (!rawText) continue
+    const parts = extractAssistantText(rawText)
+    if (parts.noReply && parts.fileTags.length === 0) continue
+    const finalText = parts.noReply ? '' : parts.text
+    if (!finalText && parts.fileTags.length === 0) continue
+    replies.push({ text: finalText, fileTags: parts.fileTags })
+  }
+  return replies
+}
+
+/** Find the user message of the WeChat-originated turn and collect its assistant replies. */
+export function findWechatTurnReplies(
+  entries: readonly AgentReadEntry[],
+  sourceText: string
+): ExtractedReply[] | null {
+  const want = sourceText.trim()
+  let exactIndex = -1
+  let prefixedIndex = -1
+  for (let index = 0; index < entries.length; index += 1) {
+    const entry = entries[index]
+    if (entry.kind !== 'message' || entry.role !== 'user') continue
+    const text = entry.text.trim()
+    if (want && text === want) exactIndex = index
+    if (text.startsWith(WECHAT_USER_PREFIX)) prefixedIndex = index
+  }
+  const userIndex = exactIndex >= 0 ? exactIndex : prefixedIndex
+  if (userIndex < 0) return null
+  return repliesAfterUserEntry(entries, userIndex)
+}
+
+export interface AgentTurnSegment {
+  userIndex: number
+  startIndex: number
+  /** Exclusive end index of this turn's entries within the sliced range. */
+  endIndex: number
+  fromWechat: boolean
+  userText: string
+  replies: ExtractedReply[]
+  hasAssistantEntry: boolean
+}
+
+/**
+ * Split entries from `fromIndex` into turns: a user message starts a turn; the entries after it
+ * up to the next user message (or the end) belong to it.
+ */
+export function segmentAgentTurns(entries: readonly AgentReadEntry[], fromIndex: number): AgentTurnSegment[] {
+  const segments: AgentTurnSegment[] = []
+  let current: { userIndex: number; userText: string; fromWechat: boolean; replies: ExtractedReply[]; hasAssistantEntry: boolean } | null = null
+  const close = (endIndex: number): void => {
+    if (!current) return
+    segments.push({
+      userIndex: current.userIndex,
+      startIndex: current.userIndex,
+      endIndex,
+      fromWechat: current.fromWechat,
+      userText: current.userText,
+      replies: current.replies,
+      hasAssistantEntry: current.hasAssistantEntry
+    })
+    current = null
+  }
+  for (let index = fromIndex; index < entries.length; index += 1) {
+    const entry = entries[index]
+    if (entry.kind === 'message' && entry.role === 'user') {
+      close(index)
+      const userText = entry.text.trim()
+      current = {
+        userIndex: index,
+        userText,
+        fromWechat: userText.startsWith(WECHAT_USER_PREFIX),
+        replies: [],
+        hasAssistantEntry: false
+      }
       continue
     }
-    const userId = typeof body.userItemId === 'string' ? body.userItemId : ''
-    if (!userId) continue
-    const sentText = userTexts.get(userId)
-    if (sentText === undefined) continue
-    if (sentText !== want && !sentText.startsWith(WECHAT_USER_PREFIX)) continue
-    if (!best || (sequence ?? 0) > best.sequence) {
-      best = { match: { itemId: item.itemId, turn: body as TurnBody }, sequence: sequence ?? 0 }
+    if (!current) continue
+    if (entry.kind === 'message' && entry.role === 'assistant') {
+      current.hasAssistantEntry = true
+      const rawText = entry.text.trim()
+      if (!rawText) continue
+      const parts = extractAssistantText(rawText)
+      if (parts.noReply && parts.fileTags.length === 0) continue
+      const finalText = parts.noReply ? '' : parts.text
+      if (!finalText && parts.fileTags.length === 0) continue
+      current.replies.push({ text: finalText, fileTags: parts.fileTags })
     }
   }
-  return best?.match
-}
-
-export function findLatestTurnBaseline(page: HistoryPage | undefined): {
-  turnItemId?: string
-  turnSequence?: number
-} {
-  if (!page) return {}
-  let best: { turnItemId: string; turnSequence?: number; sequence: number } | undefined
-  for (const item of page.items) {
-    if (item.body?.kind !== 'turn') continue
-    const sequence = typeof item.sequence === 'number' ? item.sequence : 0
-    if (!best || sequence >= best.sequence) {
-      best = { turnItemId: item.itemId, ...(typeof item.sequence === 'number' ? { turnSequence: item.sequence } : {}), sequence }
-    }
-  }
-  if (best) return { turnItemId: best.turnItemId, ...(best.turnSequence !== undefined ? { turnSequence: best.turnSequence } : {}) }
-  if (page.latestTurn) return { turnItemId: page.latestTurn.itemId }
-  return {}
-}
-
-function rejectionMessage(row: SubmissionRow): string {
-  const rejection = row.rejection
-  if (rejection && typeof rejection.message === 'string' && rejection.message) return rejection.message
-  if (typeof row.reason === 'string' && row.reason) return row.reason
-  if (rejection && typeof rejection.code === 'string' && rejection.code) return rejection.code
-  return 'Orca 未接受本轮提交'
-}
-
-function extractMessageText(body: Record<string, unknown>): string {
-  const blocks = Array.isArray(body.blocks) ? body.blocks : []
-  const texts: string[] = []
-  for (const block of blocks) {
-    const record = asRecord(block)
-    if (record.type === 'text' && typeof record.text === 'string' && record.text) texts.push(record.text)
-  }
-  return texts.join('\n').trim()
+  close(entries.length)
+  return segments
 }
 
 function actionError(error: unknown): BridgeActionResult {
@@ -536,12 +611,12 @@ export interface BridgeCoordinatorOptions {
   compactPollIntervalMs?: number
   compactWaitTimeoutMs?: number
   menuTtlMs?: number
-  maxHistoryPages?: number
-  sendReplayDelayMs?: number
   mediaMaxFiles?: number
   mediaMaxFileBytes?: number
   mediaMaxTotalBytes?: number
   attachmentMaxBytes?: number
+  /** Extra allowlisted attachment directories (absolute); the outbox directory is always allowed. */
+  allowedAttachmentDirs?: string[]
   /** Mirror watcher: idle poll interval, working poll interval and failure backoff. */
   mirrorIdleIntervalMs?: number
   mirrorWorkingIntervalMs?: number
@@ -584,22 +659,12 @@ interface ActiveTurn {
   botName: string
   homeChatId: string
   nativeSid: string
-  phase: 'sending' | 'waiting'
   cancelRequested: boolean
-  sendSettled: Promise<boolean>
   abort: AbortController
-  cancelPromise?: Promise<StopOutcome>
-  turnItemId?: string
-  turnId?: string
-  /** Text sent to the Home Chat (used to associate turns when submissions are absent). */
+  /** Request id returned by `orca agent send` (receipt.requestId). */
+  requestId?: string
+  /** Text sent to the Home Chat (used to locate this turn's reply in `orca agent read`). */
   sourceText?: string
-  baselineTurnItemId?: string
-  baselineTurnSequence?: number
-}
-
-interface StopOutcome {
-  kind: 'cancelled' | 'withdrawn' | 'already_done' | 'not_running' | 'not_found' | 'failed'
-  message: string
 }
 
 interface ResolvedHome {
@@ -621,9 +686,8 @@ type TurnOutcome =
   | { kind: 'stopped' }
   | {
       kind: 'done'
-      turnItemId: string
-      turn: TurnBody
-      replies: Array<{ itemId: string; text: string; fileTags: string[] }>
+      outcome: 'success' | 'failure' | 'cancellation'
+      replies: ExtractedReply[]
     }
   | { kind: 'rejected'; message: string }
   | { kind: 'timeout' }
@@ -672,12 +736,11 @@ export class BridgeCoordinator {
   private readonly compactPollIntervalMs: number
   private readonly compactWaitTimeoutMs: number
   private readonly menuTtlMs: number
-  private readonly maxHistoryPages: number
-  private readonly sendReplayDelayMs: number
   private readonly mediaMaxFiles: number
   private readonly mediaMaxFileBytes: number
   private readonly mediaMaxTotalBytes: number
   private readonly attachmentMaxBytes: number
+  private readonly allowedAttachmentDirs: string[]
   private readonly mirrorIdleIntervalMs: number
   private readonly mirrorWorkingIntervalMs: number
   private readonly mirrorBaseBackoffMs: number
@@ -715,7 +778,8 @@ export class BridgeCoordinator {
   private selectedBotAgent = ''
   private homeChatView?: BridgeHomeChatView
   private modelView?: BridgeModelView
-  private currentOptions?: SessionOptions
+  private agentModels?: ModelOption[]
+  private botDefaultChoice?: { botId: string; modelId?: string; effort?: string }
   private activity?: BridgeActivityView
   private lastActivityKey = ''
   private busyAction: BridgeBusyAction = null
@@ -761,12 +825,11 @@ export class BridgeCoordinator {
     this.compactPollIntervalMs = options.compactPollIntervalMs ?? 2_000
     this.compactWaitTimeoutMs = options.compactWaitTimeoutMs ?? 195_000
     this.menuTtlMs = options.menuTtlMs ?? 600_000
-    this.maxHistoryPages = options.maxHistoryPages ?? 8
-    this.sendReplayDelayMs = options.sendReplayDelayMs ?? 500
     this.mediaMaxFiles = options.mediaMaxFiles ?? DEFAULT_MAX_INBOUND_MEDIA_FILES
     this.mediaMaxFileBytes = options.mediaMaxFileBytes ?? MAX_DOWNLOAD_BYTES
     this.mediaMaxTotalBytes = options.mediaMaxTotalBytes ?? DEFAULT_MAX_INBOUND_MEDIA_TOTAL_BYTES
     this.attachmentMaxBytes = options.attachmentMaxBytes ?? MAX_UPLOAD_BYTES
+    this.allowedAttachmentDirs = [...(options.allowedAttachmentDirs ?? [])]
     this.mirrorIdleIntervalMs = options.mirrorIdleIntervalMs ?? 2_500
     this.mirrorWorkingIntervalMs = options.mirrorWorkingIntervalMs ?? 1_000
     this.mirrorBaseBackoffMs = options.mirrorBaseBackoffMs ?? 2_000
@@ -1172,6 +1235,7 @@ export class BridgeCoordinator {
       this.avatarAssetsByBot.clear()
       this.homeChatView = undefined
       this.modelView = undefined
+      this.agentModels = undefined
       this.selectedBotAgent = ''
       return
     }
@@ -1201,7 +1265,7 @@ export class BridgeCoordinator {
         preloadedChats: allByBot.get(bot.id)
       })
       this.homeChatView = resolved.view
-      if (resolved.nativeSid) await this.refreshModelInfo(resolved.nativeSid, resolved.chat.id)
+      await this.refreshModelInfo(bot)
     } catch (error) {
       const kind = error instanceof BridgeUserError ? error.kind : 'failed'
       const bound = this.boundTargetChat()
@@ -1230,36 +1294,51 @@ export class BridgeCoordinator {
     }
   }
 
-  private async refreshModelInfo(nativeSid: string, chatId?: string): Promise<void> {
-    const owner = { nativeSid }
+  private async refreshModelInfo(bot: LocalBot): Promise<void> {
+    if (!bot.agent) {
+      this.agentModels = undefined
+      this.modelView = undefined
+      return
+    }
     try {
-      const options = await this.withSessionRetry(owner, chatId ?? nativeSid, () =>
-        this.runtime.getOptions(owner.nativeSid)
-      )
-      this.applyOptionsSnapshot(options, false)
+      const catalog = await this.runtime.getAgentModels(bot.agent)
+      this.agentModels = catalog.models
+      if (this.botDefaultChoice?.botId === bot.id) {
+        this.applyModelViewFromChoice(bot.id, false)
+      } else {
+        this.botDefaultChoice = undefined
+        this.modelView = undefined
+      }
     } catch (error) {
-      this.log('warn', `options read failed: ${formatRuntimeError(error)}`)
-      this.currentOptions = undefined
+      this.log('warn', `agent models read failed: ${formatRuntimeError(error)}`)
+      this.agentModels = undefined
       this.modelView = undefined
     }
   }
 
-  private applyOptionsSnapshot(options: SessionOptions, emit: boolean = true): void {
-    this.currentOptions = options
-    const currentModel = typeof options.current.model === 'string' ? options.current.model : ''
-    const currentEffort = typeof options.current.effort === 'string' ? options.current.effort : undefined
-    const currentRow = options.models.find((model) => model.id === currentModel)
-    const next: BridgeModelView = {
-      id: currentModel,
-      label: currentRow?.label ?? (currentModel || '未知'),
-      ...(currentEffort ? { effort: currentEffort } : {}),
-      models: options.models.map((model) => ({
+  private modelViewFrom(models: ModelOption[], modelId?: string, effort?: string): BridgeModelView | undefined {
+    if (!modelId) return undefined
+    const row = models.find((model) => model.id === modelId)
+    return {
+      id: modelId,
+      label: row?.label ?? modelId,
+      ...(effort ? { effort } : {}),
+      models: models.map((model) => ({
         id: model.id,
         label: model.label,
-        efforts: model.efforts.map((effort) => effort.value),
+        efforts: model.efforts.map((item) => item.value),
         ...(model.defaultEffort ? { defaultEffort: model.defaultEffort } : {})
       }))
     }
+  }
+
+  private applyModelViewFromChoice(botId: string, emit: boolean = true): void {
+    if (this.botDefaultChoice?.botId !== botId || !this.agentModels) return
+    const next = this.modelViewFrom(
+      this.agentModels,
+      this.botDefaultChoice.modelId,
+      this.botDefaultChoice.effort
+    )
     const changed = JSON.stringify(next) !== JSON.stringify(this.modelView)
     this.modelView = next
     if (emit && changed) this.emitSnapshot()
@@ -1446,57 +1525,8 @@ export class BridgeCoordinator {
     }
   }
 
-  /** Record a freshly resolved native session id in the state/active turn without blocking. */
-  private applyNativeSessionId(chatId: string, nativeSid: string): void {
-    let changed = false
-    if (this.state.homeChat && this.state.homeChat.chatId === chatId && this.state.homeChat.nativeSid !== nativeSid) {
-      this.state.homeChat.nativeSid = nativeSid
-      this.state.homeChat.resolvedAt = this.now()
-      changed = true
-    }
-    if (this.pendingTurn && this.pendingTurn.homeChatId === chatId && this.pendingTurn.nativeSid !== nativeSid) {
-      this.pendingTurn.nativeSid = nativeSid
-      if (this.state.pendingTurn && this.state.pendingTurn.operationId === this.pendingTurn.operationId) {
-        this.state.pendingTurn.nativeSid = nativeSid
-      }
-      changed = true
-    }
-    if (this.activeTurn && this.activeTurn.homeChatId === chatId && this.activeTurn.nativeSid !== nativeSid) {
-      this.activeTurn.nativeSid = nativeSid
-      changed = true
-    }
-    if (changed) void this.saveStateSafe()
-  }
-
-  /**
-   * Run an `agentSession.*` operation and, if the session disappeared (for example after the
-   * owner switched the Bot's agent or model in Orca), re-resolve the native session via
-   * `agent.show` and retry exactly once. The mutable owner's `nativeSid` is updated in place.
-   */
-  private async withSessionRetry<T>(
-    owner: { nativeSid: string },
-    chatId: string,
-    run: () => Promise<T>
-  ): Promise<T> {
-    try {
-      return await run()
-    } catch (error) {
-      if (!isSessionNotFoundError(error)) throw error
-      const resolved = await this.runtime.resolveNativeSessionId(chatId)
-      const next = resolved.nativeSid || chatId
-      owner.nativeSid = next
-      this.applyNativeSessionId(chatId, next)
-      this.log('info', `session ${shortId(chatId)} re-resolved after session-not-found`)
-      return await run()
-    }
-  }
-
-  private updateActivity(page: HistoryPage): void {
-    const activity: BridgeActivityView = {
-      working: page.working === true,
-      queued: page.queuedMessages.length,
-      awaitingUser: page.actionablePromptIds.length > 0
-    }
+  private updateActivityFromRead(read: AgentReadResult): void {
+    const activity = readActivityFrom(read)
     const key = JSON.stringify(activity)
     if (key === this.lastActivityKey) return
     this.lastActivityKey = key
@@ -2297,7 +2327,7 @@ export class BridgeCoordinator {
       nativeSid: resolved.nativeSid ?? resolved.chat.id
     }
     await this.saveStateSafe()
-    await this.refreshModelInfo(resolved.nativeSid ?? resolved.chat.id, resolved.chat.id)
+    await this.refreshModelInfo(bot)
     const displayTitle = chatDisplayTitle(resolved.chat)
     this.log('info', `selected chat ${bot.name} / ${displayTitle} (${shortId(resolved.chat.id)})`)
     this.emitSnapshot()
@@ -2348,7 +2378,7 @@ export class BridgeCoordinator {
       nativeSid: resolved.nativeSid ?? resolved.chat.id
     }
     await this.saveStateSafe()
-    await this.refreshModelInfo(resolved.nativeSid ?? resolved.chat.id, resolved.chat.id)
+    await this.refreshModelInfo(bot)
     this.log('info', `selected bot ${bot.name} (home chat ${shortId(resolved.chat.id)})`)
     this.emitSnapshot()
     return {
@@ -2358,226 +2388,209 @@ export class BridgeCoordinator {
     }
   }
 
-  private resolveModelToken(options: SessionOptions, token: string) {
+  private resolveModelToken(models: ModelOption[], token: string): ModelOption | undefined {
     const raw = token.trim()
     if (!raw) return undefined
     if (/^\d+$/.test(raw)) {
       const menu = this.lastModelMenu
       if (!menu || this.now() - menu.shownAt > this.menuTtlMs) return undefined
       const id = menu.ids[Number(raw) - 1]
-      return id ? options.models.find((model) => model.id === id) : undefined
+      return id ? models.find((model) => model.id === id) : undefined
     }
-    const exactId = options.models.find((model) => model.id === raw)
+    const exactId = models.find((model) => model.id === raw)
     if (exactId) return exactId
     const lower = raw.toLowerCase()
-    const byLabel = options.models.find((model) => model.label.toLowerCase() === lower)
+    const byLabel = models.find((model) => model.label.toLowerCase() === lower)
     if (byLabel) return byLabel
-    const prefix = options.models.filter((model) => model.id.toLowerCase().startsWith(lower))
+    const prefix = models.filter((model) => model.id.toLowerCase().startsWith(lower))
     if (prefix.length === 1) return prefix[0]
+    const labelPrefix = models.filter((model) => model.label.toLowerCase().startsWith(lower))
+    if (labelPrefix.length === 1) return labelPrefix[0]
     return undefined
+  }
+
+  private async loadSelectedBot(): Promise<LocalBot> {
+    const selected = this.state.selectedBot
+    if (!selected) throw new BridgeUserError('no_bot', '还没有选择 Bot。请先发送 /bot 选择本机已有 Bot。')
+    const bots = await this.loadLocalBotsOrThrow()
+    const bot = bots.find((candidate) => candidate.id === selected.id)
+    if (!bot) throw new BridgeUserError('bot_missing', '所选 Bot 不在本机或已被移除，请发送 /bot 重新选择（不会自动切换）。')
+    this.selectedBotAgent = bot.agent
+    return bot
+  }
+
+  private async loadAgentModels(bot: LocalBot): Promise<ModelOption[]> {
+    if (!bot.agent) throw new BridgeUserError('no_agent', '当前 Bot 未配置 Agent，无法读取模型列表。')
+    const catalog = await this.runtime.getAgentModels(bot.agent)
+    this.agentModels = catalog.models
+    return catalog.models
+  }
+
+  private modelDefaultNote(): string {
+    return '只修改 Bot 默认值：对后续新聊天及使用默认设置的聊天下一轮生效，不会改动单独设置过模型/推理强度的聊天。'
   }
 
   private async handleModelCommand(args: string): Promise<void> {
     const trimmed = args.trim()
-    if (!trimmed) {
-      const ctx = await this.loadSelectedSessionContext()
-      const options = await this.withSessionRetry(ctx, ctx.chat.id, () => this.runtime.getOptions(ctx.nativeSid))
-      this.applyOptionsSnapshot(options)
-      const models = options.models
+    try {
+      const bot = await this.loadSelectedBot()
+      const models = await this.loadAgentModels(bot)
       if (models.length === 0) {
-        await this.sendReply('当前会话没有可切换的模型列表。')
+        await this.sendReply('当前 Bot 的 Agent 没有可切换的模型列表。')
         return
       }
-      this.lastModelMenu = { shownAt: this.now(), ids: models.map((model) => model.id) }
-      const currentId = options.current.model
-      const currentRow = models.find((model) => model.id === currentId)
-      const currentLabel = currentRow?.label ?? (currentId || '未知')
-      const lines = [
-        `当前模型：${currentLabel}（${currentId ?? '未知'}）${options.current.effort ? ` · effort ${options.current.effort}` : ''}`,
-        '可用模型：'
-      ]
-      models.forEach((model, index) => {
-        const efforts = model.efforts.map((effort) => effort.value).join(', ')
-        lines.push(
-          `${index + 1}. ${model.label}（${model.id}）${model.id === currentId ? ' · 当前' : ''}${efforts ? ` · effort: ${efforts}` : ''}`
-        )
-      })
-      lines.push('发送 /model <序号|id> [effort] 切换；/effort <级别> 调整推理强度。')
-      await this.sendReply(lines.join('\n'))
-      return
-    }
-    const { token, effort } = parseModelArgs(trimmed)
-    try {
-      const ctx = await this.loadSelectedSessionContext()
-      const result = await this.withSessionRetry(ctx, ctx.chat.id, async (): Promise<BridgeActionResult> => {
-        const options = await this.runtime.getOptions(ctx.nativeSid)
-        this.applyOptionsSnapshot(options)
-        const model = this.resolveModelToken(options, token)
-        if (!model) {
-          return { ok: false, kind: 'missing', message: `未找到模型「${token}」。发送 /model 查看模型列表。` }
-        }
-        return await this.applyModelChange(ctx, options, model, effort)
-      })
-      await this.sendReply(result.message)
-    } catch (error) {
-      await this.sendReply(
-        isSessionNotFoundError(error)
-          ? '无法读取当前聊天会话，请在 Orca 中打开该聊天后重试。'
-          : actionError(error).message
-      )
-    }
-  }
-
-  private async applyModelChange(
-    ctx: SessionContext,
-    options: SessionOptions,
-    model: SessionOptions['models'][number],
-    requestedEffort?: string
-  ): Promise<BridgeActionResult> {
-    if (this.isBusyForControl()) {
-      return { ok: false, kind: 'busy', message: '还有微信消息正在处理，请等回复或发送 /stop 后再切换模型。' }
-    }
-    const validEfforts = model.efforts.map((effort) => effort.value)
-    if (requestedEffort !== undefined) {
-      if (!validEfforts.includes(requestedEffort)) {
-        return {
-          ok: false,
-          kind: 'unsupported',
-          message: `模型 ${model.label} 不支持 effort「${requestedEffort}」${validEfforts.length > 0 ? `。可选：${validEfforts.join(', ')}` : '。'}`
-        }
-      }
-    }
-    try {
-      const page = await this.withSessionRetry(ctx, ctx.chat.id, () =>
-        this.runtime.getHistory(ctx.nativeSid, { direction: 'tail', limit: 1 })
-      )
-      this.updateActivity(page)
-      if (page.working || page.actionablePromptIds.length > 0 || page.queuedMessages.length > 0) {
-        return { ok: false, kind: 'busy', message: '当前聊天正在执行或排队中，请等结束后再切换模型。' }
-      }
-    } catch (error) {
-      if (isSessionNotFoundError(error)) throw error
-      return { ok: false, kind: 'failed', message: `无法读取当前聊天状态：${formatRuntimeError(error)}` }
-    }
-    const previousEffort = typeof options.current.effort === 'string' ? options.current.effort : undefined
-    let desiredEffort: string | undefined
-    if (requestedEffort !== undefined) desiredEffort = requestedEffort
-    else if (previousEffort && validEfforts.includes(previousEffort)) desiredEffort = previousEffort
-    else if (model.defaultEffort && validEfforts.includes(model.defaultEffort)) desiredEffort = model.defaultEffort
-    this.busyAction = 'setModel'
-    this.emitSnapshot()
-    try {
-      await this.setOptionWithFenceRetry(ctx.nativeSid, 'model', model.id)
-      if (desiredEffort && desiredEffort !== previousEffort) {
-        await this.setOptionWithFenceRetry(ctx.nativeSid, 'effort', desiredEffort)
-      }
-      const after = await this.runtime.getOptions(ctx.nativeSid)
-      this.applyOptionsSnapshot(after)
-      const effortNow = typeof after.current.effort === 'string' ? after.current.effort : desiredEffort
-      if (after.current.model !== model.id) {
-        return {
-          ok: false,
-          kind: 'refused',
-          message: `已发送切换请求，但 Orca 当前模型仍为 ${after.current.model ?? '未知'}，请稍后发 /status 确认。`
-        }
-      }
-      return {
-        ok: true,
-        kind: 'set-model-ok',
-        message: `已切换模型为 ${model.label}（${model.id}）${effortNow ? ` · effort ${effortNow}` : ''}`
-      }
-    } catch (error) {
-      if (isSessionNotFoundError(error)) throw error
-      return { ok: false, kind: 'refused', message: `切换模型失败：${formatRuntimeError(error)}` }
-    } finally {
-      this.busyAction = null
-      this.emitSnapshot()
-    }
-  }
-
-  private async setOptionWithFenceRetry(sessionId: string, key: string, value: string): Promise<void> {
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      const page = await this.runtime.getHistory(sessionId, { direction: 'tail', limit: 1 })
-      if (!Number.isInteger(page.fence) || page.fence <= 0) {
-        throw new BridgeUserError('fence', '无法确认 Orca 会话的运行版本（fence），请在 Orca 打开该会话后重试。')
-      }
-      try {
-        await this.runtime.setOption({
-          sessionId,
-          fence: page.fence,
-          key,
-          value,
-          operationId: createOperationId()
+      if (!trimmed) {
+        this.lastModelMenu = { shownAt: this.now(), ids: models.map((model) => model.id) }
+        const lines = [`Bot「${bot.name}」可用模型（设置的是 Bot 默认值）：`]
+        models.forEach((model, index) => {
+          const efforts = model.efforts.map((item) => item.value).join(', ')
+          const tags: string[] = []
+          if (model.isDefault) tags.push('Agent 默认')
+          if (this.botDefaultChoice?.botId === bot.id && this.botDefaultChoice.modelId === model.id) {
+            tags.push('本插件最近设置')
+          }
+          lines.push(
+            `${index + 1}. ${model.label}（${model.id}）${tags.length > 0 ? ` · ${tags.join(' · ')}` : ''}${efforts ? ` · effort: ${efforts}` : ''}`
+          )
         })
-        return
-      } catch (error) {
-        if (isFenceStaleError(error) && attempt === 0) continue
-        throw error
-      }
-    }
-  }
-
-  private async handleEffortCommand(args: string): Promise<void> {
-    const level = args.trim().split(/\s+/)[0] ?? ''
-    try {
-      const ctx = await this.loadSelectedSessionContext()
-      const options = await this.withSessionRetry(ctx, ctx.chat.id, () => this.runtime.getOptions(ctx.nativeSid))
-      this.applyOptionsSnapshot(options)
-      const currentModelId = options.current.model
-      const model = options.models.find((candidate) => candidate.id === currentModelId)
-      if (!model) {
-        await this.sendReply('无法确定当前模型，不能调整推理强度。')
-        return
-      }
-      const valid = model.efforts.map((effort) => effort.value)
-      if (!level) {
-        await this.sendReply(
-          `用法：/effort <级别>。当前模型 ${model.label} 支持：${valid.length > 0 ? valid.join(', ') : '无 effort 选项'}。`
-        )
-        return
-      }
-      if (!valid.includes(level)) {
-        await this.sendReply(
-          `当前模型 ${model.label} 不支持 effort「${level}」${valid.length > 0 ? `。可选：${valid.join(', ')}` : '。'}`
-        )
+        lines.push(`发送 /model <序号|id> [effort] 设置 Bot 默认模型；${this.modelDefaultNote()}`)
+        lines.push('发送 /effort <级别> 设置 Bot 默认推理强度。')
+        await this.sendReply(lines.join('\n'))
         return
       }
       if (this.isBusyForControl()) {
-        await this.sendReply('还有微信消息正在处理，请等回复或发送 /stop 后再调整。')
+        await this.sendReply('还有微信消息正在处理或排队，请等回复或发送 /stop 清空待发队列后再设置 Bot 默认模型。')
         return
       }
-      const page = await this.withSessionRetry(ctx, ctx.chat.id, () =>
-        this.runtime.getHistory(ctx.nativeSid, { direction: 'tail', limit: 1 })
-      )
-      this.updateActivity(page)
-      if (page.working || page.actionablePromptIds.length > 0 || page.queuedMessages.length > 0) {
-        await this.sendReply('当前聊天正在执行或排队中，请等结束后再调整。')
+      const { token, effort } = parseModelArgs(trimmed)
+      const model = this.resolveModelToken(models, token)
+      if (!model) {
+        await this.sendReply(`未找到模型「${token}」。发送 /model 查看模型列表。`)
+        return
+      }
+      const validEfforts = model.efforts.map((item) => item.value)
+      if (effort !== undefined && !validEfforts.includes(effort)) {
+        await this.sendReply(
+          `模型 ${model.label} 不支持 effort「${effort}」${validEfforts.length > 0 ? `。可选：${validEfforts.join(', ')}` : '。'}`
+        )
         return
       }
       this.busyAction = 'setModel'
       this.emitSnapshot()
       try {
-        await this.withSessionRetry(ctx, ctx.chat.id, () =>
-          this.setOptionWithFenceRetry(ctx.nativeSid, 'effort', level)
+        const result = await this.runtime.setBotDefaults({
+          bot: bot.name,
+          model: model.id,
+          ...(effort !== undefined ? { effort } : {})
+        })
+        const launch = asRecord(result.bot.launch)
+        const appliedModel = typeof launch.model === 'string' && launch.model ? launch.model : model.id
+        const launchOptions = asRecord(launch.options)
+        const returnedEffort =
+          typeof launchOptions.effort === 'string' && launchOptions.effort ? launchOptions.effort : undefined
+        const appliedEffort =
+          effort !== undefined
+            ? effort
+            : returnedEffort && validEfforts.includes(returnedEffort)
+              ? returnedEffort
+              : undefined
+        this.botDefaultChoice = {
+          botId: bot.id,
+          modelId: appliedModel,
+          ...(appliedEffort ? { effort: appliedEffort } : {})
+        }
+        this.applyModelViewFromChoice(bot.id, false)
+        this.emitSnapshot()
+        if (appliedModel !== model.id) {
+          await this.sendReply(
+            `已提交设置，但 Orca 返回的 Bot 默认模型为 ${appliedModel}（请求 ${model.id}），请稍后发 /status 或 /model 确认。`
+          )
+          return
+        }
+        await this.sendReply(
+          `已设置 Bot「${bot.name}」的默认模型为 ${model.label}（${appliedModel}）${appliedEffort ? ` · 默认 effort ${appliedEffort}` : ''}。${this.modelDefaultNote()}`
         )
-        const after = await this.withSessionRetry(ctx, ctx.chat.id, () =>
-          this.runtime.getOptions(ctx.nativeSid)
-        )
-        this.applyOptionsSnapshot(after)
-        await this.sendReply(`已切换推理强度为 ${level}（模型 ${model.label}）。`)
       } catch (error) {
-        if (isSessionNotFoundError(error)) throw error
-        await this.sendReply(`调整推理强度失败：${formatRuntimeError(error)}`)
+        await this.sendReply(`设置 Bot 默认模型失败：${formatRuntimeError(error)}`)
       } finally {
         this.busyAction = null
         this.emitSnapshot()
       }
     } catch (error) {
-      await this.sendReply(
-        isSessionNotFoundError(error)
-          ? '无法读取当前聊天会话，请在 Orca 中打开该聊天后重试。'
-          : actionError(error).message
-      )
+      if (error instanceof BridgeUserError) await this.sendReply(error.message)
+      else await this.sendReply(`设置 Bot 默认模型失败：${formatRuntimeError(error)}`)
+    }
+  }
+
+  private async handleEffortCommand(args: string): Promise<void> {
+    const parts = args.trim().split(/\s+/).filter((part) => part.length > 0)
+    const level = parts[0] ?? ''
+    try {
+      const bot = await this.loadSelectedBot()
+      const models = await this.loadAgentModels(bot)
+      const preferred =
+        this.botDefaultChoice?.botId === bot.id
+          ? models.find((model) => model.id === this.botDefaultChoice?.modelId)
+          : undefined
+      const model = preferred ?? models.find((candidate) => candidate.isDefault) ?? models[0]
+      if (!model) {
+        await this.sendReply('当前 Bot 的 Agent 没有可用模型，无法设置默认推理强度。')
+        return
+      }
+      const valid = model.efforts.map((item) => item.value)
+      if (!level) {
+        await this.sendReply(
+          `用法：/effort <级别>。当前参考模型 ${model.label} 支持：${valid.length > 0 ? valid.join(', ') : '无 effort 选项'}。设置的是 Bot 默认推理强度；${this.modelDefaultNote()}`
+        )
+        return
+      }
+      if (parts.length > 1) {
+        await this.sendReply('用法：/effort <级别>（只能给一个级别）。')
+        return
+      }
+      if (!valid.includes(level)) {
+        await this.sendReply(
+          `模型 ${model.label} 不支持 effort「${level}」${valid.length > 0 ? `。可选：${valid.join(', ')}` : '。'}`
+        )
+        return
+      }
+      if (this.isBusyForControl()) {
+        await this.sendReply('还有微信消息正在处理或排队，请等回复或发送 /stop 清空待发队列后再调整 Bot 默认推理强度。')
+        return
+      }
+      this.busyAction = 'setModel'
+      this.emitSnapshot()
+      try {
+        const result = await this.runtime.setBotDefaults({ bot: bot.name, effort: level })
+        const launch = asRecord(result.bot.launch)
+        const launchOptions = asRecord(launch.options)
+        const appliedEffort =
+          typeof launchOptions.effort === 'string' && launchOptions.effort ? launchOptions.effort : level
+        const appliedModel =
+          typeof launch.model === 'string' && launch.model
+            ? launch.model
+            : this.botDefaultChoice?.botId === bot.id
+              ? this.botDefaultChoice.modelId
+              : model.id
+        this.botDefaultChoice = {
+          botId: bot.id,
+          ...(appliedModel ? { modelId: appliedModel } : {}),
+          effort: appliedEffort
+        }
+        this.applyModelViewFromChoice(bot.id, false)
+        this.emitSnapshot()
+        await this.sendReply(
+          `已设置 Bot「${bot.name}」的默认推理强度为 ${appliedEffort}${appliedModel ? `（模型 ${appliedModel}）` : ''}。${this.modelDefaultNote()}`
+        )
+      } catch (error) {
+        await this.sendReply(`设置 Bot 默认推理强度失败：${formatRuntimeError(error)}`)
+      } finally {
+        this.busyAction = null
+        this.emitSnapshot()
+      }
+    } catch (error) {
+      if (error instanceof BridgeUserError) await this.sendReply(error.message)
+      else await this.sendReply(`设置 Bot 默认推理强度失败：${formatRuntimeError(error)}`)
     }
   }
 
@@ -2636,39 +2649,18 @@ export class BridgeCoordinator {
         lines.push(`- 当前聊天：${selected.name} / ${display}（${shortId(this.state.homeChat.chatId)}）`)
       }
     }
-    if (freshCtx && this.runtimeOk) {
-      try {
-        const options = await this.withSessionRetry(freshCtx, freshCtx.chat.id, () =>
-          this.runtime.getOptions(freshCtx!.nativeSid)
-        )
-        this.applyOptionsSnapshot(options)
-      } catch {
-        // keep cached model info
-      }
-    }
     if (this.modelView) {
       lines.push(
-        `- 模型：${this.modelView.label}（${this.modelView.id}）${this.modelView.effort ? ` · effort ${this.modelView.effort}` : ''}`
+        `- Bot 默认模型（本插件最近设置）：${this.modelView.label}（${this.modelView.id}）${this.modelView.effort ? ` · effort ${this.modelView.effort}` : ''}（只改 Bot 默认，对后续聊天及使用默认设置的聊天生效）`
       )
     }
-    if (freshCtx && this.runtimeOk) {
+    const statusChatId = freshCtx?.chat.id ?? this.state.homeChat?.chatId
+    if (statusChatId && this.runtimeOk) {
       try {
-        const page = await this.withSessionRetry(freshCtx, freshCtx.chat.id, () =>
-          this.runtime.getHistory(freshCtx!.nativeSid, { direction: 'tail', limit: 1 })
-        )
-        this.updateActivity(page)
+        const read = await this.runtime.readAgent(statusChatId, { limit: 30 })
+        this.updateActivityFromRead(read)
       } catch {
         // keep cached activity
-      }
-    } else {
-      const nativeSid = this.state.homeChat?.nativeSid
-      if (nativeSid && this.runtimeOk) {
-        try {
-          const page = await this.runtime.getHistory(nativeSid, { direction: 'tail', limit: 1 })
-          this.updateActivity(page)
-        } catch {
-          // keep cached activity
-        }
       }
     }
     if (this.activity) {
@@ -2676,7 +2668,6 @@ export class BridgeCoordinator {
       if (this.activity.awaitingUser) parts.push('等待电脑确认')
       else if (this.activity.working) parts.push('执行中')
       else parts.push('空闲')
-      if (this.activity.queued > 0) parts.push(`Orca 队列 ${this.activity.queued}`)
       lines.push(`- 活动：${parts.join(' · ')}`)
     }
     const pendingWeChat = this.queue.length + (this.activeTurn ? 1 : 0)
@@ -2684,13 +2675,8 @@ export class BridgeCoordinator {
     await this.sendReply(lines.join('\n'))
   }
 
-  private async handleClearCommand(args: string): Promise<void> {
-    if (args.trim()) {
-      await this.sendReply('请直接发送 /clear（不带参数）。')
-      return
-    }
-    const result = await this.clearContext()
-    await this.sendReply(result.message)
+  private async handleClearCommand(_args: string): Promise<void> {
+    await this.sendReply(CLEAR_UNSUPPORTED_TEXT)
   }
 
   private async handleCompactCommand(args: string): Promise<void> {
@@ -2735,66 +2721,24 @@ export class BridgeCoordinator {
   }
 
   /**
-   * Read the Home Chat journal from the tail, paging backwards until `want` text messages are
-   * collected. Only `message` items with role user/assistant text blocks are kept; shortened
-   * items are refetched with `agentSession.item`. Returns entries in chronological order.
+   * Read the tail of the chat via `orca agent read` and keep text messages with role
+   * user/assistant. The CLI caps a single read at 100 entries, which covers the 30-message
+   * `/history` maximum in practice. Returns entries in chronological order.
    */
-  private async collectHistoryEntries(sessionId: string, want: number): Promise<HistoryEntry[]> {
-    const seen = new Set<string>()
-    const rows: Array<{ entry: HistoryEntry; sequence?: number; pageIndex: number; indexInPage: number }> = []
-    const maxPages = Math.max(1, this.maxHistoryPages)
-    let page = await this.runtime.getHistory(sessionId, { direction: 'tail', limit: 60 })
-    for (let pageIndex = 0; pageIndex < maxPages; pageIndex += 1) {
-      for (let indexInPage = 0; indexInPage < page.items.length; indexInPage += 1) {
-        const item = page.items[indexInPage]
-        if (seen.has(item.itemId)) continue
-        seen.add(item.itemId)
-        let body = item.body ?? {}
-        if (body.kind !== 'message' || (body.role !== 'user' && body.role !== 'assistant')) continue
-        if (item.shortened) {
-          try {
-            const full = await this.runtime.getItem(sessionId, item.itemId)
-            if (
-              full?.body &&
-              full.body.kind === 'message' &&
-              (full.body.role === 'user' || full.body.role === 'assistant')
-            ) {
-              body = full.body
-            }
-          } catch (error) {
-            if (isSessionNotFoundError(error)) throw error
-            this.log('warn', `shortened history item fetch failed: ${formatRuntimeError(error)}`)
-          }
-        }
-        const role: 'user' | 'assistant' = body.role === 'user' ? 'user' : 'assistant'
-        const rawText = extractMessageText(body)
-        const text = role === 'user' ? cleanUserHistoryText(rawText) : rawText.trim()
-        if (!text) continue
-        rows.push({
-          entry: { role, text },
-          sequence: typeof item.sequence === 'number' ? item.sequence : undefined,
-          pageIndex,
-          indexInPage
-        })
-      }
-      if (rows.length >= want) break
-      if (!page.hasOlder) break
-      const cursor = page.window?.oldest ?? page.window?.nextCursor
-      if (!cursor) break
-      let older: HistoryPage
-      try {
-        older = await this.runtime.getHistory(sessionId, { direction: 'before', cursor, limit: 60 })
-      } catch (error) {
-        if (isSessionNotFoundError(error)) throw error
-        this.log('warn', `older history page fetch failed: ${formatRuntimeError(error)}`)
-        break
-      }
-      page = older
+  private async collectHistoryEntries(chatId: string, want: number): Promise<HistoryEntry[]> {
+    const read = await this.runtime.readAgent(chatId, { limit: AGENT_READ_MAX_LIMIT })
+    this.updateActivityFromRead(read)
+    const rows: HistoryEntry[] = []
+    for (const entry of read.entries) {
+      if (entry.kind !== 'message') continue
+      if (entry.role !== 'user' && entry.role !== 'assistant') continue
+      const rawText = entry.text.trim()
+      if (!rawText) continue
+      const text = entry.role === 'user' ? cleanUserHistoryText(rawText) : rawText.trim()
+      if (!text) continue
+      rows.push({ role: entry.role === 'user' ? 'user' : 'assistant', text })
     }
-    const allSequenced = rows.every((row) => row.sequence !== undefined)
-    if (allSequenced) rows.sort((a, b) => (a.sequence as number) - (b.sequence as number))
-    else rows.sort((a, b) => b.pageIndex - a.pageIndex || a.indexInPage - b.indexInPage)
-    return rows.slice(-want).map((row) => row.entry)
+    return rows.slice(-want)
   }
 
   private async handleHistoryCommand(args: string): Promise<void> {
@@ -2817,9 +2761,7 @@ export class BridgeCoordinator {
     }
     let entries: HistoryEntry[]
     try {
-      entries = await this.withSessionRetry(ctx, ctx.chat.id, () =>
-        this.collectHistoryEntries(ctx.nativeSid, count)
-      )
+      entries = await this.collectHistoryEntries(ctx.chat.id, count)
     } catch (error) {
       if (isSessionNotFoundError(error)) {
         await this.sendReply('无法读取当前聊天记录，请在 Orca 中打开该聊天后重试。')
@@ -2940,196 +2882,40 @@ export class BridgeCoordinator {
     }
   }
 
-  private async resolveMirrorContext(bot: LocalBot): Promise<SessionContext> {
-    const resolved = await this.resolveBotChat(bot, { mode: 'bound', reopen: false, persist: false })
-    if (resolved.view.state === 'closed') {
-      throw new BridgeUserError('chat_closed', '当前聊天处于关闭状态')
-    }
-    let nativeSid = resolved.nativeSid
-    if (!nativeSid) {
-      try {
-        nativeSid = (await this.runtime.resolveNativeSessionId(resolved.chat.id)).nativeSid
-      } catch {
-        nativeSid = resolved.chat.id
-      }
+  private mirrorContextFromState(): SessionContext | undefined {
+    const selected = this.state.selectedBot
+    const saved = this.state.homeChat
+    if (!selected || !saved?.chatId) return undefined
+    const bot = this.localBots.find((candidate) => candidate.id === selected.id)
+    if (!bot) return undefined
+    const chat: BotChat = {
+      id: saved.chatId,
+      title: saved.title ?? '',
+      home: saved.home !== false,
+      closed: false
     }
     return {
       bot,
-      chat: resolved.chat,
-      nativeSid,
-      title: chatDisplayTitle(resolved.chat),
-      chatIdShort: shortId(resolved.chat.id)
+      chat,
+      nativeSid: saved.nativeSid ?? saved.chatId,
+      title: chatDisplayTitle(chat),
+      chatIdShort: shortId(chat.id)
     }
   }
 
-  private applyMirrorBaseline(tailPage: HistoryPage, ctx: SessionContext): void {
+  private applyMirrorBaseline(read: AgentReadResult, ctx: SessionContext): void {
     const mirror = this.ensureMirrorState()
-    let newest = 0
-    let latestTurnId: string | undefined
-    let latestTurnSeq: number | undefined
-    for (const item of tailPage.items) {
-      const seq = typeof item.sequence === 'number' ? item.sequence : undefined
-      if (seq !== undefined && seq > newest) newest = seq
-      if (item.body?.kind !== 'turn') continue
-      if (latestTurnSeq === undefined || seq === undefined || seq >= latestTurnSeq) {
-        latestTurnId = item.itemId
-        if (seq !== undefined) latestTurnSeq = seq
-      }
-    }
-    const newestWindow = tailPage.window?.newest?.sequence
-    if (typeof newestWindow === 'number' && newestWindow > newest) newest = newestWindow
-    mirror.cursor = {
-      ...(latestTurnId ? { turnItemId: latestTurnId } : {}),
-      sequence: newest
-    }
+    mirror.cursor = { entryFingerprints: agentEntryFingerprints(read.entries) }
     mirror.scope = { botId: ctx.bot.id, chatId: ctx.chat.id, nativeSid: ctx.nativeSid }
   }
 
-  private async collectMirrorPages(
-    ctx: SessionContext,
-    tailPage: HistoryPage,
-    cursor: MirrorCursorState | undefined
-  ): Promise<HistoryPage[]> {
-    const pages = [tailPage]
-    if (!cursor) return pages
-    const cursorSeq = typeof cursor.sequence === 'number' ? cursor.sequence : undefined
-    const coversCursor = (page: HistoryPage): boolean => {
-      if (cursor.turnItemId && page.items.some((item) => item.itemId === cursor.turnItemId)) return true
-      if (cursorSeq !== undefined) {
-        const seqs = page.items
-          .map((item) => item.sequence)
-          .filter((value): value is number => typeof value === 'number')
-        if (seqs.length > 0 && Math.min(...seqs) <= cursorSeq) return true
-      }
-      return false
-    }
-    let page = tailPage
-    for (let index = 1; index < Math.max(1, this.maxHistoryPages) && page.hasOlder && !coversCursor(page); index += 1) {
-      const before = page.window?.oldest ?? page.window?.nextCursor
-      if (!before) break
-      try {
-        page = await this.runtime.getHistory(ctx.nativeSid, {
-          direction: 'before',
-          cursor: before,
-          limit: MIRROR_TAIL_LIMIT
-        })
-      } catch (error) {
-        if (isSessionNotFoundError(error)) throw error
-        this.log('warn', `mirror older page fetch failed: ${formatRuntimeError(error)}`)
-        break
-      }
-      pages.push(page)
-    }
-    return pages
-  }
-
-  private isNewMirrorTurn(item: JournalItem, cursor: MirrorCursorState | undefined): boolean {
-    if (cursor?.turnItemId && item.itemId === cursor.turnItemId) return false
-    if (this.state.mirror?.mirroredTurnIds?.includes(item.itemId)) return false
-    if (this.state.wechatTurnItemIds?.includes(item.itemId)) return false
-    if (this.state.deliveredItemIds?.includes(item.itemId)) return false
-    if (cursor && typeof cursor.sequence === 'number') {
-      if (typeof item.sequence === 'number') return item.sequence > cursor.sequence
-    }
-    return true
-  }
-
-  private findMirrorUserItem(
-    turnItem: JournalItem,
-    turnBody: TurnBody,
-    allItems: Map<string, JournalItem>,
-    pages: HistoryPage[]
-  ): JournalItem | undefined {
-    const userId = typeof turnBody.userItemId === 'string' ? turnBody.userItemId : ''
-    if (userId) {
-      const direct = allItems.get(userId)
-      if (direct && direct.body?.kind === 'message' && direct.body.role === 'user') return direct
-    }
-    for (const page of pages) {
-      for (const item of page.items) {
-        if (item.turnScope?.turnItemId !== turnItem.itemId) continue
-        if (item.body?.kind === 'message' && item.body.role === 'user') return item
-      }
-    }
-    const turnSeq = typeof turnItem.sequence === 'number' ? turnItem.sequence : undefined
-    if (turnSeq !== undefined) {
-      let best: JournalItem | undefined
-      let bestSeq = -Infinity
-      for (const page of pages) {
-        for (const item of page.items) {
-          if (item.body?.kind !== 'message' || item.body.role !== 'user') continue
-          if (typeof item.sequence !== 'number' || item.sequence >= turnSeq) continue
-          if (item.sequence > bestSeq) {
-            best = item
-            bestSeq = item.sequence
-          }
-        }
-      }
-      if (best) return best
-    }
-    return undefined
-  }
-
-  private async mirrorItemText(sessionId: string, item: JournalItem): Promise<string> {
-    let body = item.body ?? {}
-    if (item.shortened) {
-      try {
-        const full = await this.runtime.getItem(sessionId, item.itemId)
-        if (full?.body) body = full.body
-      } catch (error) {
-        if (isSessionNotFoundError(error)) throw error
-        this.log('warn', `mirror shortened item fetch failed: ${formatRuntimeError(error)}`)
-      }
-    }
-    if (body.kind !== 'message') return ''
-    return extractMessageText(body)
-  }
-
-  private isMirrorTurnFromWechat(
-    turnItem: JournalItem,
-    turnBody: TurnBody,
-    userRawText: string,
-    pages: HistoryPage[]
-  ): boolean {
-    if (this.state.wechatTurnItemIds?.includes(turnItem.itemId)) return true
-    if (this.state.deliveredItemIds?.includes(turnItem.itemId)) return true
-    if (this.activeTurn?.turnItemId === turnItem.itemId) return true
-    if (this.activeTurn?.turnId && turnBody.turnId && this.activeTurn.turnId === turnBody.turnId) return true
-    const opId = this.pendingTurn?.operationId
-    if (opId) {
-      for (const page of pages) {
-        const row = page.submissions.find(
-          (submission) =>
-            submission.clientMessageId === opId ||
-            submission.clientOperationId === opId ||
-            submission.queuedMessageId === opId
-        )
-        if (row?.providerItemId && turnBody.userItemId && row.providerItemId === turnBody.userItemId) {
-          return true
-        }
-      }
-    }
-    if (userRawText.trim().startsWith('[微信·主人]')) return true
-    return false
-  }
-
-  private advanceMirrorCursor(mirror: MirrorState, item: JournalItem): void {
-    const prev = typeof mirror.cursor?.sequence === 'number' ? mirror.cursor.sequence : 0
-    const seq = typeof item.sequence === 'number' ? item.sequence : prev
-    mirror.cursor = { turnItemId: item.itemId, sequence: Math.max(prev, seq) }
-  }
-
-  private recordMirroredTurn(turnItemId: string): void {
-    const mirror = this.ensureMirrorState()
-    const existing = mirror.mirroredTurnIds ?? []
-    if (!existing.includes(turnItemId)) {
-      mirror.mirroredTurnIds = [...existing, turnItemId].slice(-MIRROR_TURN_LIMIT)
-    }
+  private setMirrorCursor(mirror: MirrorState, fingerprints: string[]): void {
+    mirror.cursor = { entryFingerprints: [...fingerprints] }
   }
 
   private async sendMirrorTurn(
     userText: string,
-    replies: Array<{ itemId: string; text: string; fileTags: string[] }>,
+    replies: ExtractedReply[],
     signal: AbortSignal
   ): Promise<boolean> {
     const to = this.state.ownerUserId ?? ''
@@ -3155,31 +2941,31 @@ export class BridgeCoordinator {
     if (!this.mirrorEnabled()) return 'idle'
     const selected = this.state.selectedBot
     if (!selected) return 'idle'
-    let ctx: SessionContext
-    try {
-      const bots = await this.loadLocalBotsOrThrow()
-      const bot = bots.find((candidate) => candidate.id === selected.id)
-      if (!bot) return 'idle'
-      ctx = await this.resolveMirrorContext(bot)
-    } catch (error) {
-      if (error instanceof BridgeUserError) return 'idle'
-      this.noteMirrorReadFailure('resolve', error)
-      return 'read-backoff'
+    if (!this.state.homeChat?.chatId) return 'idle'
+    let ctx = this.mirrorContextFromState()
+    if (!ctx) {
+      try {
+        await this.loadLocalBotsOrThrow()
+        ctx = this.mirrorContextFromState()
+      } catch (error) {
+        this.noteMirrorReadFailure('resolve', error)
+        return 'read-backoff'
+      }
+      if (!ctx) return 'idle'
     }
-    let tailPage: HistoryPage
+    let read: AgentReadResult
     try {
-      tailPage = await this.withSessionRetry(ctx, ctx.chat.id, () =>
-        this.runtime.getHistory(ctx.nativeSid, {
-          direction: 'tail',
-          limit: MIRROR_TAIL_LIMIT
-        })
-      )
+      read = await this.runtime.readAgent(ctx.chat.id, {
+        limit: AGENT_READ_MAX_LIMIT,
+        ...(signal ? { signal } : {})
+      })
     } catch (error) {
-      this.noteMirrorReadFailure('history', error)
+      if (this.stopped || signal.aborted) return 'idle'
+      this.noteMirrorReadFailure('read', error)
       return 'read-backoff'
     }
     this.mirrorReadFailures = 0
-    this.updateActivity(tailPage)
+    this.updateActivityFromRead(read)
     // Switching Bot, chat, or native session resets the baseline so old turns are never replayed.
     const mirrorScope = this.state.mirror?.scope
     if (
@@ -3189,337 +2975,173 @@ export class BridgeCoordinator {
         (mirrorScope.nativeSid && mirrorScope.nativeSid !== ctx.nativeSid))
     ) {
       this.mirrorBaselinePending = true
-    } else if (mirrorScope && mirrorScope.botId === ctx.bot.id && mirrorScope.chatId === ctx.chat.id && !mirrorScope.nativeSid) {
-      mirrorScope.nativeSid = ctx.nativeSid
-      void this.saveStateSafe()
     }
+    const activity = readActivityFrom(read)
     if (this.mirrorBaselinePending) {
-      this.applyMirrorBaseline(tailPage, ctx)
+      if (activity.working || activity.awaitingUser) return 'working'
+      this.applyMirrorBaseline(read, ctx)
       this.mirrorBaselinePending = false
       await this.saveStateSafe()
-      return tailPage.working ? 'working' : 'idle'
+      return 'idle'
     }
-    if (tailPage.working) return 'working'
+    if (activity.working || activity.awaitingUser) return 'working'
     if (this.stopped || signal.aborted) return 'idle'
-
-    const cursor = this.state.mirror?.cursor
-    let pages: HistoryPage[]
-    try {
-      pages = await this.withSessionRetry(ctx, ctx.chat.id, () => this.collectMirrorPages(ctx, tailPage, cursor))
-    } catch (error) {
-      this.noteMirrorReadFailure('history', error)
-      return 'read-backoff'
+    const mirror = this.ensureMirrorState()
+    if (mirror.scope?.botId !== ctx.bot.id || mirror.scope?.chatId !== ctx.chat.id) {
+      mirror.scope = { botId: ctx.bot.id, chatId: ctx.chat.id, nativeSid: ctx.nativeSid }
     }
-    if (this.stopped || signal.aborted) return 'idle'
-    const allItems = new Map<string, JournalItem>()
-    const turns: Array<{ item: JournalItem; body: TurnBody; pageIndex: number; indexInPage: number }> = []
-    pages.forEach((page, pageIndex) => {
-      page.items.forEach((item, indexInPage) => {
-        allItems.set(item.itemId, item)
-        const body = item.body ?? {}
-        if (body.kind === 'turn') {
-          turns.push({ item, body: body as TurnBody, pageIndex, indexInPage })
-        }
-      })
-    })
-    const candidates = turns.filter((turn) => this.isNewMirrorTurn(turn.item, cursor))
-    candidates.sort((a, b) => {
-      const sa = typeof a.item.sequence === 'number' ? a.item.sequence : undefined
-      const sb = typeof b.item.sequence === 'number' ? b.item.sequence : undefined
-      if (sa !== undefined && sb !== undefined) return sa - sb
-      return b.pageIndex - a.pageIndex || a.indexInPage - b.indexInPage
-    })
-
-    for (const candidate of candidates) {
+    const currFps = agentEntryFingerprints(read.entries)
+    const prevFps = mirror.cursor?.entryFingerprints ?? []
+    let fromIndex = 0
+    if (prevFps.length > 0) {
+      const aligned = alignEntryCursor(prevFps, currFps)
+      if (aligned === 'reset') {
+        this.applyMirrorBaseline(read, ctx)
+        await this.saveStateSafe()
+        this.log('info', 'mirror baseline reset (chat history changed)')
+        return 'idle'
+      }
+      fromIndex = aligned
+    }
+    if (fromIndex >= read.entries.length) {
+      if (prevFps.length !== currFps.length) {
+        this.setMirrorCursor(mirror, currFps)
+        await this.saveStateSafe()
+      }
+      return 'idle'
+    }
+    const segments = segmentAgentTurns(read.entries, fromIndex)
+    if (segments.length === 0) {
+      this.setMirrorCursor(mirror, currFps)
+      await this.saveStateSafe()
+      return 'idle'
+    }
+    for (const segment of segments) {
       if (this.stopped || signal.aborted) return 'idle'
       if (this.loginState !== 'logged_in' || !this.ilink.configuredToken) return 'idle'
       if (!this.mirrorEnabled()) return 'idle'
-      if (candidate.body.state === 'running') return 'working'
-      const mirror = this.ensureMirrorState()
-      const userItem = this.findMirrorUserItem(candidate.item, candidate.body, allItems, pages)
-      let userRawText = ''
-      try {
-        userRawText = userItem
-          ? await this.withSessionRetry(ctx, ctx.chat.id, () => this.mirrorItemText(ctx.nativeSid, userItem))
-          : ''
-      } catch (error) {
-        this.noteMirrorReadFailure('item', error)
-        return 'read-backoff'
-      }
-      if (this.isMirrorTurnFromWechat(candidate.item, candidate.body, userRawText, pages)) {
-        this.recordWechatTurn(candidate.item.itemId)
-        this.advanceMirrorCursor(mirror, candidate.item)
-        await this.saveStateSafe()
-        continue
-      }
-      const success =
-        candidate.body.state === 'completed' &&
-        (candidate.body.outcome === undefined || candidate.body.outcome === 'success')
-      if (!success) {
-        // Failed or cancelled desktop turns are not mirrored; never send an error notice.
-        this.advanceMirrorCursor(mirror, candidate.item)
-        await this.saveStateSafe()
-        continue
-      }
-      let replies: Array<{ itemId: string; text: string; fileTags: string[] }>
-      try {
-        replies = await this.withSessionRetry(ctx, ctx.chat.id, () =>
-          this.collectAssistantReplies(ctx.nativeSid, candidate.item.itemId, tailPage, candidate.item.sequence)
-        )
-      } catch (error) {
-        this.noteMirrorReadFailure('replies', error)
-        return 'read-backoff'
-      }
-      const userText = userRawText.trim()
-      if (!userText && replies.length === 0) {
-        this.advanceMirrorCursor(mirror, candidate.item)
-        await this.saveStateSafe()
-        continue
-      }
-      if (signal.aborted || this.stopped) return 'idle'
       if (this.state.selectedBot?.id !== ctx.bot.id || this.state.homeChat?.chatId !== ctx.chat.id) return 'idle'
-      const sent = await this.sendMirrorTurn(userText, replies, signal)
+      if (segment.fromWechat) {
+        this.setMirrorCursor(mirror, currFps.slice(0, segment.endIndex))
+        await this.saveStateSafe()
+        continue
+      }
+      if (segment.replies.length === 0) {
+        // Hold the cursor before a trailing desktop user message that has not produced any
+        // assistant entry yet; NO_REPLY-only turns (hasAssistantEntry) are safely skipped.
+        if (segment.endIndex === read.entries.length && !segment.hasAssistantEntry) break
+        this.setMirrorCursor(mirror, currFps.slice(0, segment.endIndex))
+        await this.saveStateSafe()
+        continue
+      }
+      const sent = await this.sendMirrorTurn(segment.userText.trim(), segment.replies, signal)
       if (!sent) {
         this.mirrorSendFailures += 1
         if (this.mirrorSendFailures === 1 || this.mirrorSendFailures % 5 === 0) {
-          this.log('warn', `mirror send failed (${this.mirrorSendFailures}) for turn ${shortId(candidate.item.itemId)}`)
+          this.log('warn', `mirror send failed (${this.mirrorSendFailures}) at entry ${segment.endIndex}`)
         }
         return 'send-backoff'
       }
       this.mirrorSendFailures = 0
-      this.recordMirroredTurn(candidate.item.itemId)
-      this.advanceMirrorCursor(mirror, candidate.item)
+      this.setMirrorCursor(mirror, currFps.slice(0, segment.endIndex))
       await this.saveStateSafe()
     }
     return 'idle'
   }
 
-  private async assertHomeIdle(sessionId: string, busyMessage: string): Promise<HistoryPage> {
-    const page = await this.runtime.getHistory(sessionId, { direction: 'tail', limit: 1 })
-    this.updateActivity(page)
-    if (page.working || page.actionablePromptIds.length > 0 || page.queuedMessages.length > 0) {
-      throw new BridgeUserError('busy', busyMessage)
-    }
-    if (!Number.isInteger(page.fence) || page.fence <= 0) {
-      throw new BridgeUserError('fence', '无法确认 Orca 会话的运行版本，请在 Orca 打开该会话后重试。')
-    }
-    return page
-  }
-
-  private async runConversationCommand(
-    sessionId: string,
-    command: 'clear' | 'compact',
-    instructions?: string
-  ): Promise<{ operationId: string; value: ConversationCommandResult }> {
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      const page = await this.runtime.getHistory(sessionId, { direction: 'tail', limit: 1 })
-      if (!Number.isInteger(page.fence) || page.fence <= 0) {
-        throw new BridgeUserError('fence', '无法确认 Orca 会话的运行版本（fence），请在 Orca 打开该会话后重试。')
-      }
-      const operationId = createOperationId()
-      try {
-        const value = await this.runtime.conversationCommand({
-          sessionId,
-          fence: page.fence,
-          command,
-          ...(instructions ? { instructions } : {}),
-          operationId
-        })
-        return { operationId, value }
-      } catch (error) {
-        if (isFenceStaleError(error) && attempt === 0) continue
-        throw error
-      }
-    }
-    throw new BridgeUserError('fence', '无法确认 Orca 会话的运行版本（fence），请在 Orca 打开该会话后重试。')
-  }
-
   async clearContext(): Promise<BridgeActionResult> {
-    if (this.isBusyForControl()) {
-      return { ok: false, kind: 'busy', message: '当前还有微信消息在处理或排队，请等结束后再发送 /clear。' }
-    }
-    let ctx: SessionContext
-    try {
-      ctx = await this.loadSelectedSessionContext()
-      const options = await this.withSessionRetry(ctx, ctx.chat.id, () =>
-        this.runtime.getOptions(ctx.nativeSid)
-      )
-      this.applyOptionsSnapshot(options)
-      if (!options.conversationCommands.includes('clear')) {
-        return { ok: false, kind: 'unsupported', message: '当前 Agent 不支持 /clear。' }
-      }
-      await this.withSessionRetry(ctx, ctx.chat.id, () =>
-        this.assertHomeIdle(ctx.nativeSid, '当前会话仍在执行或排队中，请等完成后再发送 /clear。')
-      )
-    } catch (error) {
-      return actionError(error)
-    }
-    this.busyAction = 'clear'
-    this.emitSnapshot()
-    try {
-      let outcome: { operationId: string; value: ConversationCommandResult }
-      try {
-        outcome = await this.withSessionRetry(ctx, ctx.chat.id, () =>
-          this.runConversationCommand(ctx.nativeSid, 'clear')
-        )
-      } catch (error) {
-        if (isSessionNotFoundError(error)) throw error
-        return { ok: false, kind: 'failed', message: `清空失败：${formatRuntimeError(error)}` }
-      }
-      const value = outcome.value
-      if (value.state !== 'completed' || value.command !== 'clear' || value.error) {
-        const reason = value.error || (value.state !== 'completed' ? `状态 ${value.state}` : 'Orca 未返回完成凭据')
-        return { ok: false, kind: 'failed', message: `已发送清空请求，但 Orca 未确认完成：${reason}` }
-      }
-      await this.refreshHomeSessionAfterCommand()
-      this.resetMirrorBaseline()
-      await this.saveStateSafe()
-      this.log('info', 'cleared shared chat context')
-      return { ok: true, kind: 'clear-ok', message: '已清空与桌面共享的当前聊天上下文。' }
-    } catch (error) {
-      return { ok: false, kind: 'failed', message: `清空失败：${formatRuntimeError(error)}` }
-    } finally {
-      this.busyAction = null
-      this.emitSnapshot()
-    }
+    return { ok: false, kind: 'unsupported', message: CLEAR_UNSUPPORTED_TEXT }
   }
 
   async compactContext(instructions?: string): Promise<BridgeActionResult> {
+    if (instructions && instructions.trim()) {
+      return {
+        ok: false,
+        kind: 'unsupported',
+        message: '仅支持不带参数的 /compact；如需附带压缩说明，请在 Orca 桌面端当前聊天中使用。'
+      }
+    }
     if (this.isBusyForControl()) {
       return { ok: false, kind: 'busy', message: '当前还有微信消息在处理或排队，请等结束后再发送 /compact。' }
     }
     let ctx: SessionContext
     try {
       ctx = await this.loadSelectedSessionContext()
-      const options = await this.withSessionRetry(ctx, ctx.chat.id, () =>
-        this.runtime.getOptions(ctx.nativeSid)
-      )
-      this.applyOptionsSnapshot(options)
-      if (!options.conversationCommands.includes('compact')) {
-        return { ok: false, kind: 'unsupported', message: '当前 Agent 不支持 /compact。' }
+      const read = await this.runtime.readAgent(ctx.chat.id, { limit: AGENT_READ_MAX_LIMIT })
+      this.updateActivityFromRead(read)
+      if (isReadBusy(read)) {
+        return { ok: false, kind: 'busy', message: '当前会话仍在执行或等待电脑确认，请等结束后再发送 /compact。' }
       }
-      if (instructions && options.compactInstructions !== true) {
-        return {
-          ok: false,
-          kind: 'unsupported',
-          message: '当前 Agent 支持 /compact，但不支持附带说明。请直接发送 /compact。'
-        }
-      }
-      await this.withSessionRetry(ctx, ctx.chat.id, () =>
-        this.assertHomeIdle(ctx.nativeSid, '当前会话仍在执行或排队中，请等完成后再发送 /compact。')
-      )
     } catch (error) {
       return actionError(error)
     }
     this.busyAction = 'compact'
     this.emitSnapshot()
     try {
-      let outcome: { operationId: string; value: ConversationCommandResult }
+      let requestId: string
       try {
-        outcome = await this.withSessionRetry(ctx, ctx.chat.id, () =>
-          this.runConversationCommand(ctx.nativeSid, 'compact', instructions)
-        )
+        const accepted = await this.runtime.sendMessage({
+          chatId: ctx.chat.id,
+          text: '/compact',
+          signal: this.lifecycleAbort.signal
+        })
+        requestId = accepted.receipt.requestId
       } catch (error) {
-        if (isSessionNotFoundError(error)) throw error
+        if (isCliAbort(error)) return { ok: false, kind: 'stopped', message: '连接器已停止，未提交压缩。' }
         return { ok: false, kind: 'failed', message: `压缩失败：${formatRuntimeError(error)}` }
       }
-      const value = outcome.value
-      if (value.state !== 'completed' || value.command !== 'compact' || value.error) {
-        const reason = value.error || (value.state !== 'completed' ? `状态 ${value.state}` : 'Orca 未返回完成凭据')
-        return { ok: false, kind: 'failed', message: `压缩失败：${reason}` }
+      const deadline = this.now() + this.compactWaitTimeoutMs
+      while (true) {
+        if (this.stopped) return { ok: false, kind: 'stopped', message: '连接器已停止，未能确认压缩结果。' }
+        if (this.now() >= deadline) {
+          return {
+            ok: false,
+            kind: 'running',
+            message: '压缩已提交，但未能在等待时间内确认完成；请在 Orca 查看本次压缩结果。'
+          }
+        }
+        const remaining = Math.max(1_000, deadline - this.now())
+        let wait: AgentWaitResult
+        try {
+          wait = await this.runtime.waitForSend({
+            requestId,
+            timeoutMs: Math.min(remaining, AGENT_WAIT_MAX_SECONDS * 1000),
+            signal: this.lifecycleAbort.signal
+          })
+        } catch (error) {
+          if (isCliAbort(error) || this.stopped) {
+            return { ok: false, kind: 'stopped', message: '连接器已停止，未能确认压缩结果。' }
+          }
+          return { ok: false, kind: 'failed', message: `压缩失败：${formatRuntimeError(error)}` }
+        }
+        if (wait.status === 'timed_out') {
+          await this.sleepImpl(Math.min(this.compactPollIntervalMs, Math.max(0, deadline - this.now())))
+          continue
+        }
+        if (wait.status === 'refused') {
+          const detail = wait.message ? `${wait.message}${wait.reason ? `（${wait.reason}）` : ''}` : wait.reason
+          return { ok: false, kind: 'compact-failed', message: `Orca 拒绝了压缩命令：${detail}` }
+        }
+        if (wait.status === 'fenced') {
+          return { ok: false, kind: 'compact-failed', message: `压缩请求已失效（${wait.reason}）；请重试 /compact 或在 Orca 查看。` }
+        }
+        if (wait.status === 'unproven') {
+          return { ok: false, kind: 'compact-failed', message: `无法确认压缩是否执行（${wait.reason}）；请在 Orca 查看。` }
+        }
+        this.log('info', `compact finished: ${wait.outcome}`)
+        if (wait.outcome === 'success') {
+          return { ok: true, kind: 'compact-ok', message: '已压缩当前聊天的上下文。' }
+        }
+        if (wait.outcome === 'cancellation') {
+          return { ok: false, kind: 'compact-failed', message: 'Orca 压缩已取消。' }
+        }
+        return { ok: false, kind: 'compact-failed', message: 'Orca 压缩未成功完成，请在 Orca 查看详情。' }
       }
-      const result = await this.withSessionRetry(ctx, ctx.chat.id, () =>
-        this.waitForCompaction(ctx.nativeSid, outcome.operationId)
-      )
-      this.log('info', `compact finished: ${result.kind}`)
-      return result
     } catch (error) {
       return { ok: false, kind: 'failed', message: `压缩失败：${formatRuntimeError(error)}` }
     } finally {
       this.busyAction = null
       this.emitSnapshot()
-    }
-  }
-
-  private async waitForCompaction(sessionId: string, operationId: string): Promise<BridgeActionResult> {
-    const itemId = `orca:command-turn%3A${operationId}`
-    const deadline = this.now() + this.compactWaitTimeoutMs
-    let turn: TurnBody | undefined
-    while (this.now() < deadline) {
-      let item: JournalItem | null = null
-      try {
-        item = await this.runtime.getItem(sessionId, itemId)
-      } catch (error) {
-        if (isSessionNotFoundError(error)) throw error
-        this.log('warn', `compact item poll failed: ${formatRuntimeError(error)}`)
-      }
-      const body = (item?.body ?? undefined) as TurnBody | undefined
-      if (
-        body &&
-        body.turnId === `compact:${operationId}` &&
-        typeof body.state === 'string' &&
-        body.state !== 'running'
-      ) {
-        turn = body
-        break
-      }
-      await this.sleepImpl(this.compactPollIntervalMs)
-    }
-    if (!turn) {
-      return {
-        ok: false,
-        kind: 'running',
-        message: '压缩已提交，但未能在等待时间内确认完成；请在 Orca 查看本次压缩结果。'
-      }
-    }
-    let page: HistoryPage
-    try {
-      page = await this.runtime.getHistory(sessionId, { direction: 'tail', limit: 40 })
-    } catch (error) {
-      if (isSessionNotFoundError(error)) throw error
-      return { ok: false, kind: 'failed', message: `无法读取压缩结果：${formatRuntimeError(error)}` }
-    }
-    this.updateActivity(page)
-    const scoped = page.items.filter((item) => item.turnScope?.turnItemId === itemId)
-    for (const item of [...scoped].reverse()) {
-      const body = item.body ?? {}
-      if (body.presentation === 'compaction-skipped') {
-        return { ok: true, kind: 'compact-skipped', message: 'Orca 跳过了压缩，当前会话无需压缩。' }
-      }
-      if (body.presentation === 'compaction' && turn.outcome === 'success') {
-        return { ok: true, kind: 'compact-ok', message: '已压缩与桌面共享的当前聊天上下文。' }
-      }
-      if (body.tone === 'error' && typeof body.text === 'string' && body.text) {
-        return { ok: false, kind: 'compact-failed', message: `Orca 压缩失败：${body.text}` }
-      }
-    }
-    if (turn.outcome === 'cancellation') {
-      return { ok: false, kind: 'compact-failed', message: 'Orca 压缩已取消。' }
-    }
-    return {
-      ok: false,
-      kind: 'compact-failed',
-      message: 'Orca 未提供压缩成功的记录，请在 Orca 查看本次压缩结果。'
-    }
-  }
-
-  private async refreshHomeSessionAfterCommand(): Promise<void> {
-    const selected = this.state.selectedBot
-    if (!selected) return
-    try {
-      const bots = await this.runtime.listLocalBots()
-      this.localBots = bots
-      this.runtimeOk = true
-      this.runtimeError = undefined
-      const bot = bots.find((candidate) => candidate.id === selected.id)
-      if (!bot) return
-      const resolved = await this.resolveBotChat(bot, { mode: 'bound', reopen: false, persist: true })
-      this.homeChatView = resolved.view
-      if (resolved.nativeSid) await this.refreshModelInfo(resolved.nativeSid, resolved.chat.id)
-      await this.saveStateSafe()
-      this.emitSnapshot()
-    } catch (error) {
-      this.log('warn', `post-command refresh failed: ${formatRuntimeError(error)}`)
     }
   }
 
@@ -3546,67 +3168,6 @@ export class BridgeCoordinator {
         await this.ilink.setTyping(wechatUserId, false)
       }
     }
-  }
-
-  private updatePendingOperationId(operationId: string): void {
-    if (this.pendingTurn) this.pendingTurn.operationId = operationId
-  }
-
-  private async submitTurn(turn: ActiveTurn, text: string, initialFence: number): Promise<boolean> {
-    let fence = initialFence
-    let operationId = turn.operationId
-    for (let attempt = 0; attempt < 4; attempt += 1) {
-      if (this.stopped) return false
-      try {
-        await this.withSessionRetry(turn, turn.homeChatId, () =>
-          this.runtime.sendMessage({ sessionId: turn.nativeSid, fence, text, operationId })
-        )
-        return true
-      } catch (error) {
-        if (this.stopped) return false
-        if (isFenceStaleError(error)) {
-          let latest: HistoryPage | undefined
-          try {
-            latest = await this.withSessionRetry(turn, turn.homeChatId, () =>
-              this.runtime.getHistory(turn.nativeSid, { direction: 'tail', limit: 60 })
-            )
-          } catch {
-            latest = undefined
-          }
-          if (latest && (findSubmission(latest, operationId) || isQueuedInPage(latest, operationId))) return true
-          if (attempt >= 1) throw error
-          const fresh =
-            latest ??
-            (await this.withSessionRetry(turn, turn.homeChatId, () =>
-              this.runtime.getHistory(turn.nativeSid, { direction: 'tail', limit: 1 })
-            ))
-          if (!Number.isInteger(fresh.fence) || fresh.fence <= 0) throw error
-          fence = fresh.fence
-          operationId = createOperationId()
-          turn.operationId = operationId
-          this.updatePendingOperationId(operationId)
-          if (this.pendingTurn) this.pendingTurn.submittedAt = this.now()
-          await this.saveStateSafe()
-          continue
-        }
-        // Unknown outcome / transport failure: replay with the SAME operationId; the host ledger
-        // deduplicates by clientOperationId so the message is never delivered twice.
-        let landed = false
-        try {
-          const latest = await this.withSessionRetry(turn, turn.homeChatId, () =>
-            this.runtime.getHistory(turn.nativeSid, { direction: 'tail', limit: 60 })
-          )
-          landed = Boolean(findSubmission(latest, operationId) || isQueuedInPage(latest, operationId))
-        } catch {
-          landed = false
-        }
-        if (landed) return true
-        if (attempt >= 2) throw error
-        this.log('info', `send outcome unknown; replaying operation (attempt ${attempt + 2})`)
-        await this.sleepImpl(this.sendReplayDelayMs)
-      }
-    }
-    return false
   }
 
   private async processInboundMedia(
@@ -3706,13 +3267,10 @@ export class BridgeCoordinator {
       else await this.sendReply(`无法解析当前聊天：${formatRuntimeError(error)}`)
       return
     }
-    const sessionRef = { nativeSid: resolved.nativeSid ?? resolved.chat.id }
     this.emitSnapshot()
-    let preflight: HistoryPage
+    let preflight: AgentReadResult
     try {
-      preflight = await this.withSessionRetry(sessionRef, resolved.chat.id, () =>
-        this.runtime.getHistory(sessionRef.nativeSid, { direction: 'tail', limit: 1 })
-      )
+      preflight = await this.runtime.readAgent(resolved.chat.id, { limit: 30 })
     } catch (error) {
       if (isSessionNotFoundError(error)) {
         await this.sendReply('无法读取当前聊天会话，请在 Orca 中打开该聊天后重试。')
@@ -3721,18 +3279,14 @@ export class BridgeCoordinator {
       }
       return
     }
-    const nativeSid = sessionRef.nativeSid
-    this.updateActivity(preflight)
-    if (preflight.actionablePromptIds.length > 0) {
+    const nativeSid = resolved.nativeSid ?? resolved.chat.id
+    this.updateActivityFromRead(preflight)
+    if (readActivityFrom(preflight).awaitingUser) {
       await this.sendReply('当前聊天正在等待你在电脑上确认（权限 / 提问），本条消息未发送；请先在 Orca 中处理。')
       return
     }
-    if (preflight.working) {
+    if (readActivityFrom(preflight).working) {
       await this.sendReply('当前聊天正在执行桌面任务，你的消息已排队，前面任务结束后处理。')
-    }
-    if (!Number.isInteger(preflight.fence) || preflight.fence <= 0) {
-      await this.sendReply('无法确认 Orca 会话的运行版本，请在 Orca 打开该聊天后重试。')
-      return
     }
     let deliveredMedia: InboundMediaSummary[] = []
     if (mediaItems.length > 0) {
@@ -3743,26 +3297,17 @@ export class BridgeCoordinator {
       deliveredMedia = processed.files
       if (texts.length === 0 && deliveredMedia.length === 0) return
     }
-    const homeText = composeInboundText(texts, deliveredMedia)
+    const homeText = composeInboundText(texts, deliveredMedia, { outboxDir: this.store.outboxDir })
     const typing = this.startTyping(this.state.ownerUserId ?? '')
-    let resolveSend: (ok: boolean) => void = () => undefined
-    const sendSettled = new Promise<boolean>((resolve) => {
-      resolveSend = resolve
-    })
-    const baseline = findLatestTurnBaseline(preflight)
     const turn: ActiveTurn = {
       operationId: createOperationId(),
       botId: bot.id,
       botName: bot.name,
       homeChatId: resolved.chat.id,
       nativeSid,
-      phase: 'sending',
       cancelRequested: false,
-      sendSettled,
       abort: new AbortController(),
-      sourceText: homeText,
-      baselineTurnItemId: baseline.turnItemId,
-      baselineTurnSequence: baseline.turnSequence
+      sourceText: homeText
     }
     this.activeTurn = turn
     try {
@@ -3777,33 +3322,25 @@ export class BridgeCoordinator {
       }
       this.state.pendingTurn = this.pendingTurn
       await this.saveStateSafe()
-      let submitted: boolean
-      try {
-        submitted = await this.submitTurn(turn, homeText, preflight.fence)
-      } catch (error) {
-        resolveSend(false)
-        throw error
-      }
-      resolveSend(submitted)
-      if (!submitted || this.stopped) return
-      turn.phase = 'waiting'
-      if (turn.cancelRequested) {
-        await this.cancelActiveTurn(turn)
-        return
-      }
+      const accepted = await this.runtime.sendMessage({
+        chatId: resolved.chat.id,
+        text: homeText,
+        signal: turn.abort.signal
+      })
+      turn.requestId = accepted.receipt.requestId
+      if (this.stopped || turn.cancelRequested) return
       const outcome = await this.waitForTurn(turn)
       if (outcome.kind === 'stopped' || this.stopped) return
       await this.finishTurn(outcome, turn)
     } catch (error) {
-      resolveSend(false)
-      if (isFenceStaleError(error)) {
-        await this.sendReply('发送消息失败：Orca 会话版本已变化，重试后仍未成功，请在 Orca 查看当前聊天。')
+      if (this.stopped || turn.cancelRequested || isCliAbort(error)) return
+      if (isSessionNotFoundError(error)) {
+        await this.sendReply('当前聊天会话不存在或已关闭，请在 Orca 中查看后重试。')
       } else {
         this.log('warn', `turn failed: ${formatBridgeError(error)}`)
-        await this.sendReply(`发送消息失败：${formatBridgeError(error)}`)
+        await this.sendReply(`发送消息失败：${formatRuntimeError(error)}`)
       }
     } finally {
-      resolveSend(false)
       await typing.stop()
       if (this.activeTurn === turn) this.activeTurn = undefined
       if (this.pendingTurn && this.pendingTurn.operationId === turn.operationId) {
@@ -3816,219 +3353,83 @@ export class BridgeCoordinator {
   }
 
   private async waitForTurn(turn: ActiveTurn): Promise<TurnOutcome> {
+    const requestId = turn.requestId
+    if (!requestId) {
+      return { kind: 'error', message: 'Orca 未返回请求编号，无法等待本轮结果。' }
+    }
     const deadline = this.now() + this.turnTimeoutMs
-    let readFailures = 0
-    let polls = 0
     while (!this.stopped) {
-      if (turn.cancelRequested) {
-        await this.cancelActiveTurn(turn)
-        return { kind: 'stopped' }
-      }
+      if (turn.cancelRequested) return { kind: 'stopped' }
       if (this.now() >= deadline) return { kind: 'timeout' }
-      let page: HistoryPage
+      const remaining = Math.max(1, deadline - this.now())
+      let wait: AgentWaitResult
       try {
-        page = await this.withSessionRetry(turn, turn.homeChatId, () =>
-          this.runtime.getHistory(turn.nativeSid, { direction: 'tail', limit: 60 })
-        )
-        readFailures = 0
+        wait = await this.runtime.waitForSend({
+          requestId,
+          timeoutMs: Math.min(remaining, AGENT_WAIT_MAX_SECONDS * 1000),
+          signal: turn.abort.signal
+        })
       } catch (error) {
+        if (this.stopped || turn.cancelRequested || isCliAbort(error)) return { kind: 'stopped' }
         if (isSessionNotFoundError(error)) {
           return { kind: 'error', message: '当前聊天会话不存在或已关闭，请在 Orca 中查看后重试。' }
         }
-        readFailures += 1
-        if (readFailures >= 3) {
-          return { kind: 'error', message: `读取当前聊天记录失败：${formatRuntimeError(error)}` }
-        }
-        await this.sleepImpl(this.turnPollIntervalMs)
+        return { kind: 'error', message: `等待 Bot 结果失败：${formatRuntimeError(error)}` }
+      }
+      if (wait.status === 'timed_out') {
+        await this.sleepImpl(Math.min(this.turnPollIntervalMs, Math.max(0, deadline - this.now())))
         continue
       }
-      polls += 1
-      this.updateActivity(page)
-      const submission = findSubmission(page, turn.operationId)
-      if (submission && submission.dispatchState === 'rejected') {
-        return { kind: 'rejected', message: rejectionMessage(submission) }
+      if (wait.status === 'refused') {
+        const detail = wait.message ? `${wait.message}${wait.reason ? `（${wait.reason}）` : ''}` : wait.reason
+        return { kind: 'rejected', message: detail }
       }
-      let match: TurnMatch | undefined
-      if (submission && submission.providerItemId) {
-        match = findTurnItem(page, submission.providerItemId)
-      }
-      const queued = isQueuedInPage(page, turn.operationId)
-      if (!match) {
-        if (!submission && !queued && !page.working && polls >= 3) {
-          const found = await this.findSubmissionInOlderPages(turn, page)
-          if (found.submission) {
-            if (found.submission.dispatchState === 'rejected') {
-              return { kind: 'rejected', message: rejectionMessage(found.submission) }
-            }
-            match = found.turn
-          }
-          if (!match) {
-            match = findTurnByUserText(page, turn.sourceText ?? '', {
-              turnItemId: turn.baselineTurnItemId,
-              turnSequence: turn.baselineTurnSequence
-            })
-          }
-          if (!match) return { kind: 'unconfirmed' }
+      if (wait.status === 'fenced') {
+        return {
+          kind: 'rejected',
+          message: `Orca 会话状态已变化，无法继续等待本轮结果（${wait.reason}）；请在 Orca 中查看。`
         }
       }
-      if (match) {
-        if (turn.turnItemId !== match.itemId) {
-          turn.turnItemId = match.itemId
-          this.recordWechatTurn(match.itemId)
-          // Do not await persistence here: the page/body can change while yielding.
-          void this.saveStateSafe()
-        }
-        turn.turnId = match.turn.turnId
-        const state = match.turn.state
-        if (state && state !== 'running') {
-          const matchedItem = page.items.find((item) => item.itemId === match.itemId)
-          const replies = await this.withSessionRetry(turn, turn.homeChatId, () =>
-            this.collectAssistantReplies(turn.nativeSid, match.itemId, page, matchedItem?.sequence)
-          )
-          return { kind: 'done', turnItemId: match.itemId, turn: match.turn, replies }
+      if (wait.status === 'unproven') {
+        return { kind: 'unconfirmed' }
+      }
+      let read: AgentReadResult | undefined
+      let readError: unknown
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        try {
+          read = await this.runtime.readAgent(turn.homeChatId, { limit: AGENT_READ_MAX_LIMIT })
+          readError = undefined
+          break
+        } catch (error) {
+          readError = error
+          if (isSessionNotFoundError(error)) break
+          await this.sleepImpl(this.turnPollIntervalMs)
         }
       }
-      await this.sleepImpl(this.turnPollIntervalMs)
+      if (!read && readError) {
+        if (isSessionNotFoundError(readError)) {
+          return { kind: 'error', message: '当前聊天会话不存在或已关闭，请在 Orca 中查看后重试。' }
+        }
+        this.log('warn', `agent read after done failed: ${formatRuntimeError(readError)}`)
+      }
+      let replies: ExtractedReply[] = []
+      if (read) {
+        this.updateActivityFromRead(read)
+        const found = findWechatTurnReplies(read.entries, turn.sourceText ?? '')
+        if (found) replies = found
+      }
+      return { kind: 'done', outcome: wait.outcome, replies }
     }
     return { kind: 'stopped' }
   }
 
-  private async findSubmissionInOlderPages(
-    turn: ActiveTurn,
-    tailPage: HistoryPage
-  ): Promise<{ submission?: SubmissionRow; turn?: TurnMatch }> {
-    let page = tailPage
-    for (let index = 0; index < this.maxHistoryPages && page.hasOlder; index += 1) {
-      const cursor = page.window?.oldest ?? page.window?.nextCursor
-      if (!cursor) break
-      try {
-        page = await this.withSessionRetry(turn, turn.homeChatId, () =>
-          this.runtime.getHistory(turn.nativeSid, { direction: 'before', cursor, limit: 60 })
-        )
-      } catch {
-        break
-      }
-      const submission = findSubmission(page, turn.operationId)
-      if (submission) {
-        const turnMatch = submission.providerItemId ? findTurnItem(page, submission.providerItemId) : undefined
-        return { submission, ...(turnMatch ? { turn: turnMatch } : {}) }
-      }
-      const byText = findTurnByUserText(page, turn.sourceText ?? '', {
-        turnItemId: turn.baselineTurnItemId,
-        turnSequence: turn.baselineTurnSequence
-      })
-      if (byText) return { turn: byText }
-    }
-    return {}
-  }
-
-  private async collectAssistantReplies(
-    sessionId: string,
-    turnItemId: string,
-    tailPage: HistoryPage,
-    turnSequence?: number
-  ): Promise<Array<{ itemId: string; text: string; fileTags: string[] }>> {
-    const seen = new Set<string>()
-    const candidates: Array<{ item: JournalItem; sequence: number }> = []
-    const pages: HistoryPage[] = [tailPage]
-    const collectScoped = (page: HistoryPage): void => {
-      for (const item of page.items) {
-        if (item.turnScope?.kind !== 'turn' || item.turnScope.turnItemId !== turnItemId) continue
-        const body = item.body ?? {}
-        if (body.kind !== 'message' || body.role !== 'assistant') continue
-        if (seen.has(item.itemId)) continue
-        seen.add(item.itemId)
-        candidates.push({ item, sequence: typeof item.sequence === 'number' ? item.sequence : 0 })
-      }
-    }
-    collectScoped(tailPage)
-    if (candidates.length === 0) {
-      let page = tailPage
-      for (let index = 0; index < this.maxHistoryPages && page.hasOlder; index += 1) {
-        const cursor = page.window?.oldest ?? page.window?.nextCursor
-        if (!cursor) break
-        try {
-          page = await this.runtime.getHistory(sessionId, { direction: 'before', cursor, limit: 60 })
-        } catch (error) {
-          if (isSessionNotFoundError(error)) throw error
-          break
-        }
-        pages.push(page)
-        collectScoped(page)
-      }
-    }
-    if (candidates.length === 0 && turnSequence !== undefined) {
-      // Fallback for journals without turnScope on assistant messages: take assistant text items
-      // after this turn item and before the next turn item.
-      let nextTurnSequence = Infinity
-      for (const page of pages) {
-        for (const item of page.items) {
-          if (item.body?.kind !== 'turn' || typeof item.sequence !== 'number') continue
-          if (item.sequence > turnSequence && item.sequence < nextTurnSequence) {
-            nextTurnSequence = item.sequence
-          }
-        }
-      }
-      for (const page of pages) {
-        for (const item of page.items) {
-          const body = item.body ?? {}
-          if (body.kind !== 'message' || body.role !== 'assistant') continue
-          if (typeof item.sequence !== 'number') continue
-          if (item.sequence <= turnSequence || item.sequence >= nextTurnSequence) continue
-          if (
-            item.turnScope?.kind === 'turn' &&
-            item.turnScope.turnItemId &&
-            item.turnScope.turnItemId !== turnItemId
-          ) {
-            continue
-          }
-          if (seen.has(item.itemId)) continue
-          seen.add(item.itemId)
-          candidates.push({ item, sequence: item.sequence })
-        }
-      }
-    }
-    candidates.sort((a, b) => a.sequence - b.sequence)
-    const replies: Array<{ itemId: string; text: string; fileTags: string[] }> = []
-    for (const { item } of candidates) {
-      let body = item.body ?? {}
-      if (item.shortened) {
-        try {
-          const full = await this.runtime.getItem(sessionId, item.itemId)
-          if (full?.body && full.body.kind === 'message' && full.body.role === 'assistant') {
-            body = full.body
-          }
-        } catch (error) {
-          if (isSessionNotFoundError(error)) throw error
-          this.log('warn', `shortened item fetch failed: ${formatRuntimeError(error)}`)
-        }
-      }
-      const rawText = extractMessageText(body)
-      if (!rawText) continue
-      const parts = extractAssistantText(rawText)
-      if (parts.noReply && parts.fileTags.length === 0) continue
-      const finalText = parts.noReply ? '' : parts.text
-      if (!finalText && parts.fileTags.length === 0) continue
-      replies.push({ itemId: item.itemId, text: finalText, fileTags: parts.fileTags })
-    }
-    return replies
-  }
-
-  private recordDelivered(itemIds: string[]): void {
-    const existing = this.state.deliveredItemIds ?? []
-    const merged = [...existing]
-    for (const id of itemIds) if (!merged.includes(id)) merged.push(id)
-    this.state.deliveredItemIds = merged.slice(-200)
-  }
-
-  private recordWechatTurn(turnItemId: string): void {
-    const existing = this.state.wechatTurnItemIds ?? []
-    if (existing.includes(turnItemId)) return
-    this.state.wechatTurnItemIds = [...existing, turnItemId].slice(-MIRROR_TURN_LIMIT)
-  }
-
   private attachmentSendFailureReason(error: unknown): string {
-    if (error instanceof AttachmentError) return attachmentShortReason(error.kind)
+    if (error instanceof AttachmentError) {
+      if (error.kind === 'not_allowed') {
+        return `不在允许的目录；请将文件放入出站目录 ${this.store.outboxDir}，或在插件设置 attachmentDirs 中把该文件所在目录加入白名单`
+      }
+      return attachmentShortReason(error.kind)
+    }
     if (error instanceof ILinkError) {
       if (error.code === 'session_expired') return '登录已过期'
       if (error.code === 'session_not_ready') return '微信会话未就绪'
@@ -4057,6 +3458,8 @@ export class BridgeCoordinator {
     try {
       await this.ilink.sendFile(to, filePath, {
         dataDir: this.store.dataDir,
+        allowedDirs: this.allowedAttachmentDirs,
+        outboxDir: this.store.outboxDir,
         maxBytes: this.attachmentMaxBytes,
         ...(signal ? { signal } : {})
       })
@@ -4119,36 +3522,24 @@ export class BridgeCoordinator {
 
   private async finishTurn(outcome: TurnOutcome, turn: ActiveTurn): Promise<void> {
     if (outcome.kind === 'done') {
-      const deliveredIds: string[] = []
       const to = this.state.ownerUserId ?? ''
       const stopDelivery = (): boolean => this.stopped || turn.cancelRequested
       await this.withDeliveryLock(async () => {
         for (const reply of outcome.replies) {
           if (stopDelivery()) break
-          const { anyDelivered } = await this.deliverOutboundReply(to, reply, stopDelivery, turn.abort.signal)
-          if (anyDelivered) deliveredIds.push(reply.itemId)
+          await this.deliverOutboundReply(to, reply, stopDelivery, turn.abort.signal)
           if (stopDelivery()) break
         }
       })
-      if (deliveredIds.length > 0) this.recordDelivered(deliveredIds)
-      if (stopDelivery()) {
-        this.pendingTurn = null
-        this.state.pendingTurn = null
-        await this.saveStateSafe()
-        return
-      }
-      const success = outcome.turn.state === 'completed' && outcome.turn.outcome === 'success'
-      if (!success) {
-        const cancelled = outcome.turn.outcome === 'cancellation' || outcome.turn.state === 'interrupted'
+      if (stopDelivery()) return
+      if (outcome.outcome !== 'success') {
+        const cancelled = outcome.outcome === 'cancellation'
         await this.sendReply(
           cancelled
             ? '（本轮已被中断或取消，请在 Orca 中查看详情。）'
             : '（本轮未成功完成，请在 Orca 中查看详情。）'
         )
       }
-      this.pendingTurn = null
-      this.state.pendingTurn = null
-      await this.saveStateSafe()
       return
     }
     if (outcome.kind === 'rejected') {
@@ -4156,7 +3547,7 @@ export class BridgeCoordinator {
     } else if (outcome.kind === 'timeout') {
       await this.sendReply('等待 Bot 回复超时（30 分钟）；请发送 /status 查看会话状态。')
     } else if (outcome.kind === 'unconfirmed') {
-      await this.sendReply('投递结果未确认：在当前聊天中找不到本轮记录，请在 Orca 查看。')
+      await this.sendReply('投递结果未确认：无法通过公开 CLI 确认本轮状态，请在 Orca 查看。')
     } else if (outcome.kind === 'error') {
       await this.sendReply(outcome.message)
     }
@@ -4169,33 +3560,20 @@ export class BridgeCoordinator {
     const localNote = clearedLocal > 0 ? `（已清空 ${clearedLocal} 条待发微信消息）` : ''
     const turn = this.activeTurn
     if (turn) {
-      turn.cancelRequested = true
-      try {
-        turn.abort.abort()
-      } catch {
-        // ignore
-      }
-      if (turn.phase === 'sending') {
-        const submitted = await turn.sendSettled
-        if (!submitted || this.stopped) {
-          if (!this.stopped) await this.sendReply(`已请求停止本轮微信消息。${localNote}`)
-          return
-        }
-        // The send completed while /stop was waiting: fall through to cancel/withdraw it now.
-      }
-      const outcome = await this.cancelActiveTurn(turn)
-      await this.sendReply(`${outcome.message}${localNote}`)
+      await this.sendReply(
+        `已清空微信本地待发队列${localNote}；正在运行的回合无法通过微信或公开 CLI 停止，请在 Orca 桌面端对应聊天中停止。本轮完成后结果仍会返回。`
+      )
       return
     }
     // No WeChat-originated turn is active: inspect read-only and never cancel desktop turns.
     try {
-      const ctx = await this.loadSelectedSessionContext()
-      const page = await this.withSessionRetry(ctx, ctx.chat.id, () =>
-        this.runtime.getHistory(ctx.nativeSid, { direction: 'tail', limit: 1 })
-      )
-      this.updateActivity(page)
-      if (page.working || page.queuedMessages.length > 0 || page.actionablePromptIds.length > 0) {
-        await this.sendReply(`当前任务由桌面发起（或不是微信本轮提交），不在微信中断；请在电脑上停止。${localNote}`)
+      const ctx = await this.resolveHistoryContext()
+      const read = await this.runtime.readAgent(ctx.chat.id, { limit: 30 })
+      this.updateActivityFromRead(read)
+      if (isReadBusy(read)) {
+        await this.sendReply(
+          `已清空微信本地待发队列${localNote}；当前聊天正在运行（可能由桌面发起），无法通过微信或公开 CLI 停止，请在 Orca 桌面端对应聊天中停止。`
+        )
         return
       }
     } catch (error) {
@@ -4203,112 +3581,7 @@ export class BridgeCoordinator {
         this.log('warn', `stop check failed: ${formatBridgeError(error)}`)
       }
     }
-    await this.sendReply(`当前没有正在执行的微信任务。${localNote}`)
-  }
-
-  private cancelActiveTurn(turn: ActiveTurn): Promise<StopOutcome> {
-    if (turn.cancelPromise) return turn.cancelPromise
-    const promise = this.performCancelActiveTurn(turn).catch(
-      (error): StopOutcome => ({ kind: 'failed', message: `未能停止：${formatRuntimeError(error)}` })
-    )
-    turn.cancelPromise = promise
-    return promise
-  }
-
-  private async performCancelActiveTurn(turn: ActiveTurn): Promise<StopOutcome> {
-    let page: HistoryPage
-    try {
-      page = await this.withSessionRetry(turn, turn.homeChatId, () =>
-        this.runtime.getHistory(turn.nativeSid, { direction: 'tail', limit: 60 })
-      )
-    } catch (error) {
-      return { kind: 'failed', message: `未能读取当前聊天状态：${formatRuntimeError(error)}` }
-    }
-    this.updateActivity(page)
-    const submission = findSubmission(page, turn.operationId)
-    if (submission && submission.dispatchState === 'rejected') {
-      return { kind: 'not_running', message: '本轮未被接受，无需停止。' }
-    }
-    let match: TurnMatch | undefined
-    if (submission && submission.providerItemId) {
-      match = findTurnItem(page, submission.providerItemId)
-    }
-    if (!match && !submission) {
-      match = findTurnByUserText(page, turn.sourceText ?? '', {
-        turnItemId: turn.baselineTurnItemId,
-        turnSequence: turn.baselineTurnSequence
-      })
-    }
-    if (match && match.turn.state === 'running') {
-      const turnId = match.turn.turnId
-      if (!turnId) return { kind: 'failed', message: '未能停止：Orca 未返回 turnId。' }
-      const result = await this.withSessionRetry(turn, turn.homeChatId, () =>
-        this.cancelTurnWithFence(turn.nativeSid, turnId)
-      )
-      if (result.cancelled && (result.turnId === undefined || result.turnId === turnId)) {
-        return { kind: 'cancelled', message: '已停止本轮微信任务。' }
-      }
-      return { kind: 'failed', message: '未能停止：Orca 未确认取消本轮。' }
-    }
-    if (match && match.turn.state && match.turn.state !== 'running') {
-      return { kind: 'already_done', message: '本轮已结束，无需停止。' }
-    }
-    const queued = isQueuedInPage(page, turn.operationId)
-    if (queued || (submission && submission.dispatchState !== 'rejected' && !submission.providerItemId)) {
-      const result = await this.withSessionRetry(turn, turn.homeChatId, () =>
-        this.deleteQueuedWithFence(turn.nativeSid, turn.operationId)
-      )
-      if (result.deleted || result.disposition === 'withdrawn') {
-        return { kind: 'withdrawn', message: '已撤回排队中的微信消息。' }
-      }
-      return { kind: 'failed', message: `未能撤回排队消息（${result.disposition ?? '未知状态'}）。` }
-    }
-    if (!submission && !queued) {
-      return { kind: 'not_found', message: '未找到本轮的提交记录，未执行取消。' }
-    }
-    return { kind: 'not_running', message: '本轮不在运行状态，无需停止。' }
-  }
-
-  private async cancelTurnWithFence(sessionId: string, turnId: string): Promise<CancelResult> {
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      const page = await this.runtime.getHistory(sessionId, { direction: 'tail', limit: 1 })
-      if (!Number.isInteger(page.fence) || page.fence <= 0) {
-        throw new BridgeUserError('fence', '无法确认 Orca 会话的运行版本（fence）。')
-      }
-      try {
-        return await this.runtime.cancelTurn({
-          sessionId,
-          fence: page.fence,
-          turnId,
-          operationId: createOperationId()
-        })
-      } catch (error) {
-        if (isFenceStaleError(error) && attempt === 0) continue
-        throw error
-      }
-    }
-    throw new BridgeUserError('fence', '无法确认 Orca 会话的运行版本（fence）。')
-  }
-
-  private async deleteQueuedWithFence(sessionId: string, messageId: string): Promise<QueuedDeleteResult> {
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      const page = await this.runtime.getHistory(sessionId, { direction: 'tail', limit: 1 })
-      if (!Number.isInteger(page.fence) || page.fence <= 0) {
-        throw new BridgeUserError('fence', '无法确认 Orca 会话的运行版本（fence）。')
-      }
-      try {
-        return await this.runtime.deleteQueuedMessage({
-          sessionId,
-          fence: page.fence,
-          messageId,
-          operationId: createOperationId()
-        })
-      } catch (error) {
-        if (isFenceStaleError(error) && attempt === 0) continue
-        throw error
-      }
-    }
-    throw new BridgeUserError('fence', '无法确认 Orca 会话的运行版本（fence）。')
+    await this.sendReply(`已清空微信本地待发队列${localNote}；当前没有正在执行的微信任务。`)
   }
 
   // --- startup recovery & public actions -----------------------------------
@@ -4319,16 +3592,9 @@ export class BridgeCoordinator {
     this.log('info', `pending turn from a previous run found (age ${Math.max(0, this.now() - pending.queuedAt)} ms)`)
     let detail = ''
     try {
-      const page = await this.withSessionRetry(pending, pending.homeChatId, () =>
-        this.runtime.getHistory(pending.nativeSid, { direction: 'tail', limit: 60 })
-      )
-      const submission = findSubmission(page, pending.operationId)
-      const match = submission?.providerItemId ? findTurnItem(page, submission.providerItemId) : undefined
-      if (match) {
-        detail = `（Orca 记录：本轮${match.turn.state === 'completed' ? '已完成' : `状态为 ${match.turn.state ?? '未知'}`}）`
-      } else if (submission?.dispatchState === 'rejected') {
-        detail = '（Orca 拒绝了本轮提交）'
-      }
+      const read = await this.runtime.readAgent(pending.homeChatId, { limit: 30 })
+      this.updateActivityFromRead(read)
+      if (readActivityFrom(read).working) detail = '（当前聊天仍在执行中）'
     } catch (error) {
       this.log('warn', `pending turn check failed: ${formatRuntimeError(error)}`)
     }

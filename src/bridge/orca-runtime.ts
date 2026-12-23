@@ -1,17 +1,19 @@
-// Orca runtime RPC wrapper. Loads Orca's own RuntimeClient from the installed app (in-process
-// require, with the upstream spawn fallback) and exposes typed helpers for the bots.* and
-// agentSession.* methods used by the bridge. Fingerprint rules follow Orca 1.4.316's
-// computeAgentSessionPayloadFingerprint (node-workers-zod-desktop: a6/r6/o6).
-import { spawn } from 'node:child_process'
-import { createHash, randomBytes } from 'node:crypto'
+// Public Orca CLI wrapper. Every Orca interaction goes through documented `orca` CLI commands
+// (`orca bot list|chats|chats open|set`, `orca agent show|read|send|wait|models`) via execFile.
+// It never imports Orca's internal RuntimeClient, reads app.asar files or calls private RPCs.
+import { execFile } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { createRequire } from 'node:module'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, join } from 'node:path'
 import { unrefTimer } from './ilink'
 
 const DEFAULT_TIMEOUT_MS = 15_000
-export const CONVERSATION_COMMAND_TIMEOUT_MS = 195_000
 const SEND_TIMEOUT_MS = 45_000
+const AGENT_MODELS_TIMEOUT_MS = 60_000
+const AGENT_WAIT_CLIENT_GRACE_MS = 15_000
+const MAX_BUFFER_BYTES = 8 * 1024 * 1024
+export const AGENT_READ_MAX_LIMIT = 100
+export const AGENT_WAIT_MAX_SECONDS = 600
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -27,35 +29,7 @@ export class OrcaRuntimeError extends Error {
   }
 }
 
-export interface OrcaRefusal {
-  code: string
-  message?: string
-  details?: Record<string, unknown>
-  [key: string]: unknown
-}
-
-export class OrcaRefusalError extends OrcaRuntimeError {
-  readonly refusal: OrcaRefusal
-
-  constructor(refusal: OrcaRefusal) {
-    super(refusal.code, typeof refusal.message === 'string' && refusal.message ? refusal.message : refusal.code)
-    this.name = 'OrcaRefusalError'
-    this.refusal = refusal
-  }
-
-  get reason(): string | undefined {
-    const reason = this.refusal.details?.reason
-    return typeof reason === 'string' ? reason : undefined
-  }
-}
-
 export function formatRuntimeError(error: unknown): string {
-  if (error instanceof OrcaRefusalError) {
-    const parts = [error.code]
-    if (error.reason) parts.push(error.reason)
-    const head = parts.join('/')
-    return error.message && error.message !== error.code ? `${head}: ${error.message}` : head
-  }
   if (error instanceof OrcaRuntimeError) {
     return error.message && error.message !== error.code ? `${error.code}: ${error.message}` : error.code
   }
@@ -63,26 +37,10 @@ export function formatRuntimeError(error: unknown): string {
   return String(error)
 }
 
-export function isFenceStaleError(error: unknown): boolean {
-  if (!(error instanceof OrcaRefusalError)) return false
-  if (error.code === 'agent_session_checkpoint_stale') return true
-  const reason = error.reason
-  return reason === 'fenceStale' || reason === 'staleFence' || reason === 'fenceMismatch'
-}
-
-export function isRetryableOwnershipError(error: unknown): boolean {
-  if (!(error instanceof OrcaRefusalError)) return false
-  return (
-    error.code === 'agent_session_ownership_unknown' ||
-    error.code === 'agent_session_conflict' ||
-    error.code === 'execution_owner_reconciling'
-  )
-}
-
 const SESSION_NOT_FOUND_CODE =
-  /(?:session[_ -]?(?:not[_ -]?found|unknown|invalid|closed|missing|gone|expired)|unknown[_ -]?session|invalid[_ -]?session|no[_ -]?such[_ -]?session)/
+  /(?:agent_unknown|agent_invalid_id|agent_unavailable|session[_ -]?(?:not[_ -]?found|unknown|invalid|closed|missing|gone|expired)|unknown[_ -]?session)/
 const SESSION_NOT_FOUND_MESSAGE =
-  /(?:session\s+(?:not found|unknown|invalid|closed|missing|gone|expired|does not exist)|unknown session|invalid session|no such session)/i
+  /(?:no agent\s|session\s+(?:not found|unknown|invalid|closed|missing|gone|expired|does not exist)|unknown session|invalid session|no such session)/i
 
 export function isSessionNotFoundError(error: unknown): boolean {
   if (error instanceof OrcaRuntimeError) {
@@ -99,144 +57,244 @@ export function isSessionNotFoundError(error: unknown): boolean {
   return typeof error === 'string' ? SESSION_NOT_FOUND_MESSAGE.test(error) : false
 }
 
-// ---------------------------------------------------------------------------
-// canonicalJson & payload fingerprints (§5.6)
-// ---------------------------------------------------------------------------
-
-export function canonicalJson(value: unknown): string {
-  if (value === null || value === undefined) return 'null'
-  if (typeof value !== 'object') {
-    const encoded = JSON.stringify(value)
-    return encoded === undefined ? 'null' : encoded
-  }
-  if (Array.isArray(value)) {
-    return '[' + value.map((item) => canonicalJson(item)).join(',') + ']'
-  }
-  const record = value as Record<string, unknown>
-  const keys = Object.keys(record)
-    .filter((key) => record[key] !== undefined)
-    .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
-  return '{' + keys.map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`).join(',') + '}'
-}
-
-export function payloadFingerprint(method: string, sessionId: string, fields: Record<string, unknown>): string {
-  const canonical = canonicalJson({ method, sessionId, fields })
-  return createHash('sha256').update(canonical, 'utf8').digest('hex')
-}
-
-/** Operation id format `${13-digit ms}-${32 lowercase hex}`, matching Orca's `vp`. */
+/** Local id for pending-turn bookkeeping (not an Orca operation id). */
 export function createOperationId(now: number = Date.now(), random: (size: number) => Uint8Array = randomBytes): string {
   return `${Math.trunc(now)}-${Buffer.from(random(16)).toString('hex')}`
 }
 
 // ---------------------------------------------------------------------------
-// Fingerprint field builders — one per write method (verified against Orca 1.4.316)
+// CLI process runner
 // ---------------------------------------------------------------------------
 
-export interface TextBlock {
-  type: 'text'
-  text: string
+export interface CliExecOptions {
+  timeoutMs: number
+  signal?: AbortSignal
+  env: NodeJS.ProcessEnv
 }
 
-export interface UserMessageBody {
-  kind: 'message'
-  role: 'user'
-  blocks: TextBlock[]
+export interface CliExecResult {
+  stdout: string
+  stderr: string
+  exitCode: number
 }
 
-export function userTextBody(text: string): UserMessageBody {
-  return { kind: 'message', role: 'user', blocks: [{ type: 'text', text }] }
-}
+export type CliRunner = (
+  command: string,
+  args: readonly string[],
+  options: CliExecOptions
+) => Promise<CliExecResult>
 
-/** `agentSession.send`: fields = {body: xp(body), ...yp(e)}; we only send delivery + body. */
-export function sendFingerprintFields(
-  body: UserMessageBody,
-  delivery: 'queue-if-active' = 'queue-if-active'
-): Record<string, unknown> {
-  return {
-    body: {
-      kind: body.kind,
-      role: body.role,
-      blocks: body.blocks.map((block) => ({ type: block.type, text: block.text }))
-    },
-    delivery
+/** Environment for the spawned public `orca` CLI: local runtime only, never as an Electron runtime. */
+export function buildCliEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const result: NodeJS.ProcessEnv = {}
+  const drop = new Set([
+    'ELECTRON_RUN_AS_NODE',
+    'NODE_OPTIONS',
+    'ORCA_AGENT_SESSION_ID',
+    'ORCA_AGENT_SESSION_SPAWN_TOKEN',
+    'ORCA_TERMINAL_HANDLE',
+    'ORCA_BOT_TOOLS_TOKEN',
+    'ORCA_MCP_TOKEN',
+    'ORCA_ENVIRONMENT',
+    'ORCA_PAIRING_CODE'
+  ])
+  for (const [key, value] of Object.entries(env)) {
+    if (value === undefined) continue
+    if (drop.has(key)) continue
+    result[key] = value
   }
+  return result
 }
 
-/** `agentSession.setOption`: plan `dw` uses fields {key, value}. */
-export function setOptionFingerprintFields(key: string, value: string): Record<string, unknown> {
-  return { key, value }
+export interface CliPathOptions {
+  platform?: NodeJS.Platform
+  execPath?: string
+  env?: NodeJS.ProcessEnv
+  cliCommand?: string
 }
 
-/**
- * `agentSession.conversationCommand`: plan `cw` / shared fields builder `Me`:
- * `{command, ...(instructions ? {instructions} : {}), ...(delivery ? {delivery} : {})}`.
- * Note: `/clear` is checked by host plan `gT` with fields `{command}` (instructions are never
- * allowed on clear), while compact goes through `CT`/`cw` which includes instructions.
- */
-export function conversationCommandFingerprintFields(
-  command: 'clear' | 'compact',
-  instructions?: string,
-  delivery?: 'queue-if-active'
-): Record<string, unknown> {
-  const fields: Record<string, unknown> = { command }
-  if (instructions) fields.instructions = instructions
-  if (delivery) fields.delivery = delivery
-  return fields
-}
-
-/** `agentSession.cancel`: fields {turnId?, scope?, taskId?, prompt?} — we send turnId only. */
-export function cancelFingerprintFields(params: { turnId?: string; scope?: string; taskId?: string; prompt?: string }): Record<string, unknown> {
-  const fields: Record<string, unknown> = {}
-  if (params.turnId !== undefined) fields.turnId = params.turnId
-  if (params.scope) fields.scope = params.scope
-  if (params.taskId) fields.taskId = params.taskId
-  if (params.prompt) fields.prompt = params.prompt
-  return fields
-}
-
-/** `agentSession.queuedMessageDelete`: plan `qF` uses fields {messageId}. */
-export function queuedMessageDeleteFingerprintFields(messageId: string): Record<string, unknown> {
-  return { messageId }
-}
-
-export interface RuntimeEnvelope {
-  sessionId: string
-  clientOperationId: string
-  expectedRuntimeFence: number
-  payloadFingerprint: string
-}
-
-export function buildEnvelope(
-  method: string,
-  sessionId: string,
-  fence: number,
-  fields: Record<string, unknown>,
-  operationId: string
-): RuntimeEnvelope {
-  if (!Number.isInteger(fence) || fence <= 0) {
-    throw new OrcaRuntimeError('invalid_fence', 'Unable to confirm the current Orca session runtime fence')
+/** Ordered candidates for the public `orca` CLI executable. */
+export function resolveCliCandidates(options: CliPathOptions = {}): string[] {
+  const platform = options.platform ?? process.platform
+  const env = options.env ?? process.env
+  const execPath = options.execPath ?? process.execPath
+  const candidates: string[] = []
+  const add = (value: string | undefined): void => {
+    const trimmed = (value ?? '').trim()
+    if (trimmed && !candidates.includes(trimmed)) candidates.push(trimmed)
   }
-  if (!operationId || operationId.trim() !== operationId || operationId.length > 512) {
-    throw new OrcaRuntimeError('invalid_operation_id', 'Operation id must be a non-empty trimmed string')
+  add(options.cliCommand)
+  add(env.ORCA_CLI_COMMAND)
+  const binary = platform === 'win32' ? 'orca.exe' : 'orca'
+  const resources = env.ORCA_APP_RESOURCES_PATH?.trim()
+  if (resources) {
+    const candidate = join(resources, 'bin', binary)
+    if (existsSync(candidate)) add(candidate)
   }
-  return {
-    sessionId,
-    clientOperationId: operationId,
-    expectedRuntimeFence: fence,
-    payloadFingerprint: payloadFingerprint(method, sessionId, fields)
+  if (platform === 'win32') {
+    const candidate = join(dirname(execPath), 'resources', 'bin', binary)
+    if (existsSync(candidate)) add(candidate)
+    add('orca')
+    add('orca.exe')
+  } else if (platform === 'darwin') {
+    const candidate = join(dirname(execPath), '..', 'Resources', 'bin', binary)
+    if (existsSync(candidate)) add(candidate)
+    add('orca')
+  } else {
+    const candidate = join(dirname(execPath), 'resources', 'bin', binary)
+    if (existsSync(candidate)) add(candidate)
+    add('orca')
+    add('orca-ide')
+    add('orca-dev')
   }
+  return candidates
 }
 
-// ---------------------------------------------------------------------------
-// Payload normalization
-// ---------------------------------------------------------------------------
+function spawnErrorCode(error: unknown): string | undefined {
+  const code = (error as { code?: unknown } | null)?.code
+  return typeof code === 'string' ? code : undefined
+}
+
+const execCliFile: CliRunner = (command, args, options) =>
+  new Promise<CliExecResult>((resolvePromise, rejectPromise) => {
+    let settled = false
+    let timedOut = false
+    let aborted = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let child: ReturnType<typeof execFile> | undefined
+    let onAbort: () => void = () => undefined
+    const finish = (error: Error | null, value?: CliExecResult): void => {
+      if (settled) return
+      settled = true
+      if (timer) clearTimeout(timer)
+      options.signal?.removeEventListener('abort', onAbort)
+      if (error) rejectPromise(error)
+      else resolvePromise(value ?? { stdout: '', stderr: '', exitCode: 0 })
+    }
+    onAbort = (): void => {
+      aborted = true
+      try {
+        child?.kill()
+      } catch {
+        // ignore
+      }
+    }
+    try {
+      child = execFile(
+        command,
+        [...args],
+        {
+          env: options.env,
+          encoding: 'utf8',
+          windowsHide: true,
+          maxBuffer: MAX_BUFFER_BYTES
+        },
+        (error, stdout, stderr) => {
+          if (timedOut) {
+            finish(new OrcaRuntimeError('timeout', `orca ${args.slice(0, 2).join(' ')} timed out after ${options.timeoutMs}ms`))
+            return
+          }
+          if (aborted || options.signal?.aborted) {
+            finish(new OrcaRuntimeError('aborted', 'Orca CLI call was canceled'))
+            return
+          }
+          if (error) {
+            const code = spawnErrorCode(error)
+            if (code) {
+              const wrapped = new Error(`Failed to start orca CLI: ${error.message}`) as Error & { code?: string }
+              wrapped.code = code
+              finish(wrapped)
+              return
+            }
+            const exitCode = typeof error.code === 'number' ? error.code : 1
+            finish(null, { stdout: String(stdout ?? ''), stderr: String(stderr ?? ''), exitCode })
+            return
+          }
+          finish(null, { stdout: String(stdout ?? ''), stderr: String(stderr ?? ''), exitCode: 0 })
+        }
+      )
+    } catch (error) {
+      finish(error instanceof Error ? error : new Error(String(error)))
+      return
+    }
+    timer = setTimeout(() => {
+      timedOut = true
+      try {
+        child?.kill()
+      } catch {
+        // ignore
+      }
+      finish(new OrcaRuntimeError('timeout', `orca ${args.slice(0, 2).join(' ')} timed out after ${options.timeoutMs}ms`))
+    }, Math.max(1, options.timeoutMs))
+    unrefTimer(timer)
+    if (options.signal) {
+      if (options.signal.aborted) onAbort()
+      else options.signal.addEventListener('abort', onAbort, { once: true })
+    }
+  })
 
 function asRecord(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : {}
 }
+
+function parseJsonOutput(stdout: string): unknown {
+  const trimmed = stdout.trim()
+  if (!trimmed) return undefined
+  try {
+    return JSON.parse(trimmed)
+  } catch {
+    const start = trimmed.indexOf('{')
+    const end = trimmed.lastIndexOf('}')
+    if (start >= 0 && end > start) {
+      try {
+        return JSON.parse(trimmed.slice(start, end + 1))
+      } catch {
+        return undefined
+      }
+    }
+    return undefined
+  }
+}
+
+/** Parse the CLI's `--json` envelope: `{ ok: true, result }` or `{ ok: false, error }`. */
+export function unwrapCliEnvelope(stdout: string, stderr: string, exitCode: number, label: string): Record<string, unknown> {
+  const parsed = parseJsonOutput(stdout)
+  if (parsed === undefined) {
+    const detail = stderr.trim() ? `: ${stderr.trim().slice(0, 300)}` : ''
+    const code = exitCode === 0 ? 'invalid_response' : 'runtime_error'
+    throw new OrcaRuntimeError(
+      code,
+      exitCode === 0
+        ? `${label} returned invalid JSON`
+        : `${label} exited ${exitCode}${detail}`
+    )
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new OrcaRuntimeError('invalid_response', `${label} returned a non-object response`)
+  }
+  const envelope = parsed as Record<string, unknown>
+  if (envelope.ok === false) {
+    const error = asRecord(envelope.error)
+    const code = typeof error.code === 'string' && error.code ? error.code : 'cli_error'
+    const message = typeof error.message === 'string' && error.message ? error.message : `${label} failed`
+    throw new OrcaRuntimeError(code, message)
+  }
+  if ('result' in envelope) {
+    const result = envelope.result
+    if (result === undefined || result === null) return {}
+    if (typeof result !== 'object' || Array.isArray(result)) {
+      throw new OrcaRuntimeError('invalid_response', `${label} returned a non-object result`)
+    }
+    return result as Record<string, unknown>
+  }
+  return envelope
+}
+
+// ---------------------------------------------------------------------------
+// Payload normalization
+// ---------------------------------------------------------------------------
 
 export function parsePaneKey(paneKey: unknown): string | null {
   if (typeof paneKey !== 'string') return null
@@ -270,7 +328,6 @@ export interface AgentPlace {
   state?: string
   paneKey?: string
   title?: string
-  workdir?: string
   workspace?: string
   updatedAt?: number
 }
@@ -296,80 +353,79 @@ export interface ModelOption {
   defaultEffort?: string
 }
 
-export interface SessionOptions {
+export interface AgentModelsResult {
+  agent: string
   models: ModelOption[]
-  current: { model?: string; effort?: string; [key: string]: unknown }
-  listedModelIds: string[]
-  conversationCommands: string[]
-  compactInstructions: boolean
   raw: Record<string, unknown>
 }
 
-export interface HistoryCursor {
-  epoch: string
-  sequence: number
-}
+export type AgentReadState = 'working' | 'blocked' | 'waiting' | 'done'
 
-export interface JournalItem {
-  itemId: string
-  sequence?: number
-  revision?: number
-  observedAt?: number
-  shortened?: boolean
-  body?: Record<string, unknown>
-  turnScope?: { kind?: string; turnItemId?: string }
-  [key: string]: unknown
-}
-
-export interface TurnBody {
-  kind?: string
-  turnId?: string
+export interface AgentReadTool {
+  name: string
   state?: string
-  outcome?: string
-  userItemId?: string
-  [key: string]: unknown
 }
 
-export interface SubmissionRow {
-  clientMessageId?: string
-  clientOperationId?: string
-  queuedMessageId?: string
-  dispatchState?: string
-  fence?: number
-  providerItemId?: string | null
-  payloadFingerprint?: string
-  reason?: string
-  rejection?: { code?: string; message?: string; details?: Record<string, unknown> }
-  [key: string]: unknown
+export type AgentReadEntry =
+  | { kind: 'message'; role: string; text: string; tools?: AgentReadTool[]; shortened?: true }
+  | { kind: 'tool'; name: string; state?: string; shortened?: true }
+  | { kind: 'approval' | 'question'; text: string; pending: boolean; shortened?: true }
+  | { kind: 'error'; text: string; shortened?: true }
+
+export interface AgentReadResult {
+  orcaSessionId: string
+  kind?: string
+  agent?: string
+  source?: string
+  state?: AgentReadState
+  entries: AgentReadEntry[]
+  limited: boolean
+  raw: Record<string, unknown>
 }
 
-export interface QueuedMessageRow {
-  messageId?: string
-  clientMessageId?: string
-  [key: string]: unknown
+export type AgentSendDelivery = 'admitted_queued' | 'admitted_submitted'
+
+export interface AgentSendReceipt {
+  orcaSessionId: string
+  requestId: string
+  delivery: AgentSendDelivery
+  operationId?: string
+  chat: Record<string, unknown>
 }
 
-export interface HistoryRequest {
-  direction: 'tail' | 'before' | 'after'
-  limit?: number
-  cursor?: HistoryCursor
-  fromSequence?: number
+export interface AgentSendAccepted {
+  status: 'accepted'
+  receipt: AgentSendReceipt
 }
 
-export interface HistoryPage {
-  actionablePromptIds: unknown[]
-  direction?: string
-  fence: number
-  hasNewer?: boolean
-  hasOlder?: boolean
-  items: JournalItem[]
-  latestTurn: { itemId: string; turn: TurnBody } | null
-  queuedMessages: QueuedMessageRow[]
-  sessionId?: string
-  submissions: SubmissionRow[]
-  working: boolean
-  window?: { oldest?: HistoryCursor; newest?: HistoryCursor; nextCursor?: HistoryCursor }
-  [key: string]: unknown
+export type AgentWaitResult =
+  | {
+      status: 'done'
+      requestId: string
+      orcaSessionId?: string
+      turn: 'own' | 'shared'
+      outcome: 'success' | 'failure' | 'cancellation'
+    }
+  | {
+      status: 'timed_out'
+      requestId: string
+      orcaSessionId?: string
+      stage: 'queued' | 'submitted' | 'turn_running'
+      blockedOn?: 'question' | 'permission'
+    }
+  | { status: 'unproven'; requestId: string; orcaSessionId?: string; reason: string }
+  | { status: 'fenced'; requestId: string; orcaSessionId?: string; reason: string }
+  | { status: 'refused'; requestId: string; orcaSessionId?: string; reason: string; message?: string }
+
+export interface BotSetDefaultsParams {
+  bot: string
+  model?: string
+  effort?: string
+}
+
+export interface BotSetDefaultsResult {
+  bot: Record<string, unknown>
+  raw: Record<string, unknown>
 }
 
 function normalizeLocalBot(value: unknown): LocalBot | null {
@@ -383,7 +439,7 @@ function normalizeLocalBot(value: unknown): LocalBot | null {
     name: record.name,
     agent: typeof record.agent === 'string' ? record.agent : '',
     paused: record.paused === true,
-    ...(record.linked === true ? { linked: true } : {}),
+    ...(record.linked === true || (Array.isArray(record.linked) && record.linked.length > 0) ? { linked: true } : {}),
     hasHomeChat
   }
 }
@@ -462,7 +518,69 @@ export function normalizeAgentShow(payload: unknown): AgentShowResult {
   }
 }
 
-export function normalizeSessionOptions(payload: unknown): SessionOptions {
+function normalizeReadState(value: unknown): AgentReadState | undefined {
+  return value === 'working' || value === 'blocked' || value === 'waiting' || value === 'done' ? value : undefined
+}
+
+function normalizeReadEntry(value: unknown): AgentReadEntry | null {
+  const record = asRecord(value)
+  const shortened = record.shortened === true ? ({ shortened: true } as const) : {}
+  const kind = record.kind
+  if (kind === 'message') {
+    if (typeof record.role !== 'string' || typeof record.text !== 'string') return null
+    const tools: AgentReadTool[] = []
+    for (const rawTool of Array.isArray(record.tools) ? record.tools : []) {
+      const tool = asRecord(rawTool)
+      if (typeof tool.name !== 'string' || !tool.name) continue
+      tools.push({ name: tool.name, ...(typeof tool.state === 'string' ? { state: tool.state } : {}) })
+    }
+    return {
+      kind: 'message',
+      role: record.role,
+      text: record.text,
+      ...(tools.length > 0 ? { tools } : {}),
+      ...shortened
+    }
+  }
+  if (kind === 'tool') {
+    if (typeof record.name !== 'string' || !record.name) return null
+    return { kind: 'tool', name: record.name, ...(typeof record.state === 'string' ? { state: record.state } : {}), ...shortened }
+  }
+  if (kind === 'approval' || kind === 'question') {
+    return {
+      kind,
+      text: typeof record.text === 'string' ? record.text : '',
+      pending: record.pending === true,
+      ...shortened
+    }
+  }
+  if (kind === 'error') {
+    return { kind: 'error', text: typeof record.text === 'string' ? record.text : '', ...shortened }
+  }
+  return null
+}
+
+export function normalizeAgentRead(payload: unknown, expectedSessionId: string): AgentReadResult {
+  const record = asRecord(payload)
+  const entries: AgentReadEntry[] = []
+  for (const rawEntry of Array.isArray(record.entries) ? record.entries : []) {
+    const entry = normalizeReadEntry(rawEntry)
+    if (entry) entries.push(entry)
+  }
+  const state = normalizeReadState(record.state)
+  return {
+    orcaSessionId: typeof record.orcaSessionId === 'string' && record.orcaSessionId ? record.orcaSessionId : expectedSessionId,
+    ...(typeof record.kind === 'string' ? { kind: record.kind } : {}),
+    ...(typeof record.agent === 'string' ? { agent: record.agent } : {}),
+    ...(typeof record.source === 'string' ? { source: record.source } : {}),
+    ...(state ? { state } : {}),
+    entries,
+    limited: record.limited === true,
+    raw: record
+  }
+}
+
+export function normalizeAgentModels(payload: unknown): AgentModelsResult {
   const record = asRecord(payload)
   const rawModels = Array.isArray(record.models) ? record.models : []
   const models: ModelOption[] = []
@@ -485,580 +603,238 @@ export function normalizeSessionOptions(payload: unknown): SessionOptions {
       ...(typeof model.defaultEffort === 'string' && model.defaultEffort ? { defaultEffort: model.defaultEffort } : {})
     })
   }
-  const current = asRecord(record.current)
   return {
+    agent: typeof record.agent === 'string' ? record.agent : '',
     models,
-    current: {
-      ...current,
-      ...(typeof current.model === 'string' ? { model: current.model } : {}),
-      ...(typeof current.effort === 'string' ? { effort: current.effort } : {})
-    },
-    listedModelIds: Array.isArray(record.listedModelIds)
-      ? record.listedModelIds.filter((id): id is string => typeof id === 'string')
-      : [],
-    conversationCommands: Array.isArray(record.conversationCommands)
-      ? record.conversationCommands.filter((cmd): cmd is string => typeof cmd === 'string')
-      : [],
-    compactInstructions: record.compactInstructions === true,
     raw: record
   }
 }
 
-function normalizeJournalItem(value: unknown): JournalItem | null {
-  if (value === null || value === undefined) return null
-  const record = asRecord(value)
-  if (typeof record.itemId !== 'string' || !record.itemId) return null
-  const turnScope = asRecord(record.turnScope)
-  return {
-    ...record,
-    itemId: record.itemId,
-    ...(typeof record.sequence === 'number' ? { sequence: record.sequence } : {}),
-    ...(record.shortened === true ? { shortened: true } : {}),
-    ...(record.body !== undefined ? { body: asRecord(record.body) } : {}),
-    ...(Object.keys(turnScope).length > 0
-      ? {
-          turnScope: {
-            ...(typeof turnScope.kind === 'string' ? { kind: turnScope.kind } : {}),
-            ...(typeof turnScope.turnItemId === 'string' ? { turnItemId: turnScope.turnItemId } : {})
-          }
-        }
-      : {})
-  }
+function normalizeDelivery(value: unknown): AgentSendDelivery {
+  return value === 'admitted_submitted' ? 'admitted_submitted' : 'admitted_queued'
 }
 
-export function normalizeHistoryPage(payload: unknown, expectedSessionId: string): HistoryPage {
+export function normalizeAgentSend(payload: unknown, fallbackSessionId: string): AgentSendAccepted {
   const record = asRecord(payload)
-  if (record.ok !== true) throw new OrcaRuntimeError('invalid_response', 'agentSession.history did not return ok')
-  const page = asRecord(record.page)
-  if (Object.keys(page).length === 0) throw new OrcaRuntimeError('invalid_response', 'agentSession.history returned no page')
-  if (page.sessionId !== expectedSessionId) {
-    throw new OrcaRuntimeError('invalid_response', 'agentSession.history returned a page for another session')
+  if (record.status !== 'accepted') {
+    throw new OrcaRuntimeError('invalid_response', 'orca agent send did not accept the message')
   }
-  const items: JournalItem[] = []
-  for (const entry of Array.isArray(page.items) ? page.items : []) {
-    const item = normalizeJournalItem(entry)
-    if (item) items.push(item)
-  }
-  const submissions: SubmissionRow[] = Array.isArray(page.submissions)
-    ? (page.submissions.filter((row) => row && typeof row === 'object' && !Array.isArray(row)) as SubmissionRow[])
-    : []
-  const queuedMessages: QueuedMessageRow[] = Array.isArray(page.queuedMessages)
-    ? (page.queuedMessages.filter((row) => row && typeof row === 'object' && !Array.isArray(row)) as QueuedMessageRow[])
-    : []
-  const rawLatest = asRecord(page.latestTurn)
-  const latestTurn =
-    typeof rawLatest.itemId === 'string' && Object.keys(asRecord(rawLatest.turn)).length > 0
-      ? { itemId: rawLatest.itemId, turn: asRecord(rawLatest.turn) as TurnBody }
-      : null
-  const rawWindow = asRecord(page.window)
-  const cursorOf = (value: unknown): HistoryCursor | undefined => {
-    const cursor = asRecord(value)
-    return typeof cursor.epoch === 'string' && typeof cursor.sequence === 'number'
-      ? { epoch: cursor.epoch, sequence: cursor.sequence }
-      : undefined
-  }
-  const oldest = cursorOf(rawWindow.oldest)
-  const newest = cursorOf(rawWindow.newest)
-  const nextCursor = cursorOf(rawWindow.nextCursor)
+  const receipt = asRecord(record.receipt)
+  const requestId = typeof receipt.requestId === 'string' ? receipt.requestId : ''
+  if (!requestId) throw new OrcaRuntimeError('invalid_response', 'orca agent send returned no request id')
+  const chat = asRecord(receipt.chat)
+  const operationId = typeof chat.operationId === 'string' ? chat.operationId : undefined
   return {
-    ...page,
-    actionablePromptIds: Array.isArray(page.actionablePromptIds) ? page.actionablePromptIds : [],
-    fence: typeof page.fence === 'number' ? page.fence : 0,
-    items,
-    latestTurn,
-    queuedMessages,
-    submissions,
-    working: page.working === true,
-    ...(oldest || newest || nextCursor
-      ? {
-          window: {
-            ...(oldest ? { oldest } : {}),
-            ...(newest ? { newest } : {}),
-            ...(nextCursor ? { nextCursor } : {})
-          }
-        }
-      : {})
+    status: 'accepted',
+    receipt: {
+      orcaSessionId:
+        typeof receipt.orcaSessionId === 'string' && receipt.orcaSessionId
+          ? receipt.orcaSessionId
+          : fallbackSessionId,
+      requestId,
+      delivery: normalizeDelivery(receipt.delivery),
+      ...(operationId ? { operationId } : {}),
+      chat
+    }
   }
+}
+
+export function normalizeAgentWait(payload: unknown, requestId: string): AgentWaitResult {
+  const record = asRecord(payload)
+  const status = record.status
+  const base = {
+    requestId: typeof record.requestId === 'string' && record.requestId ? record.requestId : requestId,
+    ...(typeof record.orcaSessionId === 'string' ? { orcaSessionId: record.orcaSessionId } : {})
+  }
+  if (status === 'done') {
+    return {
+      status: 'done',
+      ...base,
+      turn: record.turn === 'shared' ? 'shared' : 'own',
+      outcome:
+        record.outcome === 'failure' || record.outcome === 'cancellation' ? record.outcome : 'success'
+    }
+  }
+  if (status === 'timed_out') {
+    const stage =
+      record.stage === 'queued' || record.stage === 'submitted' ? record.stage : 'turn_running'
+    return {
+      status: 'timed_out',
+      ...base,
+      stage,
+      ...(record.blockedOn === 'question' || record.blockedOn === 'permission' ? { blockedOn: record.blockedOn } : {})
+    }
+  }
+  if (status === 'unproven' || status === 'fenced') {
+    return {
+      status,
+      ...base,
+      reason: typeof record.reason === 'string' ? record.reason : 'unknown'
+    }
+  }
+  if (status === 'refused') {
+    return {
+      status: 'refused',
+      ...base,
+      reason: typeof record.reason === 'string' ? record.reason : 'refused',
+      ...(typeof record.message === 'string' ? { message: record.message } : {})
+    }
+  }
+  throw new OrcaRuntimeError('invalid_response', 'orca agent wait returned an unknown status')
+}
+
+export function orcaSessionAddress(chatId: string): string {
+  const trimmed = chatId.trim()
+  const withoutChat = trimmed.startsWith('chat:') ? trimmed.slice('chat:'.length) : trimmed
+  return withoutChat.startsWith('orca_session_id:') ? withoutChat : `orca_session_id:${withoutChat}`
 }
 
 // ---------------------------------------------------------------------------
-// RuntimeClient loading & spawn fallback
+// Runtime
 // ---------------------------------------------------------------------------
 
-export interface RuntimeClientResponse {
-  id?: string
-  ok?: boolean
-  result?: unknown
-  _meta?: unknown
-  error?: { code?: string; message?: string }
-}
-
-export interface RuntimeClientLike {
-  call(method: string, params: Record<string, unknown>, options?: { timeoutMs?: number }): Promise<RuntimeClientResponse>
-}
-
-export const RUNTIME_SPAWN_SCRIPT = `
-const { readFileSync } = require('node:fs');
-const { RuntimeClient } = require(process.argv[1]);
-const { method, params, timeoutMs } = JSON.parse(readFileSync(0, 'utf8'));
-new RuntimeClient().call(method, params, { timeoutMs }).then(
-  response => process.stdout.write(JSON.stringify(response)),
-  error => process.stdout.write(JSON.stringify({
-    ok: false, error: { code: error && error.code, message: error && error.message }
-  }))
-);
-`
-
-export function buildSpawnEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  const result: NodeJS.ProcessEnv = {}
-  for (const [key, value] of Object.entries(env)) {
-    if (value === undefined) continue
-    if (key === 'NODE_OPTIONS') continue
-    if (key.startsWith('ORCA_') && key !== 'ORCA_CLI_COMMAND') continue
-    result[key] = value
-  }
-  result.ELECTRON_RUN_AS_NODE = '1'
-  return result
-}
-
-export interface OrcaPathOptions {
-  platform?: NodeJS.Platform
-  execPath?: string
-  resourcesPath?: string
-  clientPath?: string
-}
-
-/** Locate the installed app's `app.asar.unpacked/out/cli/runtime/client.js`. */
-export function resolveOrcaRuntimePaths(options: OrcaPathOptions = {}): { clientPath?: string; execPath: string } {
-  const platform = options.platform ?? process.platform
-  const execPath = options.execPath ?? process.execPath
-  if (options.clientPath && existsSync(options.clientPath)) return { clientPath: options.clientPath, execPath }
-  const resourceCandidates: string[] = []
-  const runtimeResources = options.resourcesPath ?? (process as { resourcesPath?: string }).resourcesPath
-  if (runtimeResources) resourceCandidates.push(runtimeResources)
-  if (platform === 'darwin') resourceCandidates.push(join(dirname(execPath), '..', 'Resources'))
-  resourceCandidates.push(join(dirname(execPath), 'resources'))
-  resourceCandidates.push(join(dirname(execPath), 'Resources'))
-  const seen = new Set<string>()
-  for (const candidate of resourceCandidates) {
-    const resolved = resolve(candidate)
-    if (seen.has(resolved)) continue
-    seen.add(resolved)
-    const clientPath = join(resolved, 'app.asar.unpacked', 'out', 'cli', 'runtime', 'client.js')
-    if (existsSync(clientPath)) return { clientPath, execPath }
-  }
-  return { execPath }
-}
-
-function loadInProcessClient(clientPath: string): RuntimeClientLike {
-  const require = createRequire(import.meta.url)
-  const moduleRecord = require(clientPath) as { RuntimeClient?: new () => RuntimeClientLike }
-  if (!moduleRecord || typeof moduleRecord.RuntimeClient !== 'function') {
-    throw new OrcaRuntimeError('runtime_unavailable', 'RuntimeClient export not found in Orca runtime client module')
-  }
-  return new moduleRecord.RuntimeClient()
-}
-
-export interface SpawnedProcessLike {
-  stdin: { write(chunk: string, callback?: (error?: Error | null) => void): unknown; end(): unknown } | null
-  stdout: { on(event: 'data', listener: (chunk: Buffer | string) => void): unknown } | null
-  stderr: { on(event: 'data', listener: (chunk: Buffer | string) => void): unknown } | null
-  on(event: 'error', listener: (error: Error) => void): unknown
-  on(event: 'close', listener: (code: number | null, signal: NodeJS.Signals | null) => void): unknown
-  kill(signal?: NodeJS.Signals): unknown
-}
-
-export type SpawnLike = (
-  command: string,
-  args: readonly string[],
-  options: { env: NodeJS.ProcessEnv; stdio: Array<'pipe' | 'ignore'>; windowsHide: boolean }
-) => SpawnedProcessLike
-
-export interface SpawnRuntimeCallOptions {
-  spawnImpl?: SpawnLike
-  execPath: string
-  clientPath: string
+export interface OrcaRuntimeOptions {
+  runner?: CliRunner
+  cliCommand?: string
   env?: NodeJS.ProcessEnv
+  execPath?: string
+  platform?: NodeJS.Platform
+  defaultTimeoutMs?: number
+  log?: (line: string) => void
 }
 
-export function spawnRuntimeCall(
-  options: SpawnRuntimeCallOptions,
-  method: string,
-  params: Record<string, unknown>,
-  timeoutMs: number
-): Promise<Record<string, unknown>> {
-  const spawnFn = options.spawnImpl ?? (spawn as unknown as SpawnLike)
-  return new Promise<Record<string, unknown>>((resolvePromise, rejectPromise) => {
-    let settled = false
-    let timer: ReturnType<typeof setTimeout> | undefined
-    let stdout = ''
-    let stderr = ''
-    const finish = (error: Error | null, value?: Record<string, unknown>): void => {
-      if (settled) return
-      settled = true
-      if (timer) clearTimeout(timer)
-      if (error) rejectPromise(error)
-      else resolvePromise(value ?? {})
-    }
-    let child: SpawnedProcessLike
-    try {
-      child = spawnFn(options.execPath, ['-e', RUNTIME_SPAWN_SCRIPT, options.clientPath], {
-        env: buildSpawnEnv(options.env ?? process.env),
-        stdio: ['pipe', 'pipe', 'pipe'],
-        windowsHide: true
-      })
-    } catch (error) {
-      rejectPromise(new OrcaRuntimeError('runtime_unavailable', `Failed to spawn Orca runtime client: ${String(error)}`))
-      return
-    }
-    timer = setTimeout(() => {
-      try {
-        child.kill()
-      } catch {
-        // ignore
-      }
-      finish(new OrcaRuntimeError('timeout', `${method} timed out after ${timeoutMs}ms`))
-    }, Math.max(1, timeoutMs + 5000))
-    unrefTimer(timer)
-    child.stdout?.on('data', (chunk) => {
-      stdout += String(chunk)
-    })
-    child.stderr?.on('data', (chunk) => {
-      stderr += String(chunk)
-    })
-    child.on('error', (error) => {
-      finish(new OrcaRuntimeError('runtime_unavailable', `Failed to spawn Orca runtime client: ${error.message}`))
-    })
-    child.on('close', (code) => {
-      const trimmed = stdout.trim()
-      if (!trimmed) {
-        const detail = stderr.trim() ? `: ${stderr.trim().slice(0, 200)}` : ''
-        finish(new OrcaRuntimeError('runtime_unavailable', `Orca runtime client exited ${code ?? 'null'}${detail}`))
-        return
-      }
-      let parsed: unknown
-      try {
-        parsed = JSON.parse(trimmed)
-      } catch {
-        finish(new OrcaRuntimeError('invalid_response', 'Orca runtime client returned invalid JSON'))
-        return
-      }
-      try {
-        finish(null, unwrapClientResponse(parsed))
-      } catch (error) {
-        finish(error instanceof Error ? error : new Error(String(error)))
-      }
-    })
-    try {
-      child.stdin?.write(JSON.stringify({ method, params, timeoutMs }))
-      child.stdin?.end()
-    } catch (error) {
-      finish(new OrcaRuntimeError('runtime_unavailable', `Failed to write Orca runtime request: ${String(error)}`))
-    }
-  })
+export interface ReadAgentOptions {
+  limit?: number
+  timeoutMs?: number
+  signal?: AbortSignal
 }
-
-function mapTransportError(error: unknown): OrcaRuntimeError {
-  if (error instanceof OrcaRuntimeError) return error
-  const record = asRecord(error)
-  const code = typeof record.code === 'string' && record.code ? record.code : 'runtime_error'
-  const message =
-    typeof record.message === 'string' && record.message ? record.message : error instanceof Error ? error.message : String(error)
-  return new OrcaRuntimeError(code, message)
-}
-
-function unwrapClientResponse(raw: unknown): Record<string, unknown> {
-  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
-    throw new OrcaRuntimeError('invalid_response', 'RuntimeClient returned a non-object response')
-  }
-  const response = raw as Record<string, unknown>
-  if (response.ok === false) {
-    const error = asRecord(response.error)
-    const code = typeof error.code === 'string' && error.code ? error.code : 'rpc_error'
-    const message = typeof error.message === 'string' && error.message ? error.message : 'Orca runtime call failed'
-    throw new OrcaRuntimeError(code, message)
-  }
-  if ('result' in response) {
-    const result = response.result
-    if (result === undefined || result === null) return {}
-    if (typeof result !== 'object' || Array.isArray(result)) {
-      throw new OrcaRuntimeError('invalid_response', 'Orca runtime returned a non-object result')
-    }
-    return result as Record<string, unknown>
-  }
-  return response
-}
-
-function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
-  return new Promise<T>((resolvePromise, rejectPromise) => {
-    let settled = false
-    const timer = setTimeout(() => {
-      if (settled) return
-      settled = true
-      rejectPromise(new OrcaRuntimeError('timeout', `${label} timed out after ${timeoutMs}ms`))
-    }, Math.max(1, timeoutMs))
-    unrefTimer(timer)
-    promise.then(
-      (value) => {
-        if (settled) return
-        settled = true
-        clearTimeout(timer)
-        resolvePromise(value)
-      },
-      (error: unknown) => {
-        if (settled) return
-        settled = true
-        clearTimeout(timer)
-        rejectPromise(error)
-      }
-    )
-  })
-}
-
-// ---------------------------------------------------------------------------
-// Typed request/response shapes
-// ---------------------------------------------------------------------------
 
 export interface SendMessageParams {
-  sessionId: string
-  fence: number
+  chatId: string
   text: string
-  operationId: string
   timeoutMs?: number
+  signal?: AbortSignal
 }
 
-export interface SendMessageResult {
-  clientMessageId: string
-  value: Record<string, unknown>
-}
-
-export interface SetOptionParams {
-  sessionId: string
-  fence: number
-  key: string
-  value: string
-  operationId: string
+export interface WaitForSendParams {
+  requestId: string
   timeoutMs?: number
-}
-
-export interface SetOptionResult {
-  key: string
-  value: string
-  options: Record<string, unknown>
-}
-
-export interface ConversationCommandParams {
-  sessionId: string
-  fence: number
-  command: 'clear' | 'compact'
-  instructions?: string
-  operationId: string
-  timeoutMs?: number
-}
-
-export interface ConversationCommandResult {
-  command: string
-  state: string
-  error?: string
-  replacementSessionId?: string
-  value: Record<string, unknown>
-}
-
-export interface CancelTurnParams {
-  sessionId: string
-  fence: number
-  turnId: string
-  operationId: string
-  timeoutMs?: number
-}
-
-export interface CancelResult {
-  cancelled: boolean
-  turnId?: string
-}
-
-export interface DeleteQueuedParams {
-  sessionId: string
-  fence: number
-  messageId: string
-  operationId: string
-  timeoutMs?: number
-}
-
-export interface QueuedDeleteResult {
-  deleted: boolean
-  messageId: string
-  disposition?: string
+  signal?: AbortSignal
 }
 
 export interface OrcaRuntimeApi {
-  call(method: string, params: Record<string, unknown>, options?: { timeoutMs?: number }): Promise<Record<string, unknown>>
   listLocalBots(): Promise<LocalBot[]>
   listBotChats(botId: string, all?: boolean): Promise<{ bot?: string; chats: BotChat[] }>
   openChat(botName: string, chatId: string): Promise<void>
   showSession(chatId: string): Promise<AgentShowResult>
   resolveNativeSessionId(chatId: string): Promise<{ nativeSid: string; fromPaneKey: boolean }>
-  getOptions(sessionId: string, options?: { timeoutMs?: number }): Promise<SessionOptions>
-  getHistory(sessionId: string, request: HistoryRequest, options?: { timeoutMs?: number }): Promise<HistoryPage>
-  getItem(sessionId: string, itemId: string): Promise<JournalItem | null>
-  sendMessage(params: SendMessageParams): Promise<SendMessageResult>
-  setOption(params: SetOptionParams): Promise<SetOptionResult>
-  conversationCommand(params: ConversationCommandParams): Promise<ConversationCommandResult>
-  cancelTurn(params: CancelTurnParams): Promise<CancelResult>
-  deleteQueuedMessage(params: DeleteQueuedParams): Promise<QueuedDeleteResult>
-}
-
-export type RuntimeCallImpl = (
-  method: string,
-  params: Record<string, unknown>,
-  options: { timeoutMs: number }
-) => Promise<Record<string, unknown>>
-
-export interface OrcaRuntimeOptions extends OrcaPathOptions {
-  callImpl?: RuntimeCallImpl
-  clientFactory?: (clientPath: string) => RuntimeClientLike
-  spawnImpl?: SpawnLike
-  env?: NodeJS.ProcessEnv
-  defaultTimeoutMs?: number
-  log?: (line: string) => void
+  readAgent(chatId: string, options?: ReadAgentOptions): Promise<AgentReadResult>
+  sendMessage(params: SendMessageParams): Promise<AgentSendAccepted>
+  waitForSend(params: WaitForSendParams): Promise<AgentWaitResult>
+  getAgentModels(agent: string): Promise<AgentModelsResult>
+  setBotDefaults(params: BotSetDefaultsParams): Promise<BotSetDefaultsResult>
 }
 
 export class OrcaRuntime implements OrcaRuntimeApi {
   private readonly options: OrcaRuntimeOptions
+  private readonly runner: CliRunner
   private readonly defaultTimeoutMs: number
-  private transport?: (method: string, params: Record<string, unknown>, timeoutMs: number) => Promise<Record<string, unknown>>
-  private transportReady = false
+  private readonly env: NodeJS.ProcessEnv
+  private cachedCommand?: string
 
   constructor(options: OrcaRuntimeOptions = {}) {
     this.options = options
+    this.runner = options.runner ?? execCliFile
     this.defaultTimeoutMs = options.defaultTimeoutMs ?? DEFAULT_TIMEOUT_MS
+    this.env = buildCliEnv(options.env ?? process.env)
   }
 
-  private ensureTransport(): (method: string, params: Record<string, unknown>, timeoutMs: number) => Promise<Record<string, unknown>> {
-    if (this.transportReady && this.transport) return this.transport
-    const options = this.options
-    if (options.callImpl) {
-      const callImpl = options.callImpl
-      this.transport = async (method, params, timeoutMs) => {
-        let result: unknown
-        try {
-          result = await withTimeout(Promise.resolve(callImpl(method, params, { timeoutMs })), timeoutMs + 5_000, method)
-        } catch (error) {
-          throw mapTransportError(error)
-        }
-        if (result === undefined || result === null) return {}
-        if (typeof result !== 'object' || Array.isArray(result)) {
-          throw new OrcaRuntimeError('invalid_response', `${method} returned a non-object result`)
-        }
-        return result as Record<string, unknown>
-      }
-      this.transportReady = true
-      return this.transport
-    }
-    const paths = resolveOrcaRuntimePaths(options)
-    if (paths.clientPath) {
-      let client: RuntimeClientLike | undefined
+  private candidates(): string[] {
+    const list = resolveCliCandidates({
+      ...(this.options.platform ? { platform: this.options.platform } : {}),
+      ...(this.options.execPath ? { execPath: this.options.execPath } : {}),
+      env: this.options.env ?? process.env,
+      ...(this.options.cliCommand ? { cliCommand: this.options.cliCommand } : {})
+    })
+    if (this.cachedCommand) return [this.cachedCommand, ...list.filter((item) => item !== this.cachedCommand)]
+    if (list.length === 0) return ['orca']
+    return list
+  }
+
+  private async execSelected(
+    args: readonly string[],
+    timeoutMs: number,
+    signal?: AbortSignal
+  ): Promise<CliExecResult> {
+    const candidates = this.candidates()
+    let lastSpawnError: unknown
+    for (const command of candidates) {
       try {
-        client = options.clientFactory ? options.clientFactory(paths.clientPath) : loadInProcessClient(paths.clientPath)
+        const result = await this.runner(command, args, {
+          timeoutMs,
+          env: this.env,
+          ...(signal ? { signal } : {})
+        })
+        this.cachedCommand = command
+        return result
       } catch (error) {
-        options.log?.(`orca runtime in-process client failed to load: ${formatRuntimeError(error)}; trying spawn fallback`)
-      }
-      if (client) {
-        const runtimeClient = client
-        this.transport = async (method, params, timeoutMs) => {
-          let raw: unknown
-          try {
-            raw = await withTimeout(
-              Promise.resolve(runtimeClient.call(method, params, { timeoutMs })),
-              timeoutMs + 2_000,
-              method
-            )
-          } catch (error) {
-            throw mapTransportError(error)
-          }
-          return unwrapClientResponse(raw)
+        if (error instanceof OrcaRuntimeError) throw error
+        const code = spawnErrorCode(error)
+        if (code === 'ENOENT' || code === 'EACCES' || code === 'ENOEXEC') {
+          lastSpawnError = error
+          continue
         }
-        this.transportReady = true
-        return this.transport
-      }
-      this.transport = (method, params, timeoutMs) =>
-        spawnRuntimeCall(
-          {
-            spawnImpl: options.spawnImpl,
-            execPath: paths.execPath,
-            clientPath: paths.clientPath as string,
-            env: options.env
-          },
-          method,
-          params,
-          timeoutMs
+        throw new OrcaRuntimeError(
+          'runtime_unavailable',
+          `Failed to run orca CLI: ${error instanceof Error ? error.message : String(error)}`
         )
-      this.transportReady = true
-      return this.transport
+      }
     }
     throw new OrcaRuntimeError(
       'runtime_unavailable',
-      'Orca runtime client was not found; confirm Orca is installed and running'
+      `orca CLI was not found (${lastSpawnError instanceof Error ? lastSpawnError.message : 'not on PATH'}); confirm Orca is installed`
     )
   }
 
-  async call(
-    method: string,
-    params: Record<string, unknown>,
-    options: { timeoutMs?: number } = {}
+  private async callJson(
+    label: string,
+    args: readonly string[],
+    options: { timeoutMs?: number; signal?: AbortSignal } = {}
   ): Promise<Record<string, unknown>> {
     const timeoutMs = options.timeoutMs ?? this.defaultTimeoutMs
-    const transport = this.ensureTransport()
-    return await transport(method, params, timeoutMs)
-  }
-
-  private async writeCall(
-    method: string,
-    envelopeParams: { sessionId: string; fence: number; operationId: string },
-    fields: Record<string, unknown>,
-    extra: Record<string, unknown>,
-    timeoutMs: number
-  ): Promise<Record<string, unknown>> {
-    const envelope = buildEnvelope(
-      method,
-      envelopeParams.sessionId,
-      envelopeParams.fence,
-      fields,
-      envelopeParams.operationId
-    )
-    const response = await this.call(method, { envelope, ...fields, ...extra }, { timeoutMs })
-    if (response.ok === false) {
-      const refusal = asRecord(response.refusal)
-      const code = typeof refusal.code === 'string' && refusal.code ? refusal.code : 'refusal'
-      const normalized: OrcaRefusal = { ...refusal, code }
-      if (typeof refusal.message === 'string') normalized.message = refusal.message
-      if (refusal.details && typeof refusal.details === 'object' && !Array.isArray(refusal.details)) {
-        normalized.details = refusal.details as Record<string, unknown>
-      }
-      throw new OrcaRefusalError(normalized)
-    }
-    if (response.ok !== true) {
-      throw new OrcaRuntimeError('invalid_response', `${method} returned an unexpected response`)
-    }
-    return asRecord(response.value)
+    const result = await this.execSelected(args, timeoutMs, options.signal)
+    return unwrapCliEnvelope(result.stdout, result.stderr, result.exitCode, label)
   }
 
   async listLocalBots(): Promise<LocalBot[]> {
-    const payload = await this.call('bots.roster', { allComputers: true })
+    const payload = await this.callJson('orca bot list', ['bot', 'list', '--json'])
     return normalizeLocalBots(payload)
   }
 
   async listBotChats(botId: string, all = true): Promise<{ bot?: string; chats: BotChat[] }> {
-    const payload = await this.call('bots.chats', { botId, ...(all ? { all: true } : {}) })
+    const args = ['bot', 'chats', `--bot=${botId}`, ...(all ? ['--all'] : []), '--json']
+    const payload = await this.callJson('orca bot chats', args)
     return normalizeBotChats(payload)
   }
 
   async openChat(botName: string, chatId: string): Promise<void> {
-    await this.call('bots.chats.open', { bot: botName, chatId })
+    await this.callJson('orca bot chats open', [
+      'bot',
+      'chats',
+      'open',
+      `--chat=${chatId}`,
+      `--bot=${botName}`,
+      '--json'
+    ])
   }
 
   async showSession(chatId: string): Promise<AgentShowResult> {
-    const payload = await this.call('agent.show', { id: `orca_session_id:${chatId}` })
+    const payload = await this.callJson('orca agent show', [
+      'agent',
+      'show',
+      `--id=${orcaSessionAddress(chatId)}`,
+      '--json'
+    ])
     return normalizeAgentShow(payload)
   }
 
@@ -1071,121 +847,60 @@ export class OrcaRuntime implements OrcaRuntimeApi {
     return { nativeSid: chatId, fromPaneKey: false }
   }
 
-  async getOptions(sessionId: string, options: { timeoutMs?: number } = {}): Promise<SessionOptions> {
-    const payload = await this.call('agentSession.options', { sessionId }, { timeoutMs: options.timeoutMs ?? this.defaultTimeoutMs })
-    return normalizeSessionOptions(payload)
-  }
-
-  async getHistory(
-    sessionId: string,
-    request: HistoryRequest,
-    options: { timeoutMs?: number } = {}
-  ): Promise<HistoryPage> {
-    const params: Record<string, unknown> = { sessionId, direction: request.direction }
-    if (request.limit !== undefined) params.limit = request.limit
-    if (request.cursor !== undefined) params.cursor = request.cursor
-    if (request.fromSequence !== undefined) params.fromSequence = request.fromSequence
-    const payload = await this.call('agentSession.history', params, {
-      timeoutMs: options.timeoutMs ?? this.defaultTimeoutMs
-    })
-    return normalizeHistoryPage(payload, sessionId)
-  }
-
-  async getItem(sessionId: string, itemId: string): Promise<JournalItem | null> {
-    const payload = await this.call('agentSession.item', { sessionId, itemId })
-    if (payload.item === null || payload.item === undefined) return null
-    const item = normalizeJournalItem(payload.item)
-    if (!item) throw new OrcaRuntimeError('invalid_response', 'agentSession.item returned an invalid item')
-    return item
-  }
-
-  async sendMessage(params: SendMessageParams): Promise<SendMessageResult> {
-    const body = userTextBody(params.text)
-    const fields = sendFingerprintFields(body, 'queue-if-active')
-    const value = await this.writeCall(
-      'agentSession.send',
-      { sessionId: params.sessionId, fence: params.fence, operationId: params.operationId },
-      fields,
+  async readAgent(chatId: string, options: ReadAgentOptions = {}): Promise<AgentReadResult> {
+    const limit = Math.max(1, Math.min(AGENT_READ_MAX_LIMIT, Math.trunc(options.limit ?? AGENT_READ_MAX_LIMIT)))
+    const payload = await this.callJson(
+      'orca agent read',
+      ['agent', 'read', `--id=${orcaSessionAddress(chatId)}`, `--limit=${limit}`, '--json'],
       {
-        delivery: 'queue-if-active',
-        body
-      },
-      params.timeoutMs ?? SEND_TIMEOUT_MS
+        timeoutMs: options.timeoutMs ?? this.defaultTimeoutMs,
+        ...(options.signal ? { signal: options.signal } : {})
+      }
     )
-    const clientMessageId = typeof value.clientMessageId === 'string' ? value.clientMessageId : ''
-    if (clientMessageId !== params.operationId) {
-      throw new OrcaRuntimeError(
-        'invalid_response',
-        'agentSession.send did not confirm the submitted operation id'
-      )
-    }
-    return { clientMessageId, value }
+    return normalizeAgentRead(payload, chatId)
   }
 
-  async setOption(params: SetOptionParams): Promise<SetOptionResult> {
-    const fields = setOptionFingerprintFields(params.key, params.value)
-    const value = await this.writeCall(
-      'agentSession.setOption',
-      { sessionId: params.sessionId, fence: params.fence, operationId: params.operationId },
-      fields,
-      {},
-      params.timeoutMs ?? this.defaultTimeoutMs
+  async sendMessage(params: SendMessageParams): Promise<AgentSendAccepted> {
+    const payload = await this.callJson(
+      'orca agent send',
+      ['agent', 'send', `--id=${orcaSessionAddress(params.chatId)}`, `--text=${params.text}`, '--json'],
+      {
+        timeoutMs: params.timeoutMs ?? SEND_TIMEOUT_MS,
+        ...(params.signal ? { signal: params.signal } : {})
+      }
     )
-    return {
-      key: typeof value.key === 'string' ? value.key : params.key,
-      value: typeof value.value === 'string' ? value.value : params.value,
-      options: asRecord(value.options)
-    }
+    return normalizeAgentSend(payload, params.chatId)
   }
 
-  async conversationCommand(params: ConversationCommandParams): Promise<ConversationCommandResult> {
-    const fields = conversationCommandFingerprintFields(params.command, params.instructions)
-    const value = await this.writeCall(
-      'agentSession.conversationCommand',
-      { sessionId: params.sessionId, fence: params.fence, operationId: params.operationId },
-      fields,
-      {},
-      params.timeoutMs ?? CONVERSATION_COMMAND_TIMEOUT_MS
+  async waitForSend(params: WaitForSendParams): Promise<AgentWaitResult> {
+    const requestedMs = Math.max(1, params.timeoutMs ?? 60_000)
+    const seconds = Math.max(1, Math.min(AGENT_WAIT_MAX_SECONDS, Math.ceil(requestedMs / 1000)))
+    const payload = await this.callJson(
+      'orca agent wait',
+      ['agent', 'wait', params.requestId, `--timeout=${seconds}`, '--json'],
+      {
+        timeoutMs: seconds * 1000 + AGENT_WAIT_CLIENT_GRACE_MS + 5_000,
+        ...(params.signal ? { signal: params.signal } : {})
+      }
     )
-    return {
-      command: typeof value.command === 'string' ? value.command : '',
-      state: typeof value.state === 'string' ? value.state : '',
-      ...(typeof value.error === 'string' && value.error ? { error: value.error } : {}),
-      ...(typeof value.replacementSessionId === 'string' && value.replacementSessionId
-        ? { replacementSessionId: value.replacementSessionId }
-        : {}),
-      value
-    }
+    return normalizeAgentWait(payload, params.requestId)
   }
 
-  async cancelTurn(params: CancelTurnParams): Promise<CancelResult> {
-    const fields = cancelFingerprintFields({ turnId: params.turnId })
-    const value = await this.writeCall(
-      'agentSession.cancel',
-      { sessionId: params.sessionId, fence: params.fence, operationId: params.operationId },
-      fields,
-      {},
-      params.timeoutMs ?? this.defaultTimeoutMs
+  async getAgentModels(agent: string): Promise<AgentModelsResult> {
+    const payload = await this.callJson(
+      'orca agent models',
+      ['agent', 'models', `--agent=${agent}`, '--json'],
+      { timeoutMs: AGENT_MODELS_TIMEOUT_MS }
     )
-    return {
-      cancelled: value.cancelled === true,
-      ...(typeof value.turnId === 'string' ? { turnId: value.turnId } : {})
-    }
+    return normalizeAgentModels(payload)
   }
 
-  async deleteQueuedMessage(params: DeleteQueuedParams): Promise<QueuedDeleteResult> {
-    const fields = queuedMessageDeleteFingerprintFields(params.messageId)
-    const value = await this.writeCall(
-      'agentSession.queuedMessageDelete',
-      { sessionId: params.sessionId, fence: params.fence, operationId: params.operationId },
-      fields,
-      {},
-      params.timeoutMs ?? this.defaultTimeoutMs
-    )
-    return {
-      deleted: value.deleted === true,
-      messageId: typeof value.messageId === 'string' ? value.messageId : params.messageId,
-      ...(typeof value.disposition === 'string' ? { disposition: value.disposition } : {})
-    }
+  async setBotDefaults(params: BotSetDefaultsParams): Promise<BotSetDefaultsResult> {
+    const args = ['bot', 'set', `--bot=${params.bot}`]
+    if (params.model !== undefined) args.push(`--model=${params.model}`)
+    if (params.effort !== undefined) args.push(`--effort=${params.effort}`)
+    args.push('--json')
+    const payload = await this.callJson('orca bot set', args)
+    return { bot: asRecord(payload.bot), raw: payload }
   }
 }

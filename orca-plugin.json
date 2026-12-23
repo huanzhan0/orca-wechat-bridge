@@ -1,9 +1,9 @@
 {
   "manifestVersion": 2,
   "id": "wechat-panel",
-  "name": "WeChat Bridge Panel",
-  "version": "1.4.6",
-  "description": "An Orca-native WeChat (Weixin, 微信) bridge for Orca Bots: scan a QR code with WeChat (ClawBot), then chat from mobile WeChat with any open Orca Bot chat — desktop sync, file and image transfer, and a bilingual 中文/English panel, with no Python or scheduled task needed.",
+  "name": "WeChat Bridge Panel (Unofficial Third-Party)",
+  "version": "1.4.7",
+  "description": "Unofficial third-party WeChat (Weixin, 微信) bridge plugin for Orca Bots — not affiliated with or endorsed by Orca or Tencent. Scan a QR code with WeChat (ClawBot), then chat from mobile WeChat with any open Orca Bot chat — desktop sync, file and image transfer, and a bilingual 中文/English panel, with no Python or scheduled task needed.",
   "author": {
     "name": "zrishen",
     "url": "https://github.com/zrishen"
@@ -19,13 +19,16 @@
   "capabilities": [
     {
       "kind": "settings:own"
+    },
+    {
+      "kind": "secrets:own"
     }
   ],
   "contributes": {
     "panels": [
       {
         "id": "wechat-panel",
-        "title": "WeChat Bridge",
+        "title": "WeChat Bridge (Unofficial Third-Party)",
         "icon": "link",
         "entry": "src/panel.tsx",
         "ui": "components"
@@ -44,18 +47,26 @@
       {
         "key": "dataDir",
         "title": "WeChat bridge data directory",
-        "description": "Data directory of the Orca-native WeChat bridge (state.json, credentials, cached media and login-qr.png). Leave empty to use %LOCALAPPDATA%\\orca-wechat-bridge.",
+        "description": "Data directory of the Orca-native WeChat bridge (state.json, credentials, cached media, the outbox folder and login-qr.png). Leave empty to use %LOCALAPPDATA%\\orca-wechat-bridge.",
         "type": "string",
+        "default": ""
+      },
+      {
+        "key": "attachmentDirs",
+        "title": "Allowed attachment directories",
+        "description": "Only files inside the bridge outbox directory (<dataDir>\\outbox) or these directories can be sent to WeChat via [WX_FILE:<path>]. One absolute directory per line (or separated by ';' on Windows / ':' on macOS and Linux). Leave empty to allow only the outbox directory. / 仅允许发送出站目录（<dataDir>\\outbox）或此处配置的白名单目录内的文件；每行一个绝对路径。留空则只允许出站目录。",
+        "type": "string",
+        "multiline": true,
         "default": ""
       }
     ],
     "statusBarItems": [
       {
         "id": "wechat-status",
-        "text": "WeChat Bridge",
+        "text": "WeChat Bridge (Unofficial Third-Party)",
         "icon": "link",
         "tone": "neutral",
-        "tooltip": "WeChat Bridge status"
+        "tooltip": "Unofficial third-party WeChat Bridge status — not affiliated with Orca or Tencent"
       }
     ]
   }

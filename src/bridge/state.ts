@@ -48,6 +48,9 @@ export interface PendingTurnRecord {
 }
 
 export interface MirrorCursorState {
+  /** Fingerprints of the last agent-read entries already mirrored or skipped. */
+  entryFingerprints?: string[]
+  /** Legacy journal cursor fields kept for state-file compatibility. */
   turnItemId?: string
   sequence?: number
 }
@@ -280,17 +283,32 @@ function assertAccountFileId(accountId: string): string {
   return id
 }
 
+/** Orca's encrypted plugin secrets (`secrets:own`); when absent or unavailable, private files are used. */
+export interface SecretStore {
+  get(key: string): Promise<string | null>
+  set(key: string, value: string): Promise<void>
+  delete(key: string): Promise<void>
+}
+
 export interface BridgeStateStoreOptions {
   dir?: string
   now?: () => number
   /** Skip icacls / chmod (tests that only exercise JSON IO on a temp dir can keep the default). */
   secure?: boolean
+  /** Encrypted secret storage (Orca plugin secrets); tokens never touch plaintext JSON when it works. */
+  secrets?: SecretStore
+  /** Called once if the encrypted secret store is unavailable and private files are used instead. */
+  onSecretFallback?: (error: unknown) => void
 }
 
 export class BridgeStateStore {
   readonly dataDir: string
   private readonly now: () => number
   private readonly secure: boolean
+  private readonly secrets?: SecretStore
+  private readonly onSecretFallback?: (error: unknown) => void
+  private secretsFailed = false
+  private secretFallbackReported = false
   private ensured = false
   private cacheEnsured = false
   private readonly ensuredCacheDays = new Set<string>()
@@ -299,6 +317,53 @@ export class BridgeStateStore {
     this.dataDir = options.dir ?? defaultDataDir()
     this.now = options.now ?? Date.now
     this.secure = options.secure ?? true
+    this.secrets = options.secrets
+    this.onSecretFallback = options.onSecretFallback
+  }
+
+  private secretKey(accountId: string, kind: 'token' | 'contextTokens'): string {
+    return `wechat.account.${accountId}.${kind}`
+  }
+
+  private noteSecretFailure(error: unknown): void {
+    this.secretsFailed = true
+    if (this.secretFallbackReported) return
+    this.secretFallbackReported = true
+    try {
+      this.onSecretFallback?.(error)
+    } catch {
+      // The callback must never break credential IO.
+    }
+  }
+
+  private async secretGet(key: string): Promise<string | null> {
+    if (!this.secrets || this.secretsFailed) return null
+    try {
+      return await this.secrets.get(key)
+    } catch (error) {
+      this.noteSecretFailure(error)
+      return null
+    }
+  }
+
+  private async secretSet(key: string, value: string): Promise<boolean> {
+    if (!this.secrets || this.secretsFailed) return false
+    try {
+      await this.secrets.set(key, value)
+      return true
+    } catch (error) {
+      this.noteSecretFailure(error)
+      return false
+    }
+  }
+
+  private async secretDelete(key: string): Promise<void> {
+    if (!this.secrets || this.secretsFailed) return
+    try {
+      await this.secrets.delete(key)
+    } catch (error) {
+      this.noteSecretFailure(error)
+    }
   }
 
   get accountsDir(): string {
@@ -307,6 +372,11 @@ export class BridgeStateStore {
 
   get cacheDir(): string {
     return join(this.dataDir, 'cache')
+  }
+
+  /** Dedicated outbound directory: the only data-dir location allowed for [WX_FILE:] uploads. */
+  get outboxDir(): string {
+    return join(this.dataDir, 'outbox')
   }
 
   get statePath(): string {
@@ -334,9 +404,11 @@ export class BridgeStateStore {
     if (this.secure) {
       await ensurePrivateDir(this.dataDir)
       await ensurePrivateDir(this.accountsDir)
+      await ensurePrivateDir(this.outboxDir)
     } else {
       await mkdir(this.dataDir, { recursive: true })
       await mkdir(this.accountsDir, { recursive: true })
+      await mkdir(this.outboxDir, { recursive: true })
     }
     this.ensured = true
   }
@@ -394,26 +466,51 @@ export class BridgeStateStore {
       throw new StateError('account_invalid', 'Account file must be a JSON object')
     }
     const record = raw as Record<string, unknown>
-    const token = typeof record.token === 'string' ? record.token : ''
+    const legacyToken = typeof record.token === 'string' ? record.token : ''
     const baseUrl = typeof record.base_url === 'string' ? record.base_url : ''
     const userId = typeof record.user_id === 'string' ? record.user_id : ''
     const savedAt = typeof record.saved_at === 'string' ? record.saved_at : ''
+    let token = await this.secretGet(this.secretKey(accountId, 'token'))
+    if (!token && legacyToken) {
+      // Migrate an older plaintext account file into Orca's encrypted secrets, then strip the token.
+      token = legacyToken
+      if (await this.secretSet(this.secretKey(accountId, 'token'), legacyToken)) {
+        await atomicWriteJson(this.accountPath(accountId), {
+          base_url: baseUrl,
+          user_id: userId,
+          saved_at: savedAt
+        }).catch(() => undefined)
+      }
+    } else if (token && legacyToken) {
+      // The secret already holds the token; drop a leftover plaintext copy.
+      await atomicWriteJson(this.accountPath(accountId), {
+        base_url: baseUrl,
+        user_id: userId,
+        saved_at: savedAt
+      }).catch(() => undefined)
+    }
     if (!token || !baseUrl || !userId) return null
     return { token, base_url: baseUrl, user_id: userId, saved_at: savedAt }
   }
 
   async saveAccount(accountId: string, record: AccountRecord): Promise<void> {
     await this.prepare()
-    await atomicWriteJson(this.accountPath(accountId), {
-      token: record.token,
+    const metadata = {
       base_url: record.base_url,
       user_id: record.user_id,
       saved_at: record.saved_at
-    })
+    }
+    const stored = await this.secretSet(this.secretKey(accountId, 'token'), record.token)
+    await atomicWriteJson(
+      this.accountPath(accountId),
+      stored ? metadata : { token: record.token, ...metadata }
+    )
   }
 
   async deleteAccount(accountId: string): Promise<void> {
     await this.prepare()
+    await this.secretDelete(this.secretKey(accountId, 'token'))
+    await this.secretDelete(this.secretKey(accountId, 'contextTokens'))
     await Promise.all([
       rm(this.accountPath(accountId), { force: true }),
       rm(this.syncPath(accountId), { force: true }),
@@ -433,8 +530,7 @@ export class BridgeStateStore {
     await atomicWriteJson(this.syncPath(accountId), { get_updates_buf: syncBuf })
   }
 
-  async loadContextTokens(accountId: string): Promise<Record<string, string>> {
-    const raw = await readJsonFile(this.contextTokensPath(accountId))
+  private parseContextTokens(raw: unknown): Record<string, string> {
     if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return {}
     const result: Record<string, string> = {}
     for (const [userId, token] of Object.entries(raw as Record<string, unknown>)) {
@@ -443,8 +539,37 @@ export class BridgeStateStore {
     return result
   }
 
+  async loadContextTokens(accountId: string): Promise<Record<string, string>> {
+    const key = this.secretKey(accountId, 'contextTokens')
+    const stored = await this.secretGet(key)
+    if (stored) {
+      try {
+        const parsed = this.parseContextTokens(JSON.parse(stored))
+        if (Object.keys(parsed).length > 0) {
+          // Drop any legacy plaintext copy once the encrypted secret is readable.
+          await rm(this.contextTokensPath(accountId), { force: true }).catch(() => undefined)
+          return parsed
+        }
+      } catch {
+        // Unreadable secret payload: fall through to the legacy file.
+      }
+    }
+    const raw = await readJsonFile(this.contextTokensPath(accountId))
+    const result = this.parseContextTokens(raw)
+    if (Object.keys(result).length > 0) {
+      if (await this.secretSet(key, JSON.stringify(result))) {
+        await rm(this.contextTokensPath(accountId), { force: true }).catch(() => undefined)
+      }
+    }
+    return result
+  }
+
   async saveContextTokens(accountId: string, tokens: Record<string, string>): Promise<void> {
     await this.prepare()
+    if (await this.secretSet(this.secretKey(accountId, 'contextTokens'), JSON.stringify(tokens))) {
+      await rm(this.contextTokensPath(accountId), { force: true }).catch(() => undefined)
+      return
+    }
     await atomicWriteJson(this.contextTokensPath(accountId), tokens)
   }
 
@@ -516,6 +641,13 @@ function normalizeMirrorState(value: unknown): MirrorState {
     ? (record.cursor as Record<string, unknown>)
     : {}
   const cursor: MirrorCursorState = {
+    ...(Array.isArray(rawCursor.entryFingerprints)
+      ? {
+          entryFingerprints: rawCursor.entryFingerprints.filter(
+            (item): item is string => typeof item === 'string'
+          )
+        }
+      : {}),
     ...(typeof rawCursor.turnItemId === 'string' && rawCursor.turnItemId ? { turnItemId: rawCursor.turnItemId } : {}),
     ...(typeof rawCursor.sequence === 'number' && Number.isFinite(rawCursor.sequence) ? { sequence: rawCursor.sequence } : {})
   }

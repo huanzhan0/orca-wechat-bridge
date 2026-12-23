@@ -1,8 +1,8 @@
 {
   "name": "orca-wechat-bridge",
-  "version": "1.4.6",
+  "version": "1.4.7",
   "private": true,
-  "description": "An Orca-native WeChat (Weixin, 微信) bridge for Orca Bots: scan a QR code with WeChat (ClawBot), then chat from mobile WeChat with any open Orca Bot chat — desktop sync, file and image transfer, and a bilingual 中文/English panel, with no Python or scheduled task needed.",
+  "description": "Unofficial third-party WeChat (Weixin, 微信) bridge plugin for Orca Bots — not affiliated with or endorsed by Orca or Tencent. Scan a QR code with WeChat (ClawBot), then chat from mobile WeChat with any open Orca Bot chat — desktop sync, outbox-only file and image transfer, and a bilingual 中文/English panel, with no Python or scheduled task needed.",
   "license": "MIT",
   "scripts": {
     "test": "orca plugin test .",

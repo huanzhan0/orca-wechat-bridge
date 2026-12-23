@@ -11,12 +11,13 @@ import type { BridgeActionResult, BridgeLogEntry, BridgeSnapshotV2 } from './bri
 import { WeixinILinkClient } from './bridge/ilink'
 import { OrcaRuntime } from './bridge/orca-runtime'
 import { BridgeStateStore } from './bridge/state'
-import { FakeHttpServer, FakeOrcaRpc, delay, waitFor } from './bridge/test-utils'
+import { FakeHttpServer, FakeOrcaCli, delay, waitFor } from './bridge/test-utils'
 import { actionResultText } from './i18n'
 import type { ActionResultV2, BridgeSnapshot } from './protocol'
 import { SNAPSHOT_CACHE_FILE } from './snapshot-cache'
 import {
   createWorker,
+  parseAttachmentDirs,
   type QrViewer,
   type WorkerBridge,
   type WorkerBridgeFactory,
@@ -704,6 +705,40 @@ async function seedLoggedInState(dir: string, baseUrl: string): Promise<void> {
   )
 }
 
+test('parseAttachmentDirs accepts absolute directories and ignores relative or malformed entries', () => {
+  assert.deepEqual(parseAttachmentDirs('', 'win32'), [])
+  assert.deepEqual(parseAttachmentDirs(undefined, 'linux'), [])
+  assert.deepEqual(
+    parseAttachmentDirs('C:\\Users\\me\\Outbox\nD:\\docs; "C:\\Users\\me\\Outbox"', 'win32'),
+    ['C:\\Users\\me\\Outbox', 'D:\\docs']
+  )
+  assert.deepEqual(
+    parseAttachmentDirs('/home/me/outbox:/tmp/outbox\nrelative/dir\n/tmp/outbox', 'linux'),
+    ['/home/me/outbox', '/tmp/outbox']
+  )
+  assert.deepEqual(parseAttachmentDirs('relative/only', 'linux'), [])
+  assert.deepEqual(parseAttachmentDirs('C:\\a\u0000b', 'win32'), [])
+})
+
+test('worker passes parsed attachment allowlist and the encrypted secret store to the bridge factory', async () => {
+  const fake = createFakeBridge({ initial: loggedOutSnapshot() })
+  const raw = process.platform === 'win32' ? 'C:\\Users\\me\\Outbox\nD:\\docs' : '/home/me/outbox\n/tmp/docs'
+  const expected = process.platform === 'win32' ? ['C:\\Users\\me\\Outbox', 'D:\\docs'] : ['/home/me/outbox', '/tmp/docs']
+  const host = mockHost({
+    settings: { language: 'zh-CN', dataDir: DATA_DIR, attachmentDirs: raw },
+    capabilities: ['settings:own', 'secrets:own']
+  })
+  const worker = await mountInstance(createWorker({ createBridge: fake.factory, postThrottleMs: 0 }), host)
+  await worker.request('wechat.state')
+  assert.deepEqual(fake.options?.allowedAttachmentDirs, expected)
+  assert.ok(fake.options?.secrets && typeof fake.options.secrets.get === 'function')
+  await worker.deactivate()
+})
+
+function loggedOutSnapshot(): BridgeSnapshotV2 {
+  return baseSnapshot()
+}
+
 test('real coordinator: logged-in activate starts polling and snapshots/status bar carry no secrets', async () => {
   let getUpdatesCount = 0
   let longPollClosed = false
@@ -724,7 +759,7 @@ test('real coordinator: logged-in activate starts polling and snapshots/status b
   })
   const dir = await makeDir()
   await seedLoggedInState(dir, server.baseUrl)
-  const fakeRuntime = new FakeOrcaRpc()
+  const fakeRuntime = new FakeOrcaCli()
   fakeRuntime.bots = [{ id: BOT_ID, name: '管家', agent: 'claude', paused: false, chats: { count: 1, home: true } }]
   fakeRuntime.chats.set(BOT_ID, [
     { id: HOME_CHAT_ID, title: 'Home', home: true, homeOf: 'owner', closed: false, self: false }
@@ -733,7 +768,7 @@ test('real coordinator: logged-in activate starts polling and snapshots/status b
 
   const createBridge: WorkerBridgeFactory = (options) => {
     const runtime = new OrcaRuntime({
-      callImpl: (method, params) => fakeRuntime.call(method, params)
+      runner: fakeRuntime.runner
     })
     const ilink = new WeixinILinkClient({
       validateBaseUrl: (value) => value,
@@ -787,7 +822,6 @@ test('real coordinator: logged-in activate starts polling and snapshots/status b
     assert.equal(bar.tone, 'neutral')
     assert.match(String(bar.tooltip), /^微信 · 在线 · /)
     assert.match(String(bar.tooltip), /管家（claude） \/ 主聊天/)
-    assert.match(String(bar.tooltip), /Model A（high）/)
     assert.ok(!JSON.stringify(bar).includes(TOKEN))
     assert.ok(!JSON.stringify(bar).includes(HOME_CHAT_ID))
 
@@ -813,10 +847,10 @@ test('real coordinator: logged-out activate stays idle without polling or creati
     return { body: { ret: 0, msgs: [], get_updates_buf: '' } }
   })
   const dir = await makeDir()
-  const fakeRuntime = new FakeOrcaRpc()
+  const fakeRuntime = new FakeOrcaCli()
   const createBridge: WorkerBridgeFactory = (options) => {
     const runtime = new OrcaRuntime({
-      callImpl: (method, params) => fakeRuntime.call(method, params)
+      runner: fakeRuntime.runner
     })
     const ilink = new WeixinILinkClient({
       validateBaseUrl: (value) => value,

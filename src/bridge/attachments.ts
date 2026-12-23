@@ -1,15 +1,17 @@
 // Safe local attachment reader for outbound `[WX_FILE:<path>]` delivery.
-// Mirrors orca-im-bridge attachments.py + privacy.py (MIT License) and design §6.5:
-// absolute path only, no control chars, no `.`/`..`/empty segments, sensitive dir/file
-// denylist, no symlinks / reparse points in any component, regular single-link file owned by
-// the current user, size capped, open-then-fstat re-verification and bridge data-dir exclusion.
+// Outbound files are confined to an explicit allowlist: the bridge's dedicated outbox directory
+// (`<dataDir>/outbox`) plus any directories the user explicitly configures. Every path is
+// canonicalized with `realpath()` and checked for containment, on top of the format checks
+// (absolute path only, no control chars, no `.`/`..`/empty segments), sensitive-name defence,
+// no symlinks / reparse points in any component, regular single-link file owned by the current
+// user, size cap, open-then-fstat re-verification and bridge data-dir exclusion.
 import { execFile } from 'node:child_process'
 import type { BigIntStats } from 'node:fs'
 import { lstat, open, realpath, stat } from 'node:fs/promises'
 import type { FileHandle } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import * as pathModule from 'node:path'
-import { basename, dirname, join, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { guessMimeType, MAX_UPLOAD_BYTES } from './media'
 
 export type AttachmentErrorKind =
@@ -22,6 +24,7 @@ export type AttachmentErrorKind =
   | 'sensitive'
   | 'linked'
   | 'data_dir'
+  | 'not_allowed'
   | 'not_found'
   | 'not_regular'
   | 'nlink'
@@ -61,6 +64,8 @@ export function attachmentShortReason(kind: AttachmentErrorKind): string {
     case 'linked':
     case 'data_dir':
       return '路径不允许'
+    case 'not_allowed':
+      return '不在允许的目录'
     case 'not_regular':
     case 'nlink':
     case 'owner':
@@ -77,6 +82,11 @@ const MAX_PATH_LENGTH = 4096
 
 export interface AttachmentPathOptions {
   platform?: NodeJS.Platform
+}
+
+/** Dedicated outbound directory inside the bridge data directory. */
+export function defaultOutboxDir(dataDir: string): string {
+  return join(dataDir, 'outbox')
 }
 
 /**
@@ -141,11 +151,15 @@ function normalizeForCompare(value: string, platform: NodeJS.Platform = process.
   return platform === 'win32' ? trimmed.toLowerCase() : trimmed
 }
 
-function isWithinRoot(root: string, target: string, platform: NodeJS.Platform = process.platform): boolean {
+/** Canonical containment: target === root or a path under root (case-insensitive on Windows). */
+function isWithinCanonicalRoot(root: string, target: string, platform: NodeJS.Platform = process.platform): boolean {
   const pathApi = platform === 'win32' ? pathModule.win32 : pathModule.posix
-  const relativePath = pathApi.relative(root, target)
+  const left = normalizeForCompare(root, platform)
+  const right = normalizeForCompare(target, platform)
+  const relativePath = pathApi.relative(left, right)
   if (relativePath === '') return true
-  return !relativePath.startsWith('..') && !pathApi.isAbsolute(relativePath)
+  if (relativePath === '..' || relativePath.startsWith(`..${pathApi.sep}`)) return false
+  return !pathApi.isAbsolute(relativePath)
 }
 
 function defaultBridgeRoots(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string[] {
@@ -165,7 +179,41 @@ async function realOrResolved(value: string): Promise<string> {
   }
 }
 
-async function assertNotInBlockedRoots(realPath: string, dataDir: string, env: NodeJS.ProcessEnv): Promise<void> {
+/** Resolve a directory to its canonical real path; null when missing, unreadable or not a directory. */
+async function canonicalDirectory(dir: string): Promise<string | null> {
+  try {
+    const real = await realpath(resolve(dir))
+    const stats = await stat(real)
+    return stats.isDirectory() ? real : null
+  } catch {
+    return null
+  }
+}
+
+/** Extra allowlist directories: absolute, plain paths only; relative or malformed entries are ignored. */
+function configuredAllowedDirs(dirs: readonly string[] | undefined): string[] {
+  const result: string[] = []
+  for (const raw of dirs ?? []) {
+    if (typeof raw !== 'string') continue
+    const trimmed = raw.trim()
+    if (!trimmed || CONTROL_CHAR_RE.test(trimmed) || !isAbsolute(trimmed)) continue
+    result.push(trimmed)
+  }
+  return result
+}
+
+/**
+ * Refuse bridge data directories (except the dedicated outbox) and other Weixin/QQ bridge
+ * directories. The outbox is explicitly allowed; everything else under the bridge data root is
+ * credentials, state and cache and must never be readable as an outbound attachment.
+ */
+async function assertNotInBlockedRoots(
+  realPath: string,
+  dataDir: string,
+  outboxRealRoots: readonly string[],
+  env: NodeJS.ProcessEnv
+): Promise<void> {
+  if (outboxRealRoots.some((root) => isWithinCanonicalRoot(root, realPath))) return
   const platform = process.platform
   const roots: string[] = []
   for (const candidate of [dataDir, ...defaultBridgeRoots(env, platform)]) {
@@ -173,7 +221,7 @@ async function assertNotInBlockedRoots(realPath: string, dataDir: string, env: N
     roots.push(candidate, await realOrResolved(candidate))
   }
   for (const root of roots) {
-    if (isWithinRoot(root, realPath, platform)) {
+    if (isWithinCanonicalRoot(root, realPath, platform)) {
       throw new AttachmentError('data_dir', 'Attachment inside bridge data directory refused')
     }
   }
@@ -198,7 +246,7 @@ async function assertNotInBlockedRoots(realPath: string, dataDir: string, env: N
       }
       if (hasConfig && hasState) {
         if (
-          isWithinRoot(join(current, 'state'), realPath, platform) ||
+          isWithinCanonicalRoot(join(current, 'state'), realPath, platform) ||
           normalizeForCompare(join(current, 'config.json'), platform) === normalizeForCompare(realPath, platform)
         ) {
           throw new AttachmentError('data_dir', 'Attachment inside another bridge data directory refused')
@@ -299,6 +347,10 @@ export interface ReadAttachmentOptions {
   path: string
   /** Bridge data directory (state/credentials/cache live here and are never readable). */
   dataDir: string
+  /** Extra allowlisted directories the user explicitly configured (absolute paths). */
+  allowedDirs?: string[]
+  /** Dedicated outbound directory; defaults to `<dataDir>/outbox`. */
+  outboxDir?: string
   maxBytes?: number
   env?: NodeJS.ProcessEnv
 }
@@ -334,6 +386,36 @@ async function readCapped(handle: FileHandle, maxBytes: number): Promise<Buffer>
   return Buffer.concat(chunks)
 }
 
+async function resolveAllowedRoots(options: ReadAttachmentOptions): Promise<{
+  outboxRoots: string[]
+  allowedRoots: string[]
+}> {
+  const outboxDir = options.outboxDir ?? defaultOutboxDir(options.dataDir)
+  const outboxReal = await canonicalDirectory(outboxDir)
+  const outboxRoots = outboxReal ? [outboxReal] : []
+  const allowedRoots: string[] = [...outboxRoots]
+  for (const dir of configuredAllowedDirs(options.allowedDirs)) {
+    const real = await canonicalDirectory(dir)
+    if (real && !allowedRoots.includes(real)) allowedRoots.push(real)
+  }
+  return { outboxRoots, allowedRoots }
+}
+
+function assertAllowedRoots(realPath: string, allowedRoots: readonly string[]): void {
+  if (allowedRoots.length === 0) {
+    throw new AttachmentError(
+      'not_allowed',
+      'Attachment is outside the outbox and allowed directories; put the file in the outbox directory or add its directory to the allowlist'
+    )
+  }
+  if (!allowedRoots.some((root) => isWithinCanonicalRoot(root, realPath))) {
+    throw new AttachmentError(
+      'not_allowed',
+      'Attachment is outside the outbox and allowed directories; put the file in the outbox directory or add its directory to the allowlist'
+    )
+  }
+}
+
 export async function readAttachment(options: ReadAttachmentOptions): Promise<AttachmentData> {
   const rawPath = options.path
   const env = options.env ?? process.env
@@ -367,7 +449,9 @@ export async function readAttachment(options: ReadAttachmentOptions): Promise<At
   } catch {
     throw new AttachmentError('not_found', 'Attachment file does not exist')
   }
-  await assertNotInBlockedRoots(real, options.dataDir, env)
+  const roots = await resolveAllowedRoots(options)
+  await assertNotInBlockedRoots(real, options.dataDir, roots.outboxRoots, env)
+  assertAllowedRoots(real, roots.allowedRoots)
 
   if (process.platform === 'win32') {
     await assertWindowsOwner(normalizedPath)
@@ -422,6 +506,10 @@ export async function readAttachment(options: ReadAttachmentOptions): Promise<At
     if (normalizeForCompare(finalReal) !== normalizeForCompare(real)) {
       throw new AttachmentError('changed', 'Attachment changed while reading')
     }
+    // Re-verify the allowlist at the end, so a root swapped mid-read cannot widen what was sent.
+    const finalRoots = await resolveAllowedRoots(options)
+    await assertNotInBlockedRoots(finalReal, options.dataDir, finalRoots.outboxRoots, env)
+    assertAllowedRoots(finalReal, finalRoots.allowedRoots)
     const name = basename(normalizedPath)
     return {
       path: normalizedPath,

@@ -1357,7 +1357,7 @@ test('sendFile encrypts, uploads to the CDN and sends image/file/video items', a
     const png = join(env.workDir, 'photo.png')
     const pngData = Buffer.from('fake png bytes')
     await writeFile(png, pngData)
-    const pngId = await env.client.sendFile(OWNER, png, { dataDir: env.dataDir })
+    const pngId = await env.client.sendFile(OWNER, png, { dataDir: env.dataDir, allowedDirs: [env.workDir] })
     assert.match(pngId, /^orca-wx-media-[0-9a-f]{32}$/)
 
     const uploadUrlRequest = env.api.requests.find((req) => req.path === '/ilink/bot/getuploadurl')
@@ -1409,7 +1409,7 @@ test('sendFile encrypts, uploads to the CDN and sends image/file/video items', a
     const pdf = join(env.workDir, 'report.pdf')
     const pdfData = Buffer.from('%PDF-1.4 report body')
     await writeFile(pdf, pdfData)
-    const pdfId = await env.client.sendFile(OWNER, pdf, { dataDir: env.dataDir })
+    const pdfId = await env.client.sendFile(OWNER, pdf, { dataDir: env.dataDir, allowedDirs: [env.workDir] })
     assert.match(pdfId, /^orca-wx-media-[0-9a-f]{32}$/)
     const pdfUpload = env.api.requests.filter((req) => req.path === '/ilink/bot/getuploadurl')[1]
     assert.equal(pdfUpload?.body?.media_type, 3)
@@ -1431,7 +1431,7 @@ test('sendFile encrypts, uploads to the CDN and sends image/file/video items', a
     const mp4 = join(env.workDir, 'clip.mp4')
     const mp4Data = Buffer.from('fake mp4 bytes 123')
     await writeFile(mp4, mp4Data)
-    await env.client.sendFile(OWNER, mp4, { dataDir: env.dataDir })
+    await env.client.sendFile(OWNER, mp4, { dataDir: env.dataDir, allowedDirs: [env.workDir] })
     const mp4Upload = env.api.requests.filter((req) => req.path === '/ilink/bot/getuploadurl')[2]
     assert.equal(mp4Upload?.body?.media_type, 2)
     const mp4Msg = env.sendMessages[2]
@@ -1445,15 +1445,15 @@ test('sendFile encrypts, uploads to the CDN and sends image/file/video items', a
 
     // upload_full_url wins over upload_param.
     env.setUploadUrlResponse({ upload_full_url: `${env.cdn.baseUrl}/c2c/upload?custom=1` })
-    await env.client.sendFile(OWNER, pdf, { dataDir: env.dataDir })
+    await env.client.sendFile(OWNER, pdf, { dataDir: env.dataDir, allowedDirs: [env.workDir] })
     assert.deepEqual(env.uploads[3].query, { custom: '1' })
 
     await assert.rejects(
-      env.client.sendFile(OWNER, join(env.workDir, 'missing.pdf'), { dataDir: env.dataDir }),
+      env.client.sendFile(OWNER, join(env.workDir, 'missing.pdf'), { dataDir: env.dataDir, allowedDirs: [env.workDir] }),
       (error: unknown) => error instanceof AttachmentError && error.kind === 'not_found'
     )
     await assert.rejects(
-      env.client.sendFile('stranger', png, { dataDir: env.dataDir }),
+      env.client.sendFile('stranger', png, { dataDir: env.dataDir, allowedDirs: [env.workDir] }),
       (error: unknown) => error instanceof ILinkError && error.code === 'destination_refused'
     )
 
@@ -1470,7 +1470,7 @@ test('sendFile encrypts, uploads to the CDN and sends image/file/video items', a
     })
     const uploadsBefore = env.uploads.length
     await assert.rejects(
-      strict.sendFile(OWNER, png, { dataDir: env.dataDir }),
+      strict.sendFile(OWNER, png, { dataDir: env.dataDir, allowedDirs: [env.workDir] }),
       (error: unknown) => error instanceof MediaError && error.code === 'invalid_media_url'
     )
     assert.equal(env.uploads.length, uploadsBefore)
@@ -1487,24 +1487,24 @@ test('sendFile maps getuploadurl/sendmessage errors and retries tokenless after 
 
     env.setUploadUrlResponse({ ret: -14, errcode: 0 })
     await assert.rejects(
-      env.client.sendFile(OWNER, file, { dataDir: env.dataDir }),
+      env.client.sendFile(OWNER, file, { dataDir: env.dataDir, allowedDirs: [env.workDir] }),
       (error: unknown) => error instanceof ILinkError && error.code === 'session_expired'
     )
     env.setUploadUrlResponse({ ret: -2, errcode: -2, errmsg: 'unknown error' })
     await assert.rejects(
-      env.client.sendFile(OWNER, file, { dataDir: env.dataDir }),
+      env.client.sendFile(OWNER, file, { dataDir: env.dataDir, allowedDirs: [env.workDir] }),
       (error: unknown) => error instanceof ILinkError && error.code === 'session_not_ready'
     )
     env.setUploadUrlResponse({ ret: 7, errcode: 0, errmsg: 'bad upload' })
     await assert.rejects(
-      env.client.sendFile(OWNER, file, { dataDir: env.dataDir }),
+      env.client.sendFile(OWNER, file, { dataDir: env.dataDir, allowedDirs: [env.workDir] }),
       (error: unknown) => error instanceof ILinkError && error.code === 'upload_url_failed'
     )
     env.setUploadUrlResponse({ upload_param: 'up-param-1' })
 
     // First sendmessage expires the context token: retried once tokenless.
     env.setSendResponse((_msg, index) => (index === 1 ? { ret: -14, errcode: 0 } : { ret: 0, errcode: 0 }))
-    const clientId = await env.client.sendFile(OWNER, file, { dataDir: env.dataDir })
+    const clientId = await env.client.sendFile(OWNER, file, { dataDir: env.dataDir, allowedDirs: [env.workDir] })
     assert.match(clientId, /^orca-wx-media-/)
     assert.equal(env.sendMessages.length, 2)
     assert.equal(env.sendMessages[0].context_token, 'ctx-1')
@@ -1514,17 +1514,17 @@ test('sendFile maps getuploadurl/sendmessage errors and retries tokenless after 
     // Tokenless session expiry / stale session / generic errors map to readable codes.
     env.setSendResponse(() => ({ ret: -14, errcode: 0 }))
     await assert.rejects(
-      env.client.sendFile(OWNER, file, { dataDir: env.dataDir }),
+      env.client.sendFile(OWNER, file, { dataDir: env.dataDir, allowedDirs: [env.workDir] }),
       (error: unknown) => error instanceof ILinkError && error.code === 'session_expired'
     )
     env.setSendResponse(() => ({ ret: -2, errcode: -2, errmsg: 'prepare failed' }))
     await assert.rejects(
-      env.client.sendFile(OWNER, file, { dataDir: env.dataDir }),
+      env.client.sendFile(OWNER, file, { dataDir: env.dataDir, allowedDirs: [env.workDir] }),
       (error: unknown) => error instanceof ILinkError && error.code === 'session_not_ready'
     )
     env.setSendResponse(() => ({ ret: 9, errcode: 0, errmsg: 'nope' }))
     await assert.rejects(
-      env.client.sendFile(OWNER, file, { dataDir: env.dataDir }),
+      env.client.sendFile(OWNER, file, { dataDir: env.dataDir, allowedDirs: [env.workDir] }),
       (error: unknown) => error instanceof ILinkError && error.code === 'media_send_failed'
     )
 
@@ -1533,7 +1533,7 @@ test('sendFile maps getuploadurl/sendmessage errors and retries tokenless after 
     env.setUploadDelayMs(2000)
     const controller = new AbortController()
     const before = env.uploads.length
-    const pending = env.client.sendFile(OWNER, file, { dataDir: env.dataDir, signal: controller.signal })
+    const pending = env.client.sendFile(OWNER, file, { dataDir: env.dataDir, allowedDirs: [env.workDir], signal: controller.signal })
     await waitFor(() => env.uploads.length > before, { label: 'upload started' })
     const started = Date.now()
     controller.abort()

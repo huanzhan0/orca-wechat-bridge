@@ -7,7 +7,7 @@ import { BridgeCoordinator } from './coordinator'
 import { WeixinILinkClient } from './ilink'
 import { OrcaRuntime } from './orca-runtime'
 import { BridgeStateStore } from './state'
-import { FakeOrcaRpc } from './test-utils'
+import { FakeOrcaCli } from './test-utils'
 
 async function makeTempDir(prefix: string): Promise<string> {
   return await mkdtemp(join(tmpdir(), prefix))
@@ -166,14 +166,14 @@ test('BridgeCoordinator attaches avatarAsset strictly by Bot UUID and leaves non
       'utf8'
     )
 
-    const fake = new FakeOrcaRpc()
+    const fake = new FakeOrcaCli()
     fake.bots = [
       { id: 'uuid-butler', name: '管家', agent: 'claude', chats: { home: true } },
       { id: 'uuid-mismatch', name: '重名但UUID不同', agent: 'codex', chats: { home: true } },
       { id: 'uuid-upload', name: '上传头像', agent: 'antigravity', chats: { home: true } }
     ]
     const runtime = new OrcaRuntime({
-      callImpl: (method, params) => fake.call(method, params),
+      runner: fake.runner,
       defaultTimeoutMs: 5000
     })
     const coordinator = new BridgeCoordinator({
