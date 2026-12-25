@@ -2,9 +2,12 @@
 // Outbound files are confined to an explicit allowlist: the bridge's dedicated outbox directory
 // (`<dataDir>/outbox`) plus any directories the user explicitly configures. Every path is
 // canonicalized with `realpath()` and checked for containment, on top of the format checks
-// (absolute path only, no control chars, no `.`/`..`/empty segments), sensitive-name defence,
-// no symlinks / reparse points in any component, regular single-link file owned by the current
-// user, size cap, open-then-fstat re-verification and bridge data-dir exclusion.
+// (absolute path only, no control chars, no `.`/`..`/empty segments), sensitive-name defence on
+// both the supplied and canonical paths, no symlinked leaf or symlink / reparse point below an
+// allowed root (OS-level symlinks above the root or an allowed root that is itself a symlink, such
+// as macOS `/var -> /private/var` and `/tmp -> /private/tmp`, are resolved canonically), regular
+// single-link file owned by the current user, size cap, open-then-fstat re-verification and bridge
+// data-dir exclusion.
 import { execFile } from 'node:child_process'
 import type { BigIntStats } from 'node:fs'
 import { lstat, open, realpath, stat } from 'node:fs/promises'
@@ -129,6 +132,11 @@ export function validateAttachmentPath(pathValue: string, options: AttachmentPat
       }
     }
   }
+  assertNotSensitiveParts(parts)
+  return { parts }
+}
+
+function assertNotSensitiveParts(parts: readonly string[]): void {
   const lower = parts.map((part) => part.toLowerCase())
   const last = lower[lower.length - 1]
   if (
@@ -138,7 +146,19 @@ export function validateAttachmentPath(pathValue: string, options: AttachmentPat
   ) {
     throw new AttachmentError('sensitive', 'Sensitive attachment refused')
   }
-  return { parts }
+}
+
+/** Re-run the sensitive-name defence on the canonical path so a symlinked ancestor cannot hide a sensitive segment. */
+function assertCanonicalPathNotSensitive(realPath: string): void {
+  if (process.platform === 'win32') {
+    const stripped = realPath.replace(/^\\\\\?\\UNC\\/i, '\\\\').replace(/^\\\\\?\\/, '')
+    const parts = /^[A-Za-z]:[\\/]/.test(stripped)
+      ? stripped.slice(3).split(/[\\/]/)
+      : stripped.split(/[\\/]/)
+    assertNotSensitiveParts(parts.filter(Boolean))
+  } else {
+    assertNotSensitiveParts(realPath.split('/').filter(Boolean))
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -401,6 +421,34 @@ async function resolveAllowedRoots(options: ReadAttachmentOptions): Promise<{
   return { outboxRoots, allowedRoots }
 }
 
+/**
+ * Allow a linked component only when it resolves to an allowed root or one of its ancestors and
+ * the link itself sits outside every allowed root. This tolerates OS-level links above the bridge
+ * folders (macOS `/var -> /private/var`, `/tmp -> /private/tmp`; Windows profile junctions) and an
+ * allowed directory that is itself a symlink (for example `allowedDirs: ["/tmp"]` on macOS),
+ * without permitting a link below an allowed root (which could redirect an outbox entry elsewhere).
+ */
+async function isAllowedAncestorLink(
+  linkPath: string,
+  allowedRoots: readonly string[]
+): Promise<boolean> {
+  if (allowedRoots.length === 0) return false
+  let target: string
+  try {
+    target = await realpath(linkPath)
+  } catch {
+    return false
+  }
+  if (!allowedRoots.some((root) => isWithinCanonicalRoot(target, root))) return false
+  let resolvedLinkPath: string
+  try {
+    resolvedLinkPath = join(await realpath(dirname(linkPath)), basename(linkPath))
+  } catch {
+    return false
+  }
+  return !allowedRoots.some((root) => isWithinCanonicalRoot(root, resolvedLinkPath))
+}
+
 function assertAllowedRoots(realPath: string, allowedRoots: readonly string[]): void {
   if (allowedRoots.length === 0) {
     throw new AttachmentError(
@@ -428,13 +476,21 @@ export async function readAttachment(options: ReadAttachmentOptions): Promise<At
   }
   if (rawPath.length > MAX_PATH_LENGTH) throw new AttachmentError('too_long', 'Attachment path is too long')
 
+  const roots = await resolveAllowedRoots(options)
   const components = componentsNative(rawPath)
   const normalizedPath = components[components.length - 1]
   let before: BigIntStats | null = null
   for (let index = 0; index < components.length; index += 1) {
     const stats = await lstatOrNull(components[index])
     if (!stats) throw new AttachmentError('not_found', 'Attachment file does not exist')
-    if (isLinked(stats)) throw new AttachmentError('linked', 'Linked attachment refused')
+    if (isLinked(stats)) {
+      if (
+        index === components.length - 1 ||
+        !(await isAllowedAncestorLink(components[index], roots.allowedRoots))
+      ) {
+        throw new AttachmentError('linked', 'Linked attachment refused')
+      }
+    }
     if (index === components.length - 1) before = stats
   }
   if (!before) throw new AttachmentError('not_found', 'Attachment file does not exist')
@@ -449,19 +505,19 @@ export async function readAttachment(options: ReadAttachmentOptions): Promise<At
   } catch {
     throw new AttachmentError('not_found', 'Attachment file does not exist')
   }
-  const roots = await resolveAllowedRoots(options)
+  assertCanonicalPathNotSensitive(real)
   await assertNotInBlockedRoots(real, options.dataDir, roots.outboxRoots, env)
   assertAllowedRoots(real, roots.allowedRoots)
 
   if (process.platform === 'win32') {
-    await assertWindowsOwner(normalizedPath)
+    await assertWindowsOwner(real)
   } else if (typeof process.getuid === 'function' && before.uid !== BigInt(process.getuid())) {
     throw new AttachmentError('owner', 'Attachment owner refused')
   }
 
   let handle: FileHandle
   try {
-    handle = await open(normalizedPath, 'r')
+    handle = await open(real, 'r')
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code
     if (code === 'ENOENT') throw new AttachmentError('not_found', 'Attachment file does not exist')
@@ -506,6 +562,7 @@ export async function readAttachment(options: ReadAttachmentOptions): Promise<At
     if (normalizeForCompare(finalReal) !== normalizeForCompare(real)) {
       throw new AttachmentError('changed', 'Attachment changed while reading')
     }
+    assertCanonicalPathNotSensitive(finalReal)
     // Re-verify the allowlist at the end, so a root swapped mid-read cannot widen what was sent.
     const finalRoots = await resolveAllowedRoots(options)
     await assertNotInBlockedRoots(finalReal, options.dataDir, finalRoots.outboxRoots, env)

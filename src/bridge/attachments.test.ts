@@ -193,10 +193,16 @@ test('readAttachment refuses default bridge data dirs and other weixin/qq bridge
   const root = await makeTemp('orca-attach-roots-')
   try {
     const fakeLocal = join(root, 'LocalAppData')
+    const fakeHome = join(root, 'home')
     const dataDir = join(root, 'own-data')
     await mkdir(defaultOutboxDir(dataDir), { recursive: true })
-    const legacy = join(fakeLocal, 'orca-im-bridge')
-    const current = join(fakeLocal, 'orca-wechat-bridge')
+    // defaultBridgeRoots uses LOCALAPPDATA on Windows and HOME elsewhere.
+    const legacy = process.platform === 'win32'
+      ? join(fakeLocal, 'orca-im-bridge')
+      : join(fakeHome, '.orca-im-bridge')
+    const current = process.platform === 'win32'
+      ? join(fakeLocal, 'orca-wechat-bridge')
+      : join(fakeHome, '.orca-wechat-bridge')
     await mkdir(legacy, { recursive: true })
     await mkdir(current, { recursive: true })
     const legacyFile = join(legacy, 'secret.json')
@@ -206,8 +212,8 @@ test('readAttachment refuses default bridge data dirs and other weixin/qq bridge
     const env = {
       ...process.env,
       LOCALAPPDATA: fakeLocal,
-      USERPROFILE: root,
-      HOME: root
+      USERPROFILE: fakeHome,
+      HOME: fakeHome
     }
     // Even explicitly allowlisting these directories cannot override the bridge-data refusal.
     await assert.rejects(
@@ -250,6 +256,143 @@ test('readAttachment refuses default bridge data dirs and other weixin/qq bridge
       (await readAttachment({ path: bridgeOther, dataDir, env, allowedDirs: [otherBridge] })).data.toString('utf8'),
       'ok'
     )
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('readAttachment tolerates symlinked ancestors and allowlist roots but refuses links below the root or as the leaf', async () => {
+  const root = await makeTemp('orca-attach-ancestor-')
+  try {
+    const realData = join(root, 'real-data')
+    const realOutbox = defaultOutboxDir(realData)
+    await mkdir(realOutbox, { recursive: true })
+    const okFile = join(realOutbox, 'ok.txt')
+    await writeFile(okFile, 'ok')
+
+    // Alias the data directory itself (a symlink above the outbox), like macOS /var -> /private/var.
+    const aliasData = join(root, 'alias-data')
+    let madeAlias = false
+    try {
+      await symlink(realData, aliasData, process.platform === 'win32' ? 'junction' : 'dir')
+      madeAlias = true
+    } catch {
+      madeAlias = false
+    }
+    if (!madeAlias) return
+
+    // A linked leaf is refused even when the same symlink is tolerated as an ancestor.
+    await assert.rejects(
+      readAttachment({ path: aliasData, dataDir: aliasData }),
+      rejectedKind('linked')
+    )
+
+    // A path traversing a symlink above the allowed root is allowed once it resolves inside it.
+    assert.equal(
+      (await readAttachment({ path: join(aliasData, 'outbox', 'ok.txt'), dataDir: aliasData })).data.toString('utf8'),
+      'ok'
+    )
+
+    // Bridge data outside the outbox stays refused when reached through the same symlinked ancestor.
+    const stateFile = join(realData, 'state.json')
+    await writeFile(stateFile, '{}')
+    await assert.rejects(
+      readAttachment({ path: join(aliasData, 'state.json'), dataDir: aliasData }),
+      rejectedKind('data_dir')
+    )
+
+    // A configured allowlist directory that is itself a symlink (e.g. macOS allowedDirs: ['/tmp'])
+    // resolves canonically and works when addressed through that link.
+    const realAllowed = join(root, 'real-allowed')
+    const linkedAllowed = join(root, 'linked-allowed')
+    await mkdir(realAllowed)
+    await writeFile(join(realAllowed, 'doc.txt'), 'doc')
+    let madeAllowedLink = false
+    try {
+      await symlink(realAllowed, linkedAllowed, process.platform === 'win32' ? 'junction' : 'dir')
+      madeAllowedLink = true
+    } catch {
+      madeAllowedLink = false
+    }
+    if (madeAllowedLink) {
+      await assert.rejects(
+        readAttachment({ path: linkedAllowed, dataDir: realData, allowedDirs: [linkedAllowed] }),
+        rejectedKind('linked')
+      )
+      assert.equal(
+        (await readAttachment({
+          path: join(linkedAllowed, 'doc.txt'),
+          dataDir: realData,
+          allowedDirs: [linkedAllowed]
+        })).data.toString('utf8'),
+        'doc'
+      )
+    }
+
+    // A symlink below the allowed root stays refused, even when it points at the outbox parent
+    // and the final path would still resolve back inside the outbox.
+    const upLink = join(realOutbox, 'up')
+    let madeUpLink = false
+    try {
+      await symlink(realData, upLink, process.platform === 'win32' ? 'junction' : 'dir')
+      madeUpLink = true
+    } catch {
+      madeUpLink = false
+    }
+    if (madeUpLink) {
+      await assert.rejects(
+        readAttachment({ path: join(realOutbox, 'up', 'outbox', 'ok.txt'), dataDir: realData }),
+        rejectedKind('linked')
+      )
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('readAttachment re-applies the sensitive-name defence to the canonical path', async () => {
+  const root = await makeTemp('orca-attach-sensitive-link-')
+  try {
+    const dataDir = join(root, '.orca', 'wechat-bridge')
+    const outbox = defaultOutboxDir(dataDir)
+    await mkdir(outbox, { recursive: true })
+    const botJson = join(outbox, 'bot.json')
+    await writeFile(botJson, '{}')
+
+    // An ancestor symlink must not hide the .orca / bot.json rule enforced on the canonical path.
+    const aliasData = join(root, 'alias-data')
+    let madeAlias = false
+    try {
+      await symlink(dataDir, aliasData, process.platform === 'win32' ? 'junction' : 'dir')
+      madeAlias = true
+    } catch {
+      madeAlias = false
+    }
+    if (madeAlias) {
+      await assert.rejects(
+        readAttachment({ path: join(aliasData, 'outbox', 'bot.json'), dataDir }),
+        rejectedKind('sensitive')
+      )
+    }
+
+    // A symlinked allowlist root whose canonical target contains a sensitive directory name.
+    const sshDir = join(root, '.ssh')
+    await mkdir(sshDir)
+    await writeFile(join(sshDir, 'id_rsa'), 'secret')
+    const sshAlias = join(root, 'ssh-alias')
+    let madeSshAlias = false
+    try {
+      await symlink(sshDir, sshAlias, process.platform === 'win32' ? 'junction' : 'dir')
+      madeSshAlias = true
+    } catch {
+      madeSshAlias = false
+    }
+    if (madeSshAlias) {
+      await assert.rejects(
+        readAttachment({ path: join(sshAlias, 'id_rsa'), dataDir, allowedDirs: [sshAlias] }),
+        rejectedKind('sensitive')
+      )
+    }
   } finally {
     await rm(root, { recursive: true, force: true })
   }
