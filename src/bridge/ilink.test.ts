@@ -876,6 +876,127 @@ test('sendText drops a stale context_token and retries tokenless (once per chat)
   }
 })
 
+test('sendText drops a stale context_token on -2 rate-limited/empty errmsg and retries tokenless', async () => {
+  const responses = [
+    { ret: -2, errcode: -2, errmsg: 'rate limited' },
+    { ret: -2, errcode: -2, errmsg: '' },
+    { ret: -2, errcode: 0 }
+  ]
+  for (const staleResponse of responses) {
+    const server = await FakeHttpServer.start((req) => {
+      if (req.path !== '/ilink/bot/sendmessage') return { status: 404, body: {} }
+      const msg = req.body?.msg as Record<string, unknown>
+      if (msg.context_token === 'ctx-old') return { body: staleResponse }
+      return { body: { ret: 0, errcode: 0, message_id: 'ok' } }
+    })
+    try {
+      const tokenChanges: Array<[string, string | null]> = []
+      const delays: number[] = []
+      const client = new WeixinILinkClient({
+        accountId: ACCOUNT,
+        token: 'tok',
+        ownerUserId: OWNER,
+        baseUrl: server.baseUrl,
+        contextTokens: { [OWNER]: 'ctx-old' },
+        onContextTokenChange: (userId, token) => tokenChanges.push([userId, token]),
+        sleepImpl: async (ms) => {
+          delays.push(ms)
+        }
+      })
+      const ids = await client.sendText(OWNER, 'push hello')
+      assert.equal(ids.length, 1)
+      assert.deepEqual(tokenChanges, [[OWNER, null]])
+      const messages = sentMessages(server)
+      assert.equal(messages.length, 2)
+      assert.equal(messages[0].context_token, 'ctx-old')
+      assert.equal('context_token' in messages[1], false)
+      assert.equal(client.getContextToken(OWNER), undefined)
+      assert.deepEqual(delays, [])
+    } finally {
+      await server.close()
+    }
+  }
+})
+
+test('sendText falls back to rate-limit backoff when the tokenless retry is still limited', async () => {
+  let calls = 0
+  const server = await FakeHttpServer.start((req) => {
+    if (req.path !== '/ilink/bot/sendmessage') return { status: 404, body: {} }
+    calls += 1
+    if (calls === 1) return { body: { ret: -2, errcode: 0, errmsg: 'rate limited' } }
+    return { body: { ret: -2, errcode: 0, errmsg: 'too fast' } }
+  })
+  try {
+    const delays: number[] = []
+    const tokenChanges: Array<string | null> = []
+    const client = new WeixinILinkClient({
+      accountId: ACCOUNT,
+      token: 'tok',
+      ownerUserId: OWNER,
+      baseUrl: server.baseUrl,
+      contextTokens: { [OWNER]: 'ctx-1' },
+      onContextTokenChange: (_userId, token) => tokenChanges.push(token),
+      sendChunkRetries: 1,
+      rateLimitCooldownMs: 0,
+      rateLimitRetryBaseMs: 5,
+      sleepImpl: async (ms) => {
+        delays.push(ms)
+      }
+    })
+    await assert.rejects(
+      client.sendText(OWNER, 'limited'),
+      (error: unknown) => error instanceof ILinkError && error.code === 'rate_limited'
+    )
+    const messages = sentMessages(server)
+    assert.equal(messages.length, 3)
+    assert.equal(messages[0].context_token, 'ctx-1')
+    assert.equal('context_token' in messages[1], false)
+    assert.equal('context_token' in messages[2], false)
+    assert.deepEqual(tokenChanges, [null])
+    assert.deepEqual(delays, [5])
+  } finally {
+    await server.close()
+  }
+})
+
+test('sendText keeps the context token when -2 errmsg clearly indicates frequency limiting', async () => {
+  const server = await FakeHttpServer.start((req) => {
+    if (req.path === '/ilink/bot/sendmessage') return { body: { ret: -2, errcode: -2, errmsg: 'freq limit' } }
+    return { status: 404, body: {} }
+  })
+  try {
+    const delays: number[] = []
+    const tokenChanges: Array<string | null> = []
+    const client = new WeixinILinkClient({
+      accountId: ACCOUNT,
+      token: 'tok',
+      ownerUserId: OWNER,
+      baseUrl: server.baseUrl,
+      contextTokens: { [OWNER]: 'ctx-1' },
+      onContextTokenChange: (_userId, token) => tokenChanges.push(token),
+      sendChunkRetries: 1,
+      rateLimitCooldownMs: 0,
+      rateLimitRetryBaseMs: 7,
+      sleepImpl: async (ms) => {
+        delays.push(ms)
+      }
+    })
+    await assert.rejects(
+      client.sendText(OWNER, 'freq'),
+      (error: unknown) => error instanceof ILinkError && error.code === 'rate_limited'
+    )
+    const messages = sentMessages(server)
+    assert.equal(messages.length, 2)
+    assert.equal(messages[0].context_token, 'ctx-1')
+    assert.equal(messages[1].context_token, 'ctx-1')
+    assert.deepEqual(tokenChanges, [])
+    assert.equal(client.getContextToken(OWNER), 'ctx-1')
+    assert.deepEqual(delays, [7])
+  } finally {
+    await server.close()
+  }
+})
+
 test('sendText retries HTTP failures with linear delays and succeeds within the retry budget', async () => {
   let calls = 0
   const server = await FakeHttpServer.start((req) => {
@@ -1539,6 +1660,28 @@ test('sendFile maps getuploadurl/sendmessage errors and retries tokenless after 
     controller.abort()
     await assert.rejects(pending, (error: unknown) => error instanceof Error && error.name === 'AbortError')
     assert.ok(Date.now() - started < 1000)
+  } finally {
+    await env.cleanup()
+  }
+})
+
+test('sendFile drops a stale context_token on -2 rate-limited errmsg and retries tokenless', async () => {
+  const env = await createMediaEnv({ contextTokens: { [OWNER]: 'ctx-1' } })
+  try {
+    const file = join(env.workDir, 'push.txt')
+    await writeFile(file, 'push attachment')
+    env.setSendResponse((_msg, index) =>
+      index === 1 ? { ret: -2, errcode: -2, errmsg: 'rate limited' } : { ret: 0, errcode: 0 }
+    )
+    const clientId = await env.client.sendFile(OWNER, file, {
+      dataDir: env.dataDir,
+      allowedDirs: [env.workDir]
+    })
+    assert.match(clientId, /^orca-wx-media-/)
+    assert.equal(env.sendMessages.length, 2)
+    assert.equal(env.sendMessages[0].context_token, 'ctx-1')
+    assert.equal('context_token' in env.sendMessages[1], false)
+    assert.equal(env.client.getContextToken(OWNER), undefined)
   } finally {
     await env.cleanup()
   }

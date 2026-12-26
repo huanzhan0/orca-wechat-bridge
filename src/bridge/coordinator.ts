@@ -2,7 +2,8 @@
 // routing, turn tracking via the public Orca CLI (`orca agent send|wait|read`) and snapshot
 // emission for the panel.
 import { createHash } from 'node:crypto'
-import { resolve as resolvePath } from 'node:path'
+import { readdir, rename, rm } from 'node:fs/promises'
+import { join, resolve as resolvePath } from 'node:path'
 import {
   ILINK_BASE_URL,
   InboundDeduplicator,
@@ -52,6 +53,26 @@ import type {
   ModelOption,
   OrcaRuntimeApi
 } from './orca-runtime'
+import {
+  DEFAULT_PUSH_QUEUE_INTERVAL_MS,
+  PUSH_QUEUE_MAX_BYTES,
+  PUSH_QUEUE_PROCESSING_STALE_MS,
+  PUSH_QUEUE_RESULT_TTL_MS,
+  PushQueueError,
+  cleanupExpiredPushQueueResults,
+  cleanupStalePushQueueProcessing,
+  ensurePushQueueDirs,
+  isPushQueueFileName,
+  parsePushQueuePayload,
+  pushQueueDir,
+  pushQueueErrorCode as safeErrorCode,
+  pushQueueProcessingPath,
+  pushQueueResultsDir,
+  pushQueueStem,
+  readPushQueueFile,
+  writePushQueueReceipt
+} from './push-queue'
+import type { PushQueuePayload, PushQueueReceipt } from './push-queue'
 import {
   BridgeStateStore,
   dataDirLabel,
@@ -624,6 +645,14 @@ export interface BridgeCoordinatorOptions {
   mirrorMaxBackoffMs?: number
   /** Sleep used by the mirror watcher (kept separate from the turn poll fast sleep in tests). */
   mirrorSleep?: (ms: number, signal?: AbortSignal) => Promise<void>
+  /** Push-queue scan interval (defaults to 1000ms). */
+  pushQueueIntervalMs?: number
+  /** Sleep used by the push-queue loop (tests inject a fast or abort-aware sleep). */
+  pushQueueSleep?: (ms: number, signal?: AbortSignal) => Promise<void>
+  /** How long push-queue receipts are kept before cleanup (defaults to 24 hours). */
+  pushQueueResultTtlMs?: number
+  /** Age of orphaned `.processing.*` entries removed at startup (defaults to 24 hours). */
+  pushQueueProcessingStaleMs?: number
   poll?: Partial<Omit<PollLoopOptions, 'signal'>>
   logLimit?: number
   /** Legacy orca-im-bridge data directory (defaults to ORCA_IM_BRIDGE_LEGACY_DIR or the platform default). */
@@ -746,6 +775,10 @@ export class BridgeCoordinator {
   private readonly mirrorBaseBackoffMs: number
   private readonly mirrorMaxBackoffMs: number
   private readonly mirrorSleepImpl: (ms: number, signal?: AbortSignal) => Promise<void>
+  private readonly pushQueueIntervalMs: number
+  private readonly pushQueueSleepImpl: (ms: number, signal?: AbortSignal) => Promise<void>
+  private readonly pushQueueResultTtlMs: number
+  private readonly pushQueueProcessingStaleMs: number
   private readonly pollOptions: Partial<Omit<PollLoopOptions, 'signal'>>
   private readonly logLimit: number
   private readonly legacyDirOption?: string
@@ -789,6 +822,8 @@ export class BridgeCoordinator {
   private mirrorAbort?: AbortController
   private mirrorWakeAbort?: AbortController
   private mirrorPromise?: Promise<void>
+  private pushQueueAbort?: AbortController
+  private pushQueuePromise?: Promise<void>
   private mirrorBaselinePending = true
   private mirrorReadFailures = 0
   private mirrorSendFailures = 0
@@ -835,6 +870,10 @@ export class BridgeCoordinator {
     this.mirrorBaseBackoffMs = options.mirrorBaseBackoffMs ?? 2_000
     this.mirrorMaxBackoffMs = options.mirrorMaxBackoffMs ?? 30_000
     this.mirrorSleepImpl = options.mirrorSleep ?? defaultSleep
+    this.pushQueueIntervalMs = options.pushQueueIntervalMs ?? DEFAULT_PUSH_QUEUE_INTERVAL_MS
+    this.pushQueueSleepImpl = options.pushQueueSleep ?? defaultSleep
+    this.pushQueueResultTtlMs = options.pushQueueResultTtlMs ?? PUSH_QUEUE_RESULT_TTL_MS
+    this.pushQueueProcessingStaleMs = options.pushQueueProcessingStaleMs ?? PUSH_QUEUE_PROCESSING_STALE_MS
     this.pollOptions = options.poll ?? {}
     this.logLimit = options.logLimit ?? 200
     this.legacyDirOption = options.legacyDir
@@ -975,6 +1014,7 @@ export class BridgeCoordinator {
     this.stopped = false
     this.lifecycleAbort = new AbortController()
     await this.store.ensure()
+    await this.preparePushQueue()
     try {
       this.state = await this.store.loadState()
     } catch (error) {
@@ -989,6 +1029,7 @@ export class BridgeCoordinator {
     await this.refreshRuntimeInfo()
     this.emitSnapshot()
     this.startMirrorWatcher()
+    this.startPushQueue()
     if (this.loginState === 'logged_in' && this.state.accountId) {
       this.startPolling()
       void this.recoverPendingTurnOnStart()
@@ -1008,6 +1049,15 @@ export class BridgeCoordinator {
     }
     const mirror = this.mirrorPromise
     if (mirror) await Promise.race([mirror.catch(() => undefined), this.sleepImpl(300)])
+    if (this.pushQueueAbort) {
+      try {
+        this.pushQueueAbort.abort()
+      } catch {
+        // ignore
+      }
+    }
+    const pushQueue = this.pushQueuePromise
+    if (pushQueue) await Promise.race([pushQueue.catch(() => undefined), this.sleepImpl(300)])
     const active = this.activeTurn
     if (active) {
       active.cancelRequested = true
@@ -2809,6 +2859,260 @@ export class BridgeCoordinator {
       return
     }
     await this.sendReply(SYNC_USAGE_TEXT)
+  }
+
+  // --- local push queue (<dataDir>/push-queue) -----------------------------
+
+  private async preparePushQueue(): Promise<void> {
+    try {
+      const { queueDir, resultsDir } = await ensurePushQueueDirs(this.store.dataDir)
+      await cleanupStalePushQueueProcessing(queueDir, this.now(), this.pushQueueProcessingStaleMs)
+      await cleanupExpiredPushQueueResults(resultsDir, this.now(), this.pushQueueResultTtlMs)
+    } catch (error) {
+      const code = safeErrorCode(error)
+      this.log('warn', `push-queue init failed${code ? ` (${code})` : ''}`)
+    }
+  }
+
+  private startPushQueue(): void {
+    if (this.pushQueuePromise || this.stopped) return
+    const abort = new AbortController()
+    this.pushQueueAbort = abort
+    const run = this.runPushQueueLoop(abort.signal).finally(() => {
+      if (this.pushQueueAbort === abort) {
+        this.pushQueueAbort = undefined
+        this.pushQueuePromise = undefined
+      }
+    })
+    this.pushQueuePromise = run
+    void run.catch(() => undefined)
+  }
+
+  private async runPushQueueLoop(signal: AbortSignal): Promise<void> {
+    while (!this.stopped && !signal.aborted) {
+      try {
+        await this.pushQueueTick(signal)
+      } catch (error) {
+        if (!this.stopped && !signal.aborted) {
+          const code = safeErrorCode(error)
+          this.log('warn', `push-queue scan failed${code ? ` (${code})` : ''}`)
+        }
+      }
+      if (this.stopped || signal.aborted) break
+      try {
+        await this.pushQueueSleepImpl(this.pushQueueIntervalMs, signal)
+      } catch {
+        if (this.stopped || signal.aborted) break
+        // Woken early: scan again immediately.
+      }
+    }
+  }
+
+  private async pushQueueTick(signal: AbortSignal): Promise<void> {
+    if (this.stopped || signal.aborted) return
+    const queueDir = pushQueueDir(this.store.dataDir)
+    const resultsDir = pushQueueResultsDir(this.store.dataDir)
+    try {
+      await cleanupExpiredPushQueueResults(resultsDir, this.now(), this.pushQueueResultTtlMs)
+    } catch {
+      // Receipt cleanup is best effort and must not stop scanning.
+    }
+    const entries = await readdir(queueDir, { withFileTypes: true }).catch((error: unknown) => {
+      if (safeErrorCode(error) === 'ENOENT') return null
+      throw error
+    })
+    if (!entries) {
+      try {
+        await ensurePushQueueDirs(this.store.dataDir)
+      } catch {
+        // Recreated on the next scan if needed.
+      }
+      return
+    }
+    const names = entries
+      .filter((entry) => !entry.isDirectory() && isPushQueueFileName(entry.name))
+      .map((entry) => entry.name)
+      .sort()
+    for (const name of names) {
+      if (this.stopped || signal.aborted) break
+      await this.consumePushQueueEntry(queueDir, resultsDir, name, signal)
+    }
+  }
+
+  private pushQueueDeliveryBlock(): { code: string; message: string } | null {
+    if (this.loginState === 'expired') {
+      return { code: 'session_expired', message: 'WeChat session expired; scan the QR code again' }
+    }
+    if (this.loginState !== 'logged_in' || !this.ilink.configuredToken) {
+      return { code: 'not_logged_in', message: 'WeChat is not logged in' }
+    }
+    const owner = this.state.ownerUserId ?? ''
+    if (!owner || !this.ilink.isDmAllowed(owner)) {
+      return { code: 'owner_missing', message: 'WeChat owner destination is not configured' }
+    }
+    return null
+  }
+
+  private pushQueueFailure(error: unknown): { code: string; message: string } {
+    if (error instanceof PushQueueError) return { code: error.code, message: error.message }
+    if (error instanceof AttachmentError) {
+      return { code: 'attachment_refused', message: `Attachment refused (${error.kind})` }
+    }
+    if (error instanceof MediaError) {
+      return { code: 'send_failed', message: `WeChat media delivery failed (${error.code})` }
+    }
+    if (error instanceof ILinkError) {
+      switch (error.code) {
+        case 'session_expired':
+          return { code: 'session_expired', message: 'WeChat session expired; scan the QR code again' }
+        case 'session_not_ready':
+          return { code: 'session_not_ready', message: 'WeChat session not ready' }
+        case 'rate_limited':
+          return { code: 'rate_limited', message: 'WeChat rate limited the message' }
+        case 'timeout':
+          return { code: 'timeout', message: 'WeChat request timed out' }
+        case 'destination_refused':
+          return { code: 'owner_missing', message: 'WeChat owner destination is not configured' }
+        case 'http_status':
+          return { code: 'http_error', message: `WeChat HTTP error${error.status ? ` (${error.status})` : ''}` }
+        case 'network':
+          return { code: 'network_error', message: 'WeChat network error' }
+        default:
+          return {
+            code: 'send_failed',
+            message: `WeChat send failed (${/^[a-z0-9_]+$/.test(error.code) ? error.code : 'error'})`
+          }
+      }
+    }
+    if (isAbortError(error)) return { code: 'aborted', message: 'Bridge stopped before sending' }
+    return { code: 'send_failed', message: 'Push-queue delivery failed' }
+  }
+
+  private async removeQueueEntry(filePath: string): Promise<void> {
+    try {
+      await rm(filePath, { force: true, recursive: true })
+    } catch (error) {
+      const code = safeErrorCode(error)
+      this.log('warn', `push-queue cleanup failed${code ? ` (${code})` : ''}`)
+    }
+  }
+
+  private async writePushQueueReceiptSafe(
+    resultsDir: string,
+    stem: string,
+    receipt: PushQueueReceipt
+  ): Promise<void> {
+    try {
+      await writePushQueueReceipt(resultsDir, stem, receipt)
+    } catch (error) {
+      const code = safeErrorCode(error)
+      this.log('warn', `push-queue receipt write failed${code ? ` (${code})` : ''}`)
+    }
+  }
+
+  private async failPushQueueEntry(
+    processingPath: string,
+    resultsDir: string,
+    stem: string,
+    code: string,
+    message: string
+  ): Promise<void> {
+    await this.removeQueueEntry(processingPath)
+    await this.writePushQueueReceiptSafe(resultsDir, stem, {
+      ok: false,
+      at: this.now(),
+      code,
+      error: message
+    })
+  }
+
+  private async consumePushQueueEntry(
+    queueDir: string,
+    resultsDir: string,
+    fileName: string,
+    signal: AbortSignal
+  ): Promise<void> {
+    const stem = pushQueueStem(fileName)
+    const sourcePath = join(queueDir, fileName)
+    const processingPath = pushQueueProcessingPath(queueDir, fileName)
+    try {
+      await rename(sourcePath, processingPath)
+    } catch (error) {
+      if (safeErrorCode(error) === 'ENOENT') return
+      const code = safeErrorCode(error)
+      this.log('warn', `push-queue claim skipped${code ? ` (${code})` : ''}`)
+      return
+    }
+
+    let payload: PushQueuePayload
+    try {
+      if (this.stopped || signal.aborted) {
+        await this.failPushQueueEntry(
+          processingPath,
+          resultsDir,
+          stem,
+          'aborted',
+          'Bridge stopped before sending'
+        )
+        return
+      }
+      const content = await readPushQueueFile(processingPath, PUSH_QUEUE_MAX_BYTES)
+      payload = parsePushQueuePayload(fileName, content)
+    } catch (error) {
+      const failure = this.pushQueueFailure(error)
+      await this.failPushQueueEntry(processingPath, resultsDir, stem, failure.code, failure.message)
+      this.log('warn', `push-queue message rejected (${failure.code})`)
+      return
+    }
+
+    await this.withDeliveryLock(async () => {
+      try {
+        if (this.stopped || signal.aborted) {
+          throw new PushQueueError('aborted', 'Bridge stopped before sending')
+        }
+        const block = this.pushQueueDeliveryBlock()
+        if (block) throw new PushQueueError(block.code, block.message)
+        const to = this.state.ownerUserId ?? ''
+        if (!to || !this.ilink.isDmAllowed(to)) {
+          throw new PushQueueError('owner_missing', 'WeChat owner destination is not configured')
+        }
+        const clientIds: string[] = []
+        for (const filePath of payload.files) {
+          if (this.stopped || signal.aborted) {
+            throw new PushQueueError('aborted', 'Bridge stopped before sending')
+          }
+          const clientId = await this.ilink.sendFile(to, filePath, {
+            dataDir: this.store.dataDir,
+            allowedDirs: this.allowedAttachmentDirs,
+            outboxDir: this.store.outboxDir,
+            maxBytes: this.attachmentMaxBytes,
+            signal
+          })
+          clientIds.push(clientId)
+        }
+        if (payload.text) {
+          if (this.stopped || signal.aborted) {
+            throw new PushQueueError('aborted', 'Bridge stopped before sending')
+          }
+          const ids = await this.ilink.sendText(to, payload.text)
+          clientIds.push(...ids)
+        }
+        await this.removeQueueEntry(processingPath)
+        await this.writePushQueueReceiptSafe(resultsDir, stem, {
+          ok: true,
+          at: this.now(),
+          clientIds
+        })
+        this.log('info', 'push-queue message delivered')
+      } catch (error) {
+        if (error instanceof ILinkError && error.code === 'session_expired') {
+          await this.markSessionExpired()
+        }
+        const failure = this.pushQueueFailure(error)
+        await this.failPushQueueEntry(processingPath, resultsDir, stem, failure.code, failure.message)
+        this.log('warn', `push-queue message failed (${failure.code})`)
+      }
+    })
   }
 
   // --- desktop -> WeChat mirror watcher ------------------------------------

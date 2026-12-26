@@ -1,6 +1,6 @@
 import { assert, test } from 'orca/testing'
 import { createHash } from 'node:crypto'
-import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
+import { link, lstat, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import {
@@ -559,6 +559,61 @@ async function withMirrorHarness(
   try {
     if (initialEntries.length > 0) h.fake.setEntries(HOME_CHAT_ID, initialEntries)
     await h.start()
+    await run(h)
+  } finally {
+    await h.close()
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Local push queue (<dataDir>/push-queue)
+// ---------------------------------------------------------------------------
+
+function fastPushQueueOptions(extra: Partial<BridgeCoordinatorOptions> = {}): Partial<BridgeCoordinatorOptions> {
+  return {
+    pushQueueIntervalMs: 10,
+    pushQueueSleep: fastSleep,
+    ...extra
+  }
+}
+
+function pushQueueDirs(h: Harness): { queueDir: string; resultsDir: string } {
+  const queueDir = join(h.dir, 'push-queue')
+  return { queueDir, resultsDir: join(queueDir, 'results') }
+}
+
+async function writeQueueEntry(h: Harness, name: string, content: string): Promise<void> {
+  const { queueDir } = pushQueueDirs(h)
+  await mkdir(queueDir, { recursive: true })
+  await writeFile(join(queueDir, name), content, 'utf8')
+}
+
+async function readQueueReceipt(h: Harness, stem: string): Promise<Record<string, unknown>> {
+  const path = join(pushQueueDirs(h).resultsDir, `${stem}.json`)
+  const text = await waitFor(
+    async () => {
+      try {
+        return await readFile(path, 'utf8')
+      } catch {
+        return undefined
+      }
+    },
+    { label: `push-queue receipt ${stem}`, timeoutMs: 3000, intervalMs: 5 }
+  )
+  return JSON.parse(text) as Record<string, unknown>
+}
+
+async function withPushQueueHarness(
+  run: (h: Harness) => Promise<void>,
+  options: HarnessOptions = {}
+): Promise<void> {
+  const coordinatorOptions = fastPushQueueOptions(options.coordinatorOptions ?? {})
+  const h = await createHarness({
+    ...options,
+    coordinatorOptions
+  })
+  try {
+    if (options.skipStart !== true) await h.start()
     await run(h)
   } finally {
     await h.close()
@@ -1338,6 +1393,355 @@ test('/sync reports and toggles mirroring and resets the baseline when re-enable
     h.pushInbound('/sync maybe')
     await h.waitForReply(SYNC_USAGE_TEXT)
   })
+})
+
+// ---------------------------------------------------------------------------
+// Local push queue (<dataDir>/push-queue)
+// ---------------------------------------------------------------------------
+
+test('push-queue delivers md, txt and json payloads to the owner with deterministic receipts', async () => {
+  await withPushQueueHarness(async (h) => {
+    const attachment = await h.writeAttachment('push-allowlisted.txt', 'push attachment body')
+    const outboxFile = join(h.dir, 'outbox', 'from-outbox.txt')
+    await writeFile(outboxFile, 'outbox body')
+    await writeQueueEntry(h, 'note.md', '  hello **md**  \n')
+    await writeQueueEntry(h, 'plain.txt', 'hello txt')
+    await writeQueueEntry(
+      h,
+      'combo.json',
+      JSON.stringify({
+        text: 'json text',
+        files: [attachment],
+        to: 'stranger@im.wechat',
+        recipient: 'stranger@im.wechat',
+        ownerUserId: 'stranger@im.wechat'
+      })
+    )
+    await writeQueueEntry(h, 'outbox.json', JSON.stringify({ files: [outboxFile] }))
+
+    const noteReceipt = await readQueueReceipt(h, 'note')
+    const plainReceipt = await readQueueReceipt(h, 'plain')
+    const comboReceipt = await readQueueReceipt(h, 'combo')
+    const outboxReceipt = await readQueueReceipt(h, 'outbox')
+
+    assert.equal(noteReceipt.ok, true)
+    assert.equal(typeof noteReceipt.at, 'number')
+    assert.equal((noteReceipt.clientIds as string[]).length, 1)
+    assert.equal(plainReceipt.ok, true)
+    assert.equal((plainReceipt.clientIds as string[]).length, 1)
+    assert.equal(comboReceipt.ok, true)
+    assert.equal((comboReceipt.clientIds as string[]).length, 2)
+    assert.equal(outboxReceipt.ok, true)
+    assert.equal((outboxReceipt.clientIds as string[]).length, 1)
+
+    const texts = h.sentTexts()
+    assert.ok(texts.includes('hello **md**'))
+    assert.ok(texts.includes('hello txt'))
+    assert.ok(texts.includes('json text'))
+    assert.equal(mediaMessages(h).length, 2)
+    // Recipient fields in the JSON are ignored: only the signed-in owner is ever addressed.
+    assert.ok(h.sentMessages.every((msg) => msg.to_user_id === OWNER))
+    assert.ok(!h.sentMessages.some((msg) => String(msg.to_user_id).includes('stranger')))
+
+    const sentClientIds = new Set(h.sentMessages.map((msg) => String(msg.client_id)))
+    for (const receipt of [noteReceipt, plainReceipt, comboReceipt, outboxReceipt]) {
+      for (const id of receipt.clientIds as string[]) assert.ok(sentClientIds.has(id))
+    }
+    assert.equal((await h.store.loadState()).selectedBot?.id, BOT_ID)
+    const queueEntries = await readdir(pushQueueDirs(h).queueDir)
+    assert.ok(!queueEntries.some((name) => name.startsWith('.processing.')))
+    assert.ok(!queueEntries.includes('note.md'))
+    assert.ok(!queueEntries.includes('plain.txt'))
+    assert.ok(!queueEntries.includes('combo.json'))
+  })
+})
+
+test('push-queue ignores hidden files, non-whitelisted suffixes and subdirectories', async () => {
+  await withPushQueueHarness(async (h) => {
+    const { queueDir, resultsDir } = pushQueueDirs(h)
+    await mkdir(join(queueDir, 'nested.md'), { recursive: true })
+    await writeFile(join(queueDir, 'nested.md', 'inner.md'), 'nested')
+    await writeQueueEntry(h, '.hidden.tmp', 'hidden')
+    await writeQueueEntry(h, 'draft.tmp', 'tmp')
+    await writeQueueEntry(h, 'program.exe', 'exe')
+    await delay(60)
+    assert.equal(h.sentTexts().length, 0)
+    assert.deepEqual(await readdir(resultsDir), [])
+    const entries = await readdir(queueDir)
+    assert.ok(entries.includes('draft.tmp'))
+    assert.ok(entries.includes('program.exe'))
+    assert.ok(entries.includes('nested.md'))
+    assert.ok(entries.includes('.hidden.tmp'))
+
+    // The loop is still alive and consumes a valid file dropped afterwards.
+    await writeQueueEntry(h, 'ok.txt', 'works')
+    const receipt = await readQueueReceipt(h, 'ok')
+    assert.equal(receipt.ok, true)
+    assert.ok(h.sentTexts().includes('works'))
+  })
+})
+
+test('push-queue rejects symlinks, hard links, oversized files and invalid payloads with failure receipts', async () => {
+  await withPushQueueHarness(async (h) => {
+    const { queueDir } = pushQueueDirs(h)
+    const symlinkTarget = join(h.outsideDir, 'target.txt')
+    await writeFile(symlinkTarget, 'must not be sent')
+    let symlinkCreated = true
+    try {
+      await symlink(symlinkTarget, join(queueDir, 'linked.md'))
+    } catch {
+      symlinkCreated = false
+    }
+    let hardlinkCreated = true
+    try {
+      await link(symlinkTarget, join(queueDir, 'hard.md'))
+    } catch {
+      hardlinkCreated = false
+    }
+    await writeQueueEntry(h, 'big.txt', 'x'.repeat(512 * 1024 + 1))
+    await writeQueueEntry(h, 'bad.json', '{not valid json')
+    await writeQueueEntry(h, 'empty.md', '   \n  ')
+    await writeQueueEntry(h, 'payload.json', JSON.stringify({ text: '   ', files: [] }))
+    await writeQueueEntry(h, 'bad-types.json', JSON.stringify({ text: 5, files: ['ok'] }))
+
+    const big = await readQueueReceipt(h, 'big')
+    assert.equal(big.ok, false)
+    assert.equal(big.code, 'file_too_large')
+    assert.equal(typeof big.error, 'string')
+    assert.ok(!(big.error as string).includes(queueDir))
+
+    const badJson = await readQueueReceipt(h, 'bad')
+    assert.equal(badJson.ok, false)
+    assert.equal(badJson.code, 'invalid_json')
+
+    const empty = await readQueueReceipt(h, 'empty')
+    assert.equal(empty.ok, false)
+    assert.equal(empty.code, 'empty_text')
+
+    const payload = await readQueueReceipt(h, 'payload')
+    assert.equal(payload.ok, false)
+    assert.equal(payload.code, 'invalid_payload')
+
+    const badTypes = await readQueueReceipt(h, 'bad-types')
+    assert.equal(badTypes.ok, false)
+    assert.equal(badTypes.code, 'invalid_payload')
+
+    if (symlinkCreated) {
+      const linked = await readQueueReceipt(h, 'linked')
+      assert.equal(linked.ok, false)
+      assert.equal(linked.code, 'invalid_file')
+      assert.ok((await lstat(symlinkTarget)).isFile())
+    }
+    if (hardlinkCreated) {
+      const hard = await readQueueReceipt(h, 'hard')
+      assert.equal(hard.ok, false)
+      assert.equal(hard.code, 'invalid_file')
+    }
+    assert.ok(!h.sentTexts().includes('must not be sent'))
+    assert.equal(h.sentMessages.length, 0)
+    const entries = await readdir(queueDir)
+    for (const name of ['big.txt', 'bad.json', 'empty.md', 'payload.json', 'bad-types.json', 'hard.md', 'linked.md']) {
+      assert.ok(!entries.includes(name), `${name} should be consumed`)
+    }
+    assert.ok(!entries.some((name) => name.startsWith('.processing.')))
+  })
+})
+
+test('push-queue validates JSON attachments against the outbox/allowlist and fails fast', async () => {
+  await withPushQueueHarness(async (h) => {
+    const outsideFile = join(h.outsideDir, 'outside.txt')
+    await writeFile(outsideFile, 'not allowlisted')
+    await writeQueueEntry(h, 'outside.json', JSON.stringify({ text: 'should not send', files: [outsideFile] }))
+    const receipt = await readQueueReceipt(h, 'outside')
+    assert.equal(receipt.ok, false)
+    assert.equal(receipt.code, 'attachment_refused')
+    assert.ok(!(receipt.error as string).includes(outsideFile))
+    assert.ok(!(receipt.error as string).includes(h.outsideDir))
+    assert.equal(h.sentMessages.length, 0)
+    assert.equal(h.cdnUploads.length, 0)
+    assert.ok(!h.sentTexts().some((text) => text.includes('should not send')))
+    const entries = await readdir(pushQueueDirs(h).queueDir)
+    assert.ok(!entries.includes('outside.json'))
+    assert.ok(!entries.some((name) => name.startsWith('.processing.')))
+  })
+})
+
+test('push-queue writes ok:false receipts immediately when logged out, expired or rejected by iLink', async () => {
+  // Logged out.
+  await withPushQueueHarness(
+    async (h) => {
+      await writeQueueEntry(h, 'offline.md', 'offline message')
+      const receipt = await readQueueReceipt(h, 'offline')
+      assert.equal(receipt.ok, false)
+      assert.equal(receipt.code, 'not_logged_in')
+      assert.equal(typeof receipt.error, 'string')
+      assert.equal(h.sentMessages.length, 0)
+      assert.ok(!(await readdir(pushQueueDirs(h).queueDir)).includes('offline.md'))
+      assert.ok(!((receipt.error as string) ?? '').includes(OWNER))
+    },
+    { seed: false }
+  )
+
+  // Stored session marked expired.
+  await withPushQueueHarness(
+    async (h) => {
+      await writeQueueEntry(h, 'expired.md', 'expired message')
+      const receipt = await readQueueReceipt(h, 'expired')
+      assert.equal(receipt.ok, false)
+      assert.equal(receipt.code, 'session_expired')
+      assert.equal(h.sentMessages.length, 0)
+      assert.ok(!(await readdir(pushQueueDirs(h).queueDir)).includes('expired.md'))
+    },
+    { statePatch: { loginState: 'expired' } }
+  )
+
+  // iLink rejects with -14: the first entry fails fast and marks the session expired; the next
+  // entry fails immediately without another network attempt.
+  await withPushQueueHarness(async (h) => {
+    h.setSendBehavior(() => ({ body: { ret: -14, errcode: -14 } }))
+    await writeQueueEntry(h, 'a-first.txt', 'first')
+    await writeQueueEntry(h, 'b-second.txt', 'second')
+    const first = await readQueueReceipt(h, 'a-first')
+    const second = await readQueueReceipt(h, 'b-second')
+    assert.equal(first.ok, false)
+    assert.equal(first.code, 'session_expired')
+    assert.equal(second.ok, false)
+    assert.equal(second.code, 'session_expired')
+    assert.equal(h.sentMessages.length, 1)
+    assert.equal(h.coordinator.getSnapshot().login.state, 'expired')
+    const entries = await readdir(pushQueueDirs(h).queueDir)
+    assert.ok(!entries.some((name) => name.startsWith('.processing.')))
+  })
+
+  // Generic iLink send failure is also a fail-fast receipt (never requeued forever).
+  await withPushQueueHarness(async (h) => {
+    h.setSendBehavior(() => ({ body: { ret: -1, errcode: 0, errmsg: 'server said no' } }))
+    await writeQueueEntry(h, 'broken.txt', 'broken')
+    const receipt = await readQueueReceipt(h, 'broken')
+    assert.equal(receipt.ok, false)
+    assert.equal(receipt.code, 'send_failed')
+    assert.ok(!(receipt.error as string).includes('server said no'))
+    assert.ok(!(receipt.error as string).includes(TOKEN))
+    assert.ok(!(await readdir(pushQueueDirs(h).queueDir)).includes('broken.txt'))
+  })
+})
+
+test('push-queue keeps consuming with mirror disabled and no selected Bot', async () => {
+  await withPushQueueHarness(
+    async (h) => {
+      const snapshot = h.coordinator.getSnapshot()
+      assert.equal(snapshot.mirror.enabled, false)
+      assert.equal(snapshot.selectedBot, undefined)
+      await writeQueueEntry(h, 'nolink.md', 'independent push')
+      const receipt = await readQueueReceipt(h, 'nolink')
+      assert.equal(receipt.ok, true)
+      assert.equal((receipt.clientIds as string[]).length, 1)
+      assert.ok(h.sentTexts().includes('independent push'))
+    },
+    {
+      statePatch: {
+        mirror: { enabled: false },
+        selectedBot: undefined,
+        homeChat: undefined
+      }
+    }
+  )
+})
+
+test('push-queue creates private dirs, cleans old receipts and stale processing orphans at startup', async () => {
+  const h = await createHarness({
+    skipStart: true,
+    coordinatorOptions: fastPushQueueOptions()
+  })
+  try {
+    const { queueDir, resultsDir } = pushQueueDirs(h)
+    await mkdir(resultsDir, { recursive: true })
+    const oldDate = new Date(Date.now() - 25 * 60 * 60 * 1000)
+    const oldProcessing = join(queueDir, '.processing.orphan-old.md')
+    const freshProcessing = join(queueDir, '.processing.orphan-fresh.md')
+    const oldReceipt = join(resultsDir, 'old.json')
+    const recentReceipt = join(resultsDir, 'recent.json')
+    await writeFile(oldProcessing, 'old')
+    await writeFile(freshProcessing, 'fresh')
+    await writeFile(oldReceipt, '{}')
+    await writeFile(recentReceipt, '{}')
+    await utimes(oldProcessing, oldDate, oldDate)
+    await utimes(oldReceipt, oldDate, oldDate)
+
+    await h.start()
+
+    const entries = await readdir(queueDir)
+    assert.ok(!entries.includes('.processing.orphan-old.md'))
+    assert.ok(entries.includes('.processing.orphan-fresh.md'))
+    const receipts = await readdir(resultsDir)
+    assert.ok(!receipts.includes('old.json'))
+    assert.ok(receipts.includes('recent.json'))
+    if (process.platform !== 'win32') {
+      assert.equal((await stat(queueDir)).mode & 0o777, 0o700)
+      assert.equal((await stat(resultsDir)).mode & 0o777, 0o700)
+    }
+
+    // Old receipts are also swept during normal scanning.
+    const laterOld = join(resultsDir, 'later-old.json')
+    await writeFile(laterOld, '{}')
+    await utimes(laterOld, oldDate, oldDate)
+    await waitFor(
+      async () => {
+        try {
+          await lstat(laterOld)
+          return false
+        } catch {
+          return true
+        }
+      },
+      { label: 'expired receipt cleanup', timeoutMs: 2000 }
+    )
+    assert.ok((await readdir(resultsDir)).includes('recent.json'))
+  } finally {
+    await h.close()
+  }
+})
+
+test('push-queue stop() aborts promptly and does not scan afterwards', async () => {
+  let aborts = 0
+  const abortablePushSleep = (ms: number, signal?: AbortSignal): Promise<void> =>
+    new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        signal?.removeEventListener('abort', onAbort)
+        resolve()
+      }, ms)
+      timer.unref?.()
+      const onAbort = (): void => {
+        aborts += 1
+        clearTimeout(timer)
+        const error = new Error('Aborted')
+        error.name = 'AbortError'
+        reject(error)
+      }
+      if (signal?.aborted) onAbort()
+      else signal?.addEventListener('abort', onAbort, { once: true })
+    })
+  const h = await createHarness({
+    coordinatorOptions: fastPushQueueOptions({
+      pushQueueIntervalMs: 10_000,
+      pushQueueSleep: abortablePushSleep
+    })
+  })
+  try {
+    await h.start()
+    await writeQueueEntry(h, 'after-stop.txt', 'must stay queued')
+    const started = Date.now()
+    await h.coordinator.stop()
+    const elapsed = Date.now() - started
+    assert.ok(elapsed < 500, `stop took ${elapsed}ms`)
+    assert.ok(aborts >= 1)
+    await delay(60)
+    assert.equal(h.sentTexts().length, 0)
+    assert.deepEqual(await readdir(pushQueueDirs(h).resultsDir), [])
+    assert.ok((await readdir(pushQueueDirs(h).queueDir)).includes('after-stop.txt'))
+  } finally {
+    await h.close()
+  }
 })
 
 // ---------------------------------------------------------------------------

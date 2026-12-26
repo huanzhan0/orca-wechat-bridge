@@ -172,6 +172,26 @@ export function responseErrmsg(response: Record<string, unknown>): string | unde
   return undefined
 }
 
+/** True when an errmsg clearly describes real frequency limiting (not a stale context token). */
+export function errmsgHasRateLimitHint(errmsg: string | undefined): boolean {
+  const normalized = (errmsg ?? '').trim().toLowerCase()
+  return normalized.includes('freq') || normalized.includes('频繁') || normalized.includes('频率')
+}
+
+/**
+ * On the send path a stale `context_token` can surface as -2 with `"rate limited"` or an empty
+ * errmsg; real throttling usually mentions frequency. This marks the case where dropping the
+ * cached token and retrying tokenless once is worthwhile.
+ */
+export function isStaleContextTokenCandidate(
+  ret: unknown,
+  errcode: unknown,
+  errmsg: string | undefined
+): boolean {
+  if (!codeIs(ret, RATE_LIMIT_ERRCODE) && !codeIs(errcode, RATE_LIMIT_ERRCODE)) return false
+  return !errmsgHasRateLimitHint(errmsg)
+}
+
 export function isSessionExpiredResponse(response: Record<string, unknown>, ret: unknown, errcode: unknown): boolean {
   return (
     codeIs(ret, SESSION_EXPIRED_ERRCODE) ||
@@ -1081,6 +1101,16 @@ export class WeixinILinkClient {
             this.popContextToken(chatId)
             continue
           }
+          if (
+            !retriedWithoutToken &&
+            contextToken &&
+            isStaleContextTokenCandidate(ret, errcode, errmsg)
+          ) {
+            retriedWithoutToken = true
+            contextToken = undefined
+            this.popContextToken(chatId)
+            continue
+          }
           if (isStaleSessionRet(ret, errcode, errmsg)) {
             lastError = new ILinkError(
               'session_not_ready',
@@ -1260,6 +1290,12 @@ export class WeixinILinkClient {
       if (!isRetryableRet(ret, errcode)) return clientId
       const errmsg = responseErrmsg(response)
       if (isSessionExpiredResponse(response, ret, errcode) && !retriedWithoutToken && contextToken) {
+        retriedWithoutToken = true
+        contextToken = undefined
+        this.popContextToken(chatId)
+        continue
+      }
+      if (!retriedWithoutToken && contextToken && isStaleContextTokenCandidate(ret, errcode, errmsg)) {
         retriedWithoutToken = true
         contextToken = undefined
         this.popContextToken(chatId)
